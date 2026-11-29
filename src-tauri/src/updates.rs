@@ -195,6 +195,14 @@ async fn release_notes(proxy: Option<&str>, version: &str) -> Option<String> {
 #[tauri::command]
 pub async fn install_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R<()> {
     use tauri::Emitter;
+    // The installer refuses to upgrade such a folder, and by then Kova has closed: say so
+    // here instead, before anything is downloaded or disconnected.
+    #[cfg(windows)]
+    if tokio::task::spawn_blocking(kova_service::install_folder_refused).await.unwrap_or(false) {
+        return Err(Error::Other(
+            "This update can't be installed: Kova can't verify that only administrators can change its folder. Uninstall Kova keeping its data, then install the new version into Program Files".into(),
+        ));
+    }
     let mut update = app.state::<PendingUpdate>().0.lock().await.clone().ok_or_else(|| Error::Other("Check for updates first".into()))?;
     update.proxy = engine.proxy_url().and_then(|p| tauri::Url::parse(&p).ok());
     let mut attempts = 0;

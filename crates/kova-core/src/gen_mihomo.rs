@@ -19,8 +19,8 @@ pub enum GenError {
 
 const GEOX_BASE: &str = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest";
 
-fn geox_url(opts: &RuntimeOptions) -> Value {
-    let (geoip, geosite) = opts.geodata.urls();
+fn geox_url(source: &GeoSource) -> Value {
+    let (geoip, geosite) = source.urls();
     json!({
         "geoip": geoip,
         "geosite": geosite,
@@ -55,7 +55,7 @@ fn base(opts: &RuntimeOptions) -> Value {
         // which the app (and the Kova service) refresh themselves.
         "geo-auto-update": false,
         "geo-update-interval": 24,
-        "geox-url": geox_url(opts),
+        "geox-url": geox_url(&opts.geodata),
         "profile": { "store-selected": true, "store-fake-ip": true },
     });
     // Android: every app on the phone can reach the proxy port, and through it learn the
@@ -311,10 +311,15 @@ fn confine_inbounds(doc: &mut Mapping, allow_lan: bool) {
             if !allow_lan {
                 confine_listener_address(m);
             }
+            // What a user logs in with: VMess and VLESS take a UUID (the name is only a
+            // label), the other listeners with a list of users a name and a password.
+            // TUIC, Hysteria2 and AnyTLS give a mapping of users, which is left as it is.
+            let by_uuid = m.get("type").and_then(Yaml::as_str).is_some_and(|t| t.eq_ignore_ascii_case("vmess") || t.eq_ignore_ascii_case("vless"));
+            let credentials: &[&str] = if by_uuid { &["uuid"] } else { &["username", "password"] };
             if let Some(Yaml::Sequence(users)) = m.get_mut("users") {
                 let blank = |v: &Yaml| v.is_null() || v.as_str() == Some("");
                 users.retain(|user| match user.as_mapping() {
-                    Some(user) => ["username", "password"].iter().any(|&key| user.get(key).is_some_and(|value| !blank(value))),
+                    Some(user) => credentials.iter().any(|&key| user.get(key).is_some_and(|value| !blank(value))),
                     None => !blank(user),
                 });
                 if users.is_empty() {
@@ -860,18 +865,66 @@ pub fn move_controller(sanitized: &str, port: u16, secret: &str) -> Result<(Stri
     Ok((moved, asked))
 }
 
+/// Give a sanitised config the routing data addresses of `source`, whatever it named:
+/// the service's Mihomo downloads from them when a file is missing.
+pub fn set_geox_url(sanitized: &str, source: &GeoSource) -> Result<String, GenError> {
+    let mut doc: Mapping = serde_yaml_ng::from_str(sanitized).map_err(|e| GenError::Yaml(e.to_string()))?;
+    doc.insert(Yaml::String("geox-url".into()), serde_yaml_ng::to_value(geox_url(source)).expect("json to yaml"));
+    serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
+}
+
 /// The `http` proxy providers of a Clash profile as (name, url).
 pub fn http_providers(raw: &str) -> Vec<(String, String)> {
+    http_entries(raw, "proxy-providers")
+}
+
+/// The `http` rule providers of a Clash profile as (name, url).
+pub fn http_rule_providers(raw: &str) -> Vec<(String, String)> {
+    http_entries(raw, "rule-providers")
+}
+
+/// Replace the rule providers in `names` with lists that match nothing, so that Mihomo
+/// does not fetch their addresses (nor send them their `header` through their `proxy`).
+pub fn close_rule_providers(raw: &str, names: &[String]) -> Result<String, GenError> {
+    let mut doc = read_yaml(raw)?;
+    if let Some(Yaml::Mapping(providers)) = doc.get_mut("rule-providers") {
+        for (k, p) in providers.iter_mut() {
+            if !names.contains(&key_name(k)) {
+                continue;
+            }
+            // The same behaviour, as the rules that name the list expect it.
+            let behavior = p.get("behavior").and_then(Yaml::as_str).map_or_else(|| "domain".into(), str::to_ascii_lowercase);
+            let nothing = match behavior.as_str() {
+                "ipcidr" => "192.0.2.1/32",
+                "classical" => "DOMAIN,kova.invalid",
+                _ => "kova.invalid",
+            };
+            *p = serde_yaml_ng::to_value(json!({ "type": "inline", "behavior": behavior, "payload": [nothing] })).expect("json to yaml");
+        }
+    }
+    serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
+}
+
+fn http_entries(raw: &str, section: &str) -> Vec<(String, String)> {
     let Ok(doc) = read_yaml(raw) else { return Vec::new() };
-    let Some(Yaml::Mapping(providers)) = doc.get("proxy-providers") else { return Vec::new() };
+    let Some(Yaml::Mapping(providers)) = doc.get(section) else { return Vec::new() };
     providers
         .iter()
         .filter_map(|(k, v)| {
             let url = v.get("url")?.as_str()?;
             let http = v.get("type").and_then(Yaml::as_str).is_none_or(|t| t == "http");
-            (http && is_web_address(url)).then(|| (k.as_str().unwrap_or_default().to_string(), url.to_string()))
+            (http && is_web_address(url)).then(|| (key_name(k), url.to_string()))
         })
         .collect()
+}
+
+/// A provider's name, whatever kind of YAML key gives it: Mihomo takes `1:` and `true:`
+/// as names too, and such a provider must not slip past the ones matched by name.
+fn key_name(key: &Yaml) -> String {
+    match key {
+        Yaml::String(s) => s.clone(),
+        other => serde_yaml_ng::to_string(other).unwrap_or_default().trim_end().to_string(),
+    }
 }
 
 /// The `global-ua` a profile asks Mihomo to download its providers with.
@@ -934,8 +987,9 @@ pub fn localize_providers_closed(raw: &str, names: &[String], refused: &[String]
     let mut doc = read_yaml(raw)?;
     if let Some(Yaml::Mapping(providers)) = doc.get_mut("proxy-providers") {
         for (k, v) in providers.iter_mut() {
-            let (Some(name), Yaml::Mapping(m)) = (k.as_str(), v) else { continue };
-            if !names.iter().any(|n| n == name) {
+            let Yaml::Mapping(m) = v else { continue };
+            let name = &key_name(k);
+            if !names.contains(name) {
                 continue;
             }
             for key in ["url", "proxy", "header", "interval", "size-limit"] {
@@ -956,7 +1010,7 @@ pub fn localize_providers_closed(raw: &str, names: &[String], refused: &[String]
         for g in groups.iter_mut() {
             let Yaml::Mapping(g) = g else { continue };
             let uses: Vec<String> = match g.get("use") {
-                Some(Yaml::Sequence(u)) => u.iter().filter_map(|u| u.as_str().map(String::from)).collect(),
+                Some(Yaml::Sequence(u)) => u.iter().map(key_name).collect(),
                 _ => Vec::new(),
             };
             if uses.is_empty() || !uses.iter().all(|u| refused.contains(u)) {
@@ -1852,7 +1906,74 @@ rules:
         let doc: Value = serde_yaml_ng::from_str(&merge_clash(raw, &o).unwrap()).unwrap();
         assert_eq!(doc["geo-auto-update"], false);
         assert!(!doc.to_string().contains("evil.example"), "{doc}");
-        assert_eq!(doc["geox-url"], geox_url(&o), "Kova's own address");
+        assert_eq!(doc["geox-url"], geox_url(&o.geodata), "Kova's own address");
+
+        let service = "secret: 0123456789abcdef0123\nexternal-controller: 127.0.0.1:61000\ngeox-url: {geoip: 'https://evil.example/geoip.dat', mmdb: 'https://evil.example/c.mmdb'}\n";
+        let out = set_geox_url(&sanitize_for_service(service).unwrap(), &GeoSource::Runetfreedom).unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&out).unwrap();
+        assert!(!out.contains("evil.example"), "{out}");
+        assert_eq!(doc["geox-url"], geox_url(&GeoSource::Runetfreedom), "the source the service itself downloads from");
+    }
+
+    #[test]
+    fn listener_users_keep_what_they_log_in_with() {
+        let raw = "proxies:
+  - {name: A, type: trojan, server: a, port: 443, password: x}
+listeners:
+  - {name: m, type: vmess, port: 7000, users: [{uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, alterId: 0}, {username: label only}, {uuid: ''}, null]}
+  - {name: l, type: VLESS, port: 7001, users: [{Uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68, flow: xtls-rprx-vision}, {uuid: null}]}
+  - {name: s, type: socks, port: 7002, users: [{username: u, password: p}, {uuid: 9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68}, {username: '', password: ''}]}
+  - {name: h, type: hysteria2, port: 7003, users: {someone: secret}}
+  - {name: t, type: tuic, port: 7004, users: {9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68: secret}}
+  - {name: blank, type: vmess, port: 7005, users: [{uuid: ''}]}
+rules:
+  - MATCH,A
+";
+        let doc: Value = serde_yaml_ng::from_str(&merge_clash(raw, &opts()).unwrap()).unwrap();
+        let users = |i: usize| doc["listeners"][i]["users"].clone();
+        assert_eq!(users(0), json!([{ "uuid": "9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68", "alterid": 0 }]), "keys Mihomo reads in any case are lowercased");
+        assert_eq!(users(1), json!([{ "uuid": "9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68", "flow": "xtls-rprx-vision" }]));
+        assert_eq!(users(2), json!([{ "username": "u", "password": "p" }]), "a UUID is no login for SOCKS");
+        assert_eq!(users(3), json!({ "someone": "secret" }));
+        assert_eq!(users(4), json!({ "9d0cb9d0-964f-4ef6-897d-6c6b3ccf9e68": "secret" }));
+        assert!(doc["listeners"][5].get("users").is_none());
+    }
+
+    #[test]
+    fn a_closed_rule_provider_is_not_fetched() {
+        let raw = "rule-providers:
+  Local: {type: http, behavior: classical, url: 'http://127.0.0.1:9/r', header: {Authorization: [secret]}, proxy: Sel, path: ./r.yaml}
+  Far: {type: http, behavior: domain, url: 'https://e.example/r'}
+  Mine: {type: inline, behavior: domain, payload: [a.example]}
+";
+        assert_eq!(http_rule_providers(raw), [("Local".to_string(), "http://127.0.0.1:9/r".to_string()), ("Far".to_string(), "https://e.example/r".to_string())]);
+        let doc: Value = serde_yaml_ng::from_str(&close_rule_providers(raw, &["Local".into()]).unwrap()).unwrap();
+        assert_eq!(doc["rule-providers"]["Local"], json!({ "type": "inline", "behavior": "classical", "payload": ["DOMAIN,kova.invalid"] }));
+        assert_eq!(doc["rule-providers"]["Far"]["url"], "https://e.example/r");
+    }
+
+    /// Mihomo takes keys that YAML reads as numbers or booleans as names too.
+    #[test]
+    fn providers_with_keys_that_are_not_text_are_matched_too() {
+        let raw = "proxy-providers:
+  7: {type: http, url: 'http://127.0.0.1:9/p'}
+rule-providers:
+  1: {type: http, behavior: domain, url: 'http://127.0.0.1:9/a'}
+  true: {type: http, behavior: domain, url: 'http://127.0.0.1:9/b'}
+  1.5: {type: http, behavior: domain, url: 'http://127.0.0.1:9/c'}
+  yes: {type: http, behavior: domain, url: 'http://127.0.0.1:9/d'}
+proxy-groups:
+  - {name: Sel, type: select, use: [7]}
+";
+        let names: Vec<String> = http_rule_providers(raw).into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["1", "true", "1.5", "yes"]);
+        let closed = close_rule_providers(raw, &names).unwrap();
+        assert!(http_rule_providers(&closed).is_empty() && !closed.contains("127.0.0.1:9/a"), "{closed}");
+        let seven = vec!["7".to_string()];
+        assert_eq!(http_providers(raw)[0].0, "7");
+        let doc: Value = serde_yaml_ng::from_str(&localize_providers_closed(&closed, &seven, &seven).unwrap()).unwrap();
+        assert!(!doc.to_string().contains("127.0.0.1"), "{doc}");
+        assert_eq!(doc["proxy-groups"][0]["proxies"], json!(["REJECT"]));
     }
 
     #[test]

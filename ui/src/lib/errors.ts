@@ -7,6 +7,16 @@ type Rule = [RegExp, (m: RegExpMatchArray) => string];
 
 const RULES: Rule[] = [
   // Kova's own messages.
+  // A profile Kova refuses as a whole. These come wrapped in the engine's general
+  // "invalid config" words, so they are matched first, wherever they are.
+  [/the profile uses YAML tags \(!name\)/, () => t('The profile uses YAML tags (!name), which Kova does not allow. Put quotes around values that start with !')],
+  [/the profile gives `(.*)` twice, spelled differently/, (m) => t('The profile gives the setting “{key}” twice, spelled differently. Remove one of them', { key: m[1] })],
+  [/^Could not start the VPN service$/, () => t('Could not start the VPN service')],
+  [/^VPN connection cancelled$/, () => t('VPN connection cancelled')],
+  [/^Superseded by a newer connection attempt$/, () => t('Superseded by a newer connection attempt')],
+  [/^Kova service setup requires a protected installation/, () => t('Kova service setup requires a protected installation on a local drive. Use Program Files or a folder writable only by administrators.')],
+  [/^The Kova service did not become ready after setup$/, () => t('The Kova service did not become ready after setup')],
+  [/^This update can't be installed: /, () => t('This update can’t be installed: Kova can’t verify that only administrators can change its folder. Uninstall Kova keeping its data, then install the new version into Program Files')],
   [/^the server took too long to answer$/i, () => t('The server took too long to answer')],
   [/^could not connect to the server\. Check the address and your connection$/i, () => t('Could not connect to the server. Check the address and your connection')],
   [/^the server sent something that is not a subscription$/i, () => t('The server sent something that is not a subscription')],
@@ -93,6 +103,8 @@ function serverStatus(code: string): string {
 // compat.rs and the launch code in engine.rs). A reason not listed is shown as it is.
 const SKIPPED: Record<string, () => string> = {
   'its Xray configuration is not a JSON object': () => t('its Xray configuration is not a JSON object'),
+  'its Xray configuration gives a setting twice': () => t('its Xray configuration gives a setting twice'),
+  'its Xray protocol is a utility outbound': () => t('its Xray protocol is a utility outbound'),
   'Shoes runs NaiveProxy servers only': () => t('Shoes runs NaiveProxy servers only'),
   'NaiveProxy needs the Shoes core': () => t('NaiveProxy needs the Shoes core'),
   "Xray's mux needs Xray": () => t('Xray’s mux needs Xray'),

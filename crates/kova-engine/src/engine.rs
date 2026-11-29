@@ -473,16 +473,17 @@ fn parse_log(core: &str, line: &str) -> (String, String) {
 impl Engine {
     pub fn new(root: impl Into<PathBuf>) -> Result<Arc<Self>> {
         let paths = Paths::new(root)?;
-        match sysproxy::recover(&paths.proxy_marker()) {
-            Ok(true) => tracing::info!("restored the system proxy left behind by a previous session"),
-            Ok(false) => {}
-            Err(e) => tracing::warn!("could not restore the system proxy: {e}"),
-        }
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut bins: Vec<PathBuf> = [CoreKind::Mihomo, CoreKind::Xray].iter().map(|c| cores::binary_path(&paths.cores_dir(), *c)).collect();
         #[cfg(target_os = "linux")]
         bins.push(crate::tun_linux::mihomo_path());
         crate::process::end_leftovers(&paths.runtime_dir(), &bins);
+        // After that: a core left running must not pass for another app's proxy.
+        match sysproxy::recover_at_startup(&paths.proxy_marker()) {
+            Ok(true) => tracing::info!("restored the system proxy left behind by a previous session"),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("could not restore the system proxy: {e}"),
+        }
         let settings = Settings::load(&paths);
         let profiles = ProfileIndex::load(&paths);
         let (events, _) = broadcast::channel(2048);
@@ -666,6 +667,12 @@ impl Engine {
             return Ok(false);
         }
         sysproxy::is_ours(&self.paths.proxy_marker(), &format!("127.0.0.1:{port}"))
+    }
+
+    /// Whether apps that use the system proxy are held offline by it: it leads to `port`,
+    /// as Kova set it or edited since.
+    fn proxy_holds(&self, port: u16) -> bool {
+        !cfg!(target_os = "android") && sysproxy::leads_here(&self.paths.proxy_marker(), &format!("127.0.0.1:{port}")).unwrap_or(false)
     }
 
     /// Publish changes only; the desktop polls even while the window is hidden.
@@ -1102,9 +1109,24 @@ impl Engine {
     /// running here): its file holds one server that can't connect, so the groups that
     /// use it have no way out around the proxy and Mihomo doesn't fetch the address.
     ///
+    /// Mihomo downloads rule providers itself. One whose address names this computer
+    /// outright becomes a list that matches nothing; only the written address is checked,
+    /// so a redirect or a DNS name that leads here is still fetched by Mihomo.
+    ///
     /// Returns the config and the files it now reads, as (name in Mihomo's folder,
     /// content): a Mihomo that runs elsewhere (in the Kova service) needs them too.
     async fn localize_providers(&self, body: &str, home: &std::path::Path, via_proxy: bool, sub_url: Option<&str>) -> (String, Vec<(String, String)>) {
+        let local: Vec<String> = gen_mihomo::http_rule_providers(body).into_iter().filter(|(_, url)| !provider_allowed(url, sub_url)).map(|(name, _)| name).collect();
+        let mut closed = None;
+        if !local.is_empty() {
+            for name in &local {
+                self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("the rule provider {name} was skipped: its address points to this computer") });
+                tracing::warn!("rule provider {name} skipped: its address points to this computer");
+            }
+            // Fails only where the config is unreadable, and then `merge_clash` refuses it.
+            closed = gen_mihomo::close_rule_providers(body, &local).ok();
+        }
+        let body = closed.as_deref().unwrap_or(body);
         let providers = gen_mihomo::http_providers(body);
         if providers.is_empty() {
             return (body.to_string(), Vec::new());
@@ -2263,7 +2285,7 @@ impl Engine {
                         engine.holding.store(kill_switch, std::sync::atomic::Ordering::Relaxed);
                         let hold_requested = kill_switch && settings.system_proxy;
                         let port = engine.status().mixed_port;
-                        let held_port = (hold_requested && engine.proxy_owned(port).unwrap_or(false)).then_some(port);
+                        let held_port = (hold_requested && engine.proxy_holds(port)).then_some(port);
                         if !hold_requested {
                             let _ = engine.release_proxy();
                         }
@@ -2303,7 +2325,7 @@ impl Engine {
             if !self.holding.load(Relaxed) || self.status().running {
                 return;
             }
-            kept_proxy &= held_port.is_some_and(|port| self.proxy_owned(port).unwrap_or(false));
+            kept_proxy &= held_port.is_some_and(|port| self.proxy_holds(port));
             // A start cancelled by a disconnect also returns Ok, with nothing running.
             if self.start_at(epoch).await.is_ok() && self.status().running {
                 let text = if kept_proxy {
@@ -2318,7 +2340,9 @@ impl Engine {
         if !self.holding.load(Relaxed) {
             return;
         }
-        if held_port.is_some_and(|port| self.proxy_owned(port).unwrap_or(false)) {
+        // Still leading to Kova's port, also when edited meanwhile: the hold stays, and
+        // only the user lifts it.
+        if held_port.is_some_and(|port| self.proxy_holds(port)) {
             self.set_status(|s| s.error = Some("The connection dropped. The kill switch keeps apps offline until you connect again or disconnect".into()));
         } else {
             // There is no verified proxy hold left.
@@ -3128,6 +3152,25 @@ rules:
             file.set_modified(t(days)).unwrap();
         }
         assert_eq!(geodata_age(dir.path(), now), Some(10 * day));
+    }
+
+    #[tokio::test]
+    async fn a_subscriptions_rule_provider_on_this_computer_keeps_no_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let home = dir.path().join("home");
+        let body = "rule-providers:
+  Local: {type: http, behavior: domain, url: 'http://127.0.0.1:9/r', header: {X: [secret]}, proxy: Sel}
+rules:
+  - RULE-SET,Local,DIRECT
+";
+        let (out, files) = e.localize_providers(body, &home, false, Some("https://sub.example.com/s")).await;
+        assert!(!out.contains("127.0.0.1") && !out.contains("secret") && !out.contains("url") && !out.contains("proxy:"), "{out}");
+        assert!(out.contains("type: inline") && files.is_empty(), "{out}");
+        // A converter on this computer, and the user's own file, keep theirs.
+        for sub in [Some("http://127.0.0.1:25500/sub"), None] {
+            assert_eq!(e.localize_providers(body, &home, false, sub).await.0, body);
+        }
     }
 
     /// A provider that redirects to this computer fails closed like one that starts there:

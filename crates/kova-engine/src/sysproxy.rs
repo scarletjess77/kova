@@ -121,6 +121,31 @@ pub(crate) mod native {
         }).collect()
     }
 
+    /// Switch off, in settings about to be recorded as the previous ones, what already
+    /// leads to `server`: Kova's own port is never a proxy to go back to.
+    pub fn disown(saved: &mut [Vec<String>], server: &str) {
+        let Some((host, port)) = server.rsplit_once(':') else { return };
+        for entry in saved.iter_mut() {
+            // A Mac switches each route of each network service on its own.
+            if mac_matches(entry, server, None) {
+                entry.truncate(3);
+                entry.extend(["No".into(), String::new(), "0".into()]);
+            }
+        }
+        // A Linux desktop has one switch for all its routes; the HTTP route names the proxy.
+        let has = |wanted: &[&str]| saved.iter().any(|entry| entry.iter().map(String::as_str).eq(wanted.iter().copied()));
+        let quoted = format!("'{host}'");
+        let gnome = has(&["gnome", "org.gnome.system.proxy.http", "host", &quoted]) && has(&["gnome", "org.gnome.system.proxy.http", "port", port]);
+        let kde = has(&["kde", "httpProxy", &format!("http://{host} {port}")]);
+        for entry in saved.iter_mut() {
+            match entry.as_mut_slice() {
+                [os, schema, key, value] if gnome && os == "gnome" && schema == "org.gnome.system.proxy" && key == "mode" && value == "'manual'" => *value = "'none'".into(),
+                [os, key, value] if kde && os == "kde" && key == "ProxyType" && value == "1" => *value = "0".into(),
+                _ => {}
+            }
+        }
+    }
+
     /// Compare the native settings Kova writes for each proxy and network service.
     pub fn matches(saved: &[Vec<String>], server: &str, bypass: &str) -> bool {
         saved.iter().all(|entry| {
@@ -293,7 +318,31 @@ struct Marker {
     mac_restoring: Vec<Vec<String>>,
 }
 
+/// `state` as a proxy to go back to: never one that leads to `server`, Kova's own port.
+fn without_own_address(mut state: ProxyState, server: &str) -> ProxyState {
+    if state.saved.is_empty() {
+        if state.enabled && state.server == server {
+            state.enabled = false;
+            state.server.clear();
+        }
+    } else {
+        native::disown(&mut state.saved, server);
+    }
+    state
+}
+
 impl Marker {
+    /// The proxy is on and still at an address Kova claimed, whatever else was changed
+    /// since. With Kova gone nothing answers there.
+    fn points_here(&self, now: &ProxyState) -> bool {
+        now.enabled && std::iter::once(&self.claim).chain(&self.replacing).any(|claim| claim.server == now.server)
+    }
+
+    /// The proxy leads to this listener: as Kova set it, or with something else changed.
+    fn leads_to(&self, now: &ProxyState, host_port: &str) -> bool {
+        self.matching_claim(now).is_some_and(|claim| claim.server == host_port) || (self.points_here(now) && now.server == host_port)
+    }
+
     fn matching_claim(&self, now: &ProxyState) -> Option<&Claim> {
         if self.claim.matches(now) {
             Some(&self.claim)
@@ -408,7 +457,11 @@ fn enable_with(
     let native_write = !target.saved.is_empty();
     let windows_write = windows.then(|| WindowsWrite { from: now.clone(), to: target.clone() });
     let replacing = owned.cloned();
-    let previous = old.filter(|_| replacing.is_some()).map_or(now, |m| m.previous);
+    // Also when only something like the bypass list was changed since Kova set the
+    // proxy: what was there before Kova stays the one to go back to.
+    let still_here = old.as_ref().is_some_and(|m| m.points_here(&now));
+    let previous = old.filter(|_| replacing.is_some() || still_here).map_or(now, |m| m.previous);
+    let previous = without_own_address(previous, &claim.server);
     let mut m = Marker {
         previous,
         claim,
@@ -506,9 +559,23 @@ fn restore(
     mut forget: impl FnMut(&Path) -> Result<(), Error>,
 ) -> Result<bool, Error> {
     let Some(mut m) = Marker::read(marker)? else { return Ok(false) };
+    // A marker from an earlier version may name Kova's own port as the previous proxy.
+    for claim in std::iter::once(&m.claim).chain(&m.replacing) {
+        m.previous = without_own_address(std::mem::take(&mut m.previous), &claim.server);
+    }
     let now = get(&m.previous.saved)?;
     let restored = if windows {
-        let owned = m.windows_write.as_ref().map_or_else(|| m.matching_claim(&now).is_some(), |write| write.contains(&now));
+        let mut owned = m.windows_write.as_ref().map_or_else(|| m.matching_claim(&now).is_some(), |write| write.contains(&now));
+        if !owned && m.points_here(&now) {
+            // Something else was changed, such as the bypass list, but the proxy still
+            // leads to Kova's port, which would leave the computer offline. Put the
+            // previous proxy back; a proxy that was in use keeps its own list, and with
+            // none the changed list stays.
+            if !m.previous.enabled {
+                m.previous.bypass.clone_from(&now.bypass);
+            }
+            owned = true;
+        }
         if owned && now != m.previous {
             m.windows_write = Some(WindowsWrite { from: now, to: m.previous.clone() });
             m.write(marker)?;
@@ -578,8 +645,12 @@ pub fn disable(marker: &Path) -> Result<(), Error> {
 pub fn still_served(marker: &Path) -> bool {
     let Ok(Some(m)) = Marker::read(marker) else { return false };
     let Ok(now) = imp::get() else { return false };
-    let Some(claim) = m.matching_claim(&now) else { return false };
-    let Ok(addr) = claim.server.parse::<std::net::SocketAddr>() else { return false };
+    m.points_here(&now) && answers(&now.server)
+}
+
+/// Whether something accepts connections at `server`.
+fn answers(server: &str) -> bool {
+    let Ok(addr) = server.parse::<std::net::SocketAddr>() else { return false };
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(400)).is_ok()
 }
 
@@ -589,9 +660,43 @@ pub fn is_ours(marker: &Path, host_port: &str) -> Result<bool, Error> {
     Ok(m.matching_claim(&imp::get()?).is_some_and(|claim| claim.server == host_port))
 }
 
-/// Call at startup: undo a proxy left behind by a crash.
+/// Whether the system proxy leads to this listener, as Kova set it or with something else
+/// changed since, such as the bypass list. With nothing listening there, apps that use the
+/// proxy are offline: what the kill switch wants.
+pub fn leads_here(marker: &Path, host_port: &str) -> Result<bool, Error> {
+    let Some(m) = Marker::read(marker)? else { return Ok(false) };
+    Ok(m.leads_to(&imp::get()?, host_port))
+}
+
+/// Undo what the marker records.
 pub fn recover(marker: &Path) -> Result<bool, Error> {
     restore(marker, cfg!(windows), read_backend, imp::set, forget)
+}
+
+/// Call at startup, before Kova starts a core: undo a proxy left behind by a crash.
+pub fn recover_at_startup(marker: &Path) -> Result<bool, Error> {
+    restore_at_startup(marker, cfg!(windows), read_backend, imp::set, forget, answers)
+}
+
+fn restore_at_startup(
+    marker: &Path,
+    windows: bool,
+    mut get: impl FnMut(&[Vec<String>]) -> Result<ProxyState, Error>,
+    set: impl FnMut(&ProxyState) -> Result<(), Error>,
+    mut forget: impl FnMut(&Path) -> Result<(), Error>,
+    answers: impl FnOnce(&str) -> bool,
+) -> Result<bool, Error> {
+    if windows && let Some(m) = Marker::read(marker)? {
+        let now = get(&[])?;
+        let as_left = m.windows_write.as_ref().map_or_else(|| m.matching_claim(&now).is_some(), |write| write.contains(&now));
+        // At Kova's address but not as Kova left it, and something answers there although
+        // Kova has started nothing: another app's proxy (7890 is a common port).
+        if !as_left && m.points_here(&now) && answers(&now.server) {
+            forget(marker)?;
+            return Ok(false);
+        }
+    }
+    restore(marker, windows, get, set, forget)
 }
 
 pub fn current() -> Result<ProxyState, Error> {
@@ -925,24 +1030,146 @@ mod tests {
     }
 
     #[test]
-    fn restore_preserves_a_previous_proxy_at_the_same_address() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("proxy.json");
-        let previous = proxy("previous bypass");
-        marker_for(previous.clone(), "kova bypass").write(&marker).unwrap();
-        let os = RefCell::new(FakeWindows::new(proxy("kova bypass")));
-        assert!(recover_windows(&marker, &os).unwrap());
-        assert_eq!(os.borrow().state, previous);
-        assert!(!marker.exists());
+    fn a_previous_proxy_at_kovas_own_address_is_not_written_back() {
+        // A marker 0.4.1 could write: also for the claim it was replacing.
+        for replacing in [None, Some(Claim { server: ADDRESS.into(), bypass: Some("older".into()) })] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("proxy.json");
+            let mut m = marker_for(proxy("previous bypass"), "kova bypass");
+            m.replacing = replacing;
+            m.write(&marker).unwrap();
+            let os = RefCell::new(FakeWindows::new(proxy("kova bypass")));
+            assert!(recover_windows(&marker, &os).unwrap());
+            assert_eq!(os.borrow().state, ProxyState { bypass: "previous bypass".into(), ..Default::default() });
+            assert!(!marker.exists());
+        }
     }
 
     #[test]
-    fn another_proxys_settings_at_the_same_address_are_left_alone() {
+    fn at_startup_another_apps_proxy_at_the_same_address_is_left_alone() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("proxy.json");
         marker_for(ProxyState::default(), "kova bypass").write(&marker).unwrap();
-        assert!(!restore(&marker, true, |_| Ok(proxy("external bypass")), |_| panic!("set proxy"), remove_marker).unwrap());
+        let startup = |answers: bool, os: &RefCell<FakeWindows>| {
+            restore_at_startup(&marker, true, |_| os.borrow_mut().get(), |state| os.borrow_mut().set(state), remove_marker, |server| {
+                assert_eq!(server, ADDRESS);
+                answers
+            })
+        };
+        let os = RefCell::new(FakeWindows::new(proxy("external bypass")));
+        assert!(!startup(true, &os).unwrap());
+        assert_eq!(os.borrow().writes, 0);
         assert!(!marker.exists());
+
+        // Nothing answers there: the proxy is a dead one and goes.
+        marker_for(ProxyState::default(), "kova bypass").write(&marker).unwrap();
+        assert!(startup(false, &os).unwrap());
+        assert!(!os.borrow().state.enabled);
+
+        // Exactly as Kova left it: given back, whatever answers.
+        marker_for(ProxyState::default(), "kova bypass").write(&marker).unwrap();
+        let os = RefCell::new(FakeWindows::new(proxy("kova bypass")));
+        assert!(startup(true, &os).unwrap());
+        assert!(!os.borrow().state.enabled);
+    }
+
+    #[test]
+    fn an_edited_bypass_list_keeps_the_kill_switchs_hold() {
+        let m = marker_for(ProxyState::default(), "kova bypass");
+        let edited = proxy("edited bypass");
+        assert!(m.matching_claim(&edited).is_none());
+        assert!(m.leads_to(&edited, ADDRESS), "apps are still offline behind Kova's port");
+        assert!(!m.leads_to(&ProxyState { enabled: false, ..edited.clone() }, ADDRESS));
+        assert!(!m.leads_to(&ProxyState { server: "corp.example:3128".into(), ..edited.clone() }, ADDRESS));
+        assert!(!m.leads_to(&edited, "127.0.0.1:1"));
+    }
+
+    #[test]
+    fn another_apps_proxy_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        let elsewhere = ProxyState { server: "127.0.0.1:8080".into(), ..proxy("kova bypass") };
+        let switched_off = ProxyState { enabled: false, ..proxy("external bypass") };
+        for other in [elsewhere, switched_off] {
+            marker_for(ProxyState::default(), "kova bypass").write(&marker).unwrap();
+            assert!(!restore(&marker, true, |_| Ok(other.clone()), |_| panic!("set proxy"), remove_marker).unwrap());
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn an_edited_bypass_list_does_not_leave_the_proxy_on_kovas_port() {
+        let corporate = ProxyState { enabled: true, server: "corp.example:3128".into(), bypass: "old bypass".into(), ..Default::default() };
+        let own = proxy("old bypass");
+        let off = |server: &str| ProxyState { enabled: false, server: server.into(), bypass: "edited bypass".into(), ..Default::default() };
+        for (previous, wanted) in [(prior_windows_proxy(), off("corp.example:3128")), (corporate.clone(), corporate), (own, off(""))] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("proxy.json");
+            marker_for(previous, "kova bypass").write(&marker).unwrap();
+            let os = RefCell::new(FakeWindows::new(proxy("edited bypass")));
+            assert!(recover_windows(&marker, &os).unwrap());
+            assert_eq!(os.borrow().state, wanted);
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn an_interrupted_restore_of_an_edited_proxy_keeps_the_edited_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        marker_for(prior_windows_proxy(), "kova bypass").write(&marker).unwrap();
+        let os = RefCell::new(FakeWindows::new(proxy("edited bypass")));
+        os.borrow_mut().fail_writes.push_back(1);
+        assert!(recover_windows(&marker, &os).is_err());
+        assert!(recover_windows(&marker, &os).unwrap());
+        assert_eq!(os.borrow().state, ProxyState { bypass: "edited bypass".into(), ..prior_windows_proxy() });
+    }
+
+    #[test]
+    fn applying_over_an_edited_proxy_keeps_the_baseline_from_before_kova() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        marker_for(prior_windows_proxy(), "kova bypass").write(&marker).unwrap();
+        let os = RefCell::new(FakeWindows::new(proxy("edited bypass")));
+        assert!(enable_windows(&marker, &os).unwrap());
+        assert_eq!(Marker::read(&marker).unwrap().unwrap().previous, prior_windows_proxy());
+        assert!(recover_windows(&marker, &os).unwrap());
+        assert_eq!(os.borrow().state, prior_windows_proxy());
+    }
+
+    #[test]
+    fn kovas_own_address_is_never_recorded_as_the_previous_proxy() {
+        // Left behind with no marker, then taken again with another bypass list.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        let os = RefCell::new(FakeWindows::new(proxy("left over")));
+        assert!(enable_windows(&marker, &os).unwrap());
+        assert!(recover_windows(&marker, &os).unwrap());
+        assert_eq!(os.borrow().state, ProxyState { bypass: "left over".into(), ..Default::default() });
+
+        let mut saved = vec![
+            v(&["mac", "Wi-Fi", "web", "Yes", "127.0.0.1", "7890"]),
+            v(&["mac", "Wi-Fi", "secure", "Yes", "corp.example", "3128"]),
+            v(&["gnome", "org.gnome.system.proxy.http", "host", "'127.0.0.1'"]),
+            v(&["gnome", "org.gnome.system.proxy.http", "port", "7890"]),
+            v(&["gnome", "org.gnome.system.proxy", "mode", "'manual'"]),
+            v(&["kde", "httpProxy", "http://127.0.0.1 7890"]),
+            v(&["kde", "ProxyType", "1"]),
+        ];
+        disown(&mut saved, ADDRESS);
+        assert_eq!(saved[0], v(&["mac", "Wi-Fi", "web", "No", "", "0"]));
+        assert_eq!(saved[1], v(&["mac", "Wi-Fi", "secure", "Yes", "corp.example", "3128"]));
+        assert_eq!(saved[4], v(&["gnome", "org.gnome.system.proxy", "mode", "'none'"]));
+        assert_eq!(saved[6], v(&["kde", "ProxyType", "0"]));
+        // Someone else's manual proxy stays switched on.
+        let mut other = vec![
+            v(&["gnome", "org.gnome.system.proxy.http", "host", "'corp.example'"]),
+            v(&["gnome", "org.gnome.system.proxy.http", "port", "7890"]),
+            v(&["gnome", "org.gnome.system.proxy", "mode", "'manual'"]),
+        ];
+        let before = other.clone();
+        disown(&mut other, ADDRESS);
+        assert_eq!(other, before);
     }
 
     #[test]

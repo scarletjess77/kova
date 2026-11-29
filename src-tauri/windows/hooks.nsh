@@ -11,6 +11,8 @@ Var KovaTrusted
 Var KovaRequireExe
 Var KovaHelperStatus
 Var KovaProxyStatus
+Var KovaServiceStatus
+Var KovaFolderTrusted
 Var KovaCheckInheritance
 Var KovaAdministrators
 Var KovaSystem
@@ -370,14 +372,31 @@ FunctionEnd
   ${EndUnless}
 !macroend
 
+; The updater runs the installer in passive mode after Kova has closed: say why there
+; too. A silent (/S) install shows nothing.
 !macro KOVA_INSTALL_FAILURE MESSAGE
   DetailPrint "${MESSAGE}"
   SetErrorLevel 2
+  MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}" /SD IDOK
   ${If} $PassiveMode == 1
     Quit
   ${EndIf}
-  MessageBox MB_OK|MB_ICONSTOP "${MESSAGE}" /SD IDOK
   Abort
+!macroend
+
+; Something optional failed: say so and carry on. A silent run writes it to the console
+; that started it, where there is one.
+!macro KOVA_WARNING MESSAGE
+  DetailPrint "${MESSAGE}"
+  ${If} ${Silent}
+    Push $0
+    System::Call 'kernel32::AttachConsole(i -1) i.r0'
+    System::Call 'kernel32::GetStdHandle(i -11) p.r0'
+    FileWrite $0 "${MESSAGE}$\r$\n"
+    Pop $0
+  ${Else}
+    MessageBox MB_OK|MB_ICONEXCLAMATION "${MESSAGE}"
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
@@ -386,7 +405,12 @@ FunctionEnd
   !insertmacro KOVA_CHECK_HOOK_PATH "" 0
   ${If} $KovaTrusted == 0
     DetailPrint "Kova could not verify protection for $KovaPath"
-    !insertmacro KOVA_INSTALL_FAILURE "Kova requires a protected install folder on a local drive. Choose Program Files or a folder writable only by administrators."
+    ${If} $KovaUpgradeDir != ""
+      ; An upgrade can't move to another folder, so say how to get there.
+      !insertmacro KOVA_INSTALL_FAILURE "Kova was not updated: it can't verify that only administrators can change $INSTDIR. The installed version stays; start Kova again to use it.$\r$\n$\r$\nTo update: uninstall Kova and leave 'Delete the application data' unchecked, then run the new installer and choose a folder in Program Files."
+    ${Else}
+      !insertmacro KOVA_INSTALL_FAILURE "Kova requires a protected install folder on a local drive. Choose Program Files or a folder writable only by administrators."
+    ${EndIf}
   ${EndIf}
   SetOutPath "$INSTDIR"
 !macroend
@@ -397,8 +421,10 @@ FunctionEnd
     DetailPrint "Installing the Kova service for TUN mode"
     Push "--service-install"
     Call KovaRunHelper
+    ; Only TUN mode needs the service, and Kova can set it up again later: the new
+    ; files are in place, so finish the installation.
     ${If} $KovaHelperStatus != "0"
-      !insertmacro KOVA_INSTALL_FAILURE "Kova files were installed, but Windows service setup failed ($KovaHelperStatus)."
+      !insertmacro KOVA_WARNING "Kova was installed, but the service for TUN mode could not be set up ($KovaHelperStatus). Everything else works. To repair it, open Kova, then Settings, TUN mode."
     ${EndIf}
     SetOutPath "$INSTDIR"
   ${Else}
@@ -406,22 +432,68 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; An uninstall must always finish, also with kova.exe gone (an antivirus quarantine) or
+; the folder no longer protected: warn and carry on. An executable that can't be verified
+; is not run.
 !macro NSIS_HOOK_PREUNINSTALL
+  ; The folder first, by itself: the uninstaller deletes files only in a protected one.
+  !insertmacro KOVA_CHECK_HOOK_PATH "un." 0
+  StrCpy $KovaFolderTrusted $KovaTrusted
   !insertmacro KOVA_CHECK_HOOK_PATH "un." 1
+  ; The service goes first: while its Mihomo still answers on the proxy's port, the
+  ; restore takes the proxy for one in use and leaves it.
+  StrCpy $KovaServiceStatus "kova.exe was not run"
+  ${If} $KovaTrusted == 1
+    DetailPrint "Removing the Kova service"
+    Push "--service-uninstall"
+    Call un.KovaRunHelper
+    StrCpy $KovaServiceStatus $KovaHelperStatus
+  ${Else}
+    DetailPrint "Kova could not verify protection for $KovaPath"
+  ${EndIf}
+  ${If} $KovaServiceStatus != "0"
+    ; Windows' own tool removes the service when Kova can't.
+    DetailPrint "Removing the Kova service with sc.exe"
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" stop KovaService'
+    Pop $KovaServiceStatus
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" delete KovaService'
+    Pop $KovaServiceStatus
+    ; A stopping service goes a moment later. 1060: there is no such service.
+    StrCpy $R9 0
+    ${Do}
+      nsExec::ExecToLog '"$SYSDIR\sc.exe" query KovaService'
+      Pop $R8
+      ${If} $R8 == "1060"
+        StrCpy $KovaServiceStatus "0"
+        ${ExitDo}
+      ${EndIf}
+      IntOp $R9 $R9 + 1
+      ${If} $R9 >= 10
+        ${If} $KovaServiceStatus == "0"
+          StrCpy $KovaServiceStatus "it still exists"
+        ${EndIf}
+        ${ExitDo}
+      ${EndIf}
+      Sleep 500
+    ${Loop}
+    DetailPrint "Removing the Kova firewall rule"
+    nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Kova TUN service"'
+    Pop $R8
+  ${EndIf}
+  StrCpy $KovaProxyStatus "kova.exe was not run"
   ${If} $KovaTrusted == 1
     DetailPrint "Restoring the system proxy"
     Push "--restore-proxy"
     Call un.KovaRunHelper
     StrCpy $KovaProxyStatus $KovaHelperStatus
-    DetailPrint "Removing the Kova service"
-    Push "--service-uninstall"
-    Call un.KovaRunHelper
-    ${If} $KovaProxyStatus != "0"
-    ${OrIf} $KovaHelperStatus != "0"
-      !insertmacro KOVA_INSTALL_FAILURE "Kova cleanup failed. Proxy restore returned $KovaProxyStatus and service removal returned $KovaHelperStatus. Kova files are available for another uninstall attempt."
-    ${EndIf}
-  ${Else}
-    SetErrorLevel 2
-    Abort "Kova cleanup stopped because protection could not be verified for $KovaPath. Restore protection and run the uninstaller again."
+  ${EndIf}
+  ${If} $KovaProxyStatus != "0"
+    !insertmacro KOVA_WARNING "Kova could not restore the Windows proxy settings ($KovaProxyStatus). If apps can't reach the internet, turn the proxy off in Windows Settings, Network & internet, Proxy."
+  ${EndIf}
+  ${If} $KovaFolderTrusted != 1
+    !insertmacro KOVA_WARNING "Kova can't verify that only administrators can change $INSTDIR, so it leaves the files there. Delete that folder yourself."
+  ${EndIf}
+  ${If} $KovaServiceStatus != "0"
+    !insertmacro KOVA_WARNING "The Kova service could not be removed ($KovaServiceStatus). Restart Windows, then run 'sc.exe delete KovaService' as administrator."
   ${EndIf}
 !macroend

@@ -243,7 +243,7 @@
   async function acceptSuggestion(sg: Suggestion) {
     // The engine changes the rules itself here: what waits for Apply goes in first, so
     // the two don't overwrite each other.
-    await app.applyRules(false);
+    if (!(await app.applyRules(false))) return;
     const saved = await app.run(() => api.acceptSuggestion(sg.domain), t('Exception added: {domain} now goes {way}', { domain: sg.domain, way: sg.route === 'proxy' ? t('through the proxy') : t('direct') }));
     if (saved) app.settings = saved;
     await loadLearned();
@@ -263,7 +263,7 @@
     await loadLearned();
   }
   async function keep(domain: string) {
-    await app.applyRules(false);
+    if (!(await app.applyRules(false))) return;
     const saved = await app.run(() => api.keepLearned(domain), t('{domain} moved to your rules', { domain }));
     if (saved) app.settings = saved;
     await loadLearned();

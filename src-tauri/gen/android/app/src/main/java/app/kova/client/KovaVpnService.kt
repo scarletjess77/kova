@@ -151,7 +151,12 @@ class KovaVpnService : VpnService() {
                 label = attempt.args.label
                 node = ""
                 speeds = ""
-                promoteToForeground(waiting = false)
+                // Should Android refuse, the VPN still works, only with less protection.
+                try {
+                    promoteToForeground(waiting = false)
+                } catch (e: Exception) {
+                    Log.w("KovaVpnService", "Connected without a foreground service", e)
+                }
             },
             detach = ParcelFileDescriptor::detachFd,
         ) { error, stopService ->

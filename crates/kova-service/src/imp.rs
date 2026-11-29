@@ -205,7 +205,7 @@ impl Service {
 
     async fn start(&self, config: &str, source: &kova_core::options::GeoSource, owner_pid: u32, files: &[(String, String)], seen: u64) -> Result<(), String> {
         let files = prepare_provider_files(files)?;
-        let config = gen_mihomo::sanitize_for_service(config).map_err(|e| e.to_string())?;
+        let config = gen_mihomo::sanitize_for_service(config).and_then(|c| gen_mihomo::set_geox_url(&c, source)).map_err(|e| e.to_string())?;
         // Mihomo's controller gets a port and a secret of the service's own; Kova's are
         // answered by the gate, which passes on only what Kova needs (see `gate`).
         let inner_secret = kova_engine::service::random_secret();
@@ -688,7 +688,12 @@ pub fn install() -> Result<(), Failure> {
         }
         copied.map_err(|e| Failure(EXIT_COPY, e))?;
     }
-    protected_path::file(&target).map_err(unsafe_path)?;
+    if let Err(e) = protected_path::file(&target) {
+        // A registered service starts with Windows: never leave it an executable that
+        // others may be able to replace. Without the file it can't start, and setup repairs it.
+        let _ = std::fs::remove_file(&target);
+        return Err(unsafe_path(e));
+    }
     let allowlist = home.join(ENROLLMENT);
     std::fs::write(&allowlist, enrollment).map_err(|e| Failure(EXIT_COPY, format!("could not write {}: {e}", allowlist.display())))?;
     protected_path::file(&allowlist).map_err(unsafe_path)?;
@@ -803,6 +808,34 @@ pub fn uninstall() -> Result<(), Failure> {
             }
         }
     }
+}
+
+/// Where the installer registered Kova.
+fn registered_install_folder() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (key, value) = (wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Kova"), wide("InstallLocation"));
+    // A path of up to 260 characters in quotes, and its terminator.
+    let mut buf = [0u16; 263];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: the names are NUL-terminated and `size` is the buffer's length in bytes.
+    let status = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), value.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size)
+    };
+    if status != 0 {
+        return None;
+    }
+    let text = String::from_utf16_lossy(buf.get(..size as usize / 2)?);
+    Some(text.trim_end_matches('\0').trim_matches('"').into())
+}
+
+/// Whether this Kova is the installed one and the installer would refuse to upgrade its
+/// folder (ordinary users may be able to change it). Only a definite refusal counts: a
+/// development build or a copy elsewhere is not refused, and when something can't be
+/// read the installer decides.
+pub fn install_folder_refused() -> bool {
+    let (Ok(exe), Some(registered)) = (std::env::current_exe(), registered_install_folder()) else { return false };
+    exe.parent().is_some_and(|dir| same_file(dir, &registered)) && protected_path::installation(&exe).is_err_and(|e| e.raw_os_error().is_none())
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {

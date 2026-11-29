@@ -599,13 +599,18 @@ FunctionEnd
 
 Section Uninstall
 
+  ; Close Kova before the hook gives the system proxy back: while Kova still serves it,
+  ; the restore leaves it alone.
+  SetOutPath "$SYSDIR"
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+
   !ifmacrodef NSIS_HOOK_PREUNINSTALL
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
-
-  ; Delete the app directory and its content from disk
+  ; Delete the app directory and its content from disk. In a folder that ordinary users
+  ; may change, a link could lead these elevated deletes elsewhere: leave the files.
+  ${If} $KovaFolderTrusted == 1
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
 
@@ -618,6 +623,7 @@ Section Uninstall
   {{#each binaries}}
     Delete "$INSTDIR\\{{this}}"
   {{/each}}
+  ${EndIf}
 
   ; Delete app associations
   {{#each file_associations as |association| ~}}
@@ -636,12 +642,14 @@ Section Uninstall
 
 
   ; Delete uninstaller
+  ${If} $KovaFolderTrusted == 1
   Delete "$INSTDIR\uninstall.exe"
 
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}
   RMDir "$INSTDIR"
+  ${EndIf}
 
   ; Remove shortcuts if not updating
   ${If} $UpdateMode <> 1
