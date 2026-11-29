@@ -15,12 +15,14 @@ pub fn categories(data: &[u8]) -> Result<Vec<String>, &'static str> {
             return Err("not a v2ray geodata file");
         }
         let len = varint(data, &mut i)? as usize;
-        let entry = data.get(i..i + len).ok_or("truncated geodata file")?;
-        i += len;
+        // Lengths come from the file: one too large must not overflow the position.
+        let end = i.checked_add(len).ok_or("truncated geodata file")?;
+        let entry = data.get(i..end).ok_or("truncated geodata file")?;
+        i = end;
         let mut j = 0;
         if varint(entry, &mut j)? == (1 << 3 | 2) {
             let n = varint(entry, &mut j)? as usize;
-            let name = entry.get(j..j + n).ok_or("truncated geodata entry")?;
+            let name = j.checked_add(n).and_then(|end| entry.get(j..end)).ok_or("truncated geodata entry")?;
             out.push(String::from_utf8_lossy(name).to_ascii_lowercase());
         }
     }

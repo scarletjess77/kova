@@ -8,7 +8,7 @@ use std::time::Duration;
 use windows_service::service::{ServiceAccess, ServiceStartType, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-use super::{DID_NOT_START, DISABLED, NOT_ALLOWED, NOT_INSTALLED, NOT_THE_SERVICE, Probe, SERVICE_NAME};
+use super::{DID_NOT_START, DISABLED, NOT_ALLOWED, NOT_INSTALLED, NOT_THE_SERVICE, Probe, REFUSED, SERVICE_NAME};
 
 /// Starts tried within one wait: one that crosses the service stopping itself may need a
 /// second, and a service that keeps ending is not started over and over.
@@ -36,7 +36,7 @@ impl Refusal {
             Self::NotInstalled => NOT_INSTALLED.into(),
             Self::Denied => NOT_ALLOWED.into(),
             Self::Disabled => DISABLED.into(),
-            Self::Other(e) => format!("Could not start the Kova service: {e}"),
+            Self::Other(e) => format!("Could not start the Kova service. Repair it in Settings, TUN mode ({e})"),
         }
     }
 }
@@ -113,7 +113,7 @@ pub(super) async fn bring_up<C: Control, F: Future<Output = Probe>>(control: C, 
         match answers().await {
             Probe::Answers => return Ok(()),
             // The service says why, and how to repair it.
-            Probe::Refuses(why) => return Err(why.unwrap_or_else(|| NOT_INSTALLED.into())),
+            Probe::Refuses(why) => return Err(why.unwrap_or_else(|| REFUSED.into())),
             // Said as it is: the service could not take the pipe's name from it.
             Probe::NotTheService => return Err(NOT_THE_SERVICE.into()),
             Probe::Silent => {}
@@ -217,7 +217,7 @@ mod tests {
             assert_eq!(f.started(), 1);
         }
         let other = Fake::new(&[Ok(State::Stopped)], Err(Refusal::Other("the disk is gone".into())));
-        assert_eq!(bring_up(other, after(NEVER), WAIT).await, Err("Could not start the Kova service: the disk is gone".into()));
+        assert_eq!(bring_up(other, after(NEVER), WAIT).await, Err("Could not start the Kova service. Repair it in Settings, TUN mode (the disk is gone)".into()));
     }
 
     #[tokio::test]
@@ -233,7 +233,7 @@ mod tests {
     #[tokio::test]
     async fn a_service_that_refuses_this_program_is_not_waited_for() {
         let f = Fake::new(&[Ok(State::Busy)], Ok(()));
-        assert_eq!(bring_up(f.clone(), || std::future::ready(Probe::Refuses(None)), WAIT).await, Err(NOT_INSTALLED.into()));
+        assert_eq!(bring_up(f.clone(), || std::future::ready(Probe::Refuses(None)), WAIT).await, Err(REFUSED.into()));
         let why = "The Kova service requires a verified Kova installation. Repair it in Settings, TUN mode.";
         assert_eq!(bring_up(f.clone(), || std::future::ready(Probe::Refuses(Some(why.into()))), WAIT).await, Err(why.into()));
         assert_eq!(f.started(), 0);

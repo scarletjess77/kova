@@ -376,8 +376,18 @@ impl Service {
         if self.installed {
             lock_down(&run).map_err(|e| format!("could not protect Mihomo's folder: {e}"))?;
         }
-        // What this Reload brings in anew, taken out again if it fails.
-        let new: Vec<PathBuf> = files.iter().map(|(name, _)| run.join(name)).filter(|file| !file.exists()).collect();
+        // What the files this Reload writes hold now (`None`: not there), put back if it
+        // fails: the core goes on with the old config, which reads them.
+        let before = files
+            .iter()
+            .map(|(name, _)| run.join(name))
+            .chain([run.join("config.yaml")])
+            .map(|file| match std::fs::read(&file) {
+                Ok(was) => Ok((file, Some(was))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((file, None)),
+                Err(e) => Err(format!("could not read {}: {e}", file.display())),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let loaded = async {
             write_run_files(&run, &config, &files)?;
             // A Mihomo that has exited leaves its port to whoever takes it: the config
@@ -394,8 +404,16 @@ impl Service {
         }
         .await;
         if let Err(e) = loaded {
-            for file in new {
-                let _ = std::fs::remove_file(file);
+            for (file, was) in before {
+                let put_back = match was {
+                    Some(was) => std::fs::write(&file, was),
+                    None => std::fs::remove_file(&file),
+                };
+                if let Err(err) = put_back
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    self.log(&format!("could not put back {}: {err}", file.display()));
+                }
             }
             return Err(e);
         }
@@ -918,13 +936,42 @@ pub fn run_console() -> Result<(), String> {
 
 // ------------------------------------------------------------------------- installation
 
-fn wait_stopped(svc: &windows_service::service::Service) {
+/// Stop the service and wait until it has stopped.
+fn stop_and_wait(svc: &windows_service::service::Service) {
+    wait_stopped(
+        || svc.query_status().map(|s| s.current_state),
+        || {
+            let _ = svc.stop();
+        },
+    );
+}
+
+/// Stop is sent whenever the service is seen running, not once: a start that landed just
+/// before the service was disabled, or one still under way, gets there later.
+fn wait_stopped<E>(mut state: impl FnMut() -> Result<ServiceState, E>, mut stop: impl FnMut()) {
     for _ in 0..50 {
-        match svc.query_status() {
-            Ok(s) if s.current_state == ServiceState::Stopped => return,
-            Err(_) => return,
-            _ => std::thread::sleep(Duration::from_millis(200)),
+        match state() {
+            Ok(ServiceState::Stopped) | Err(_) => return,
+            Ok(ServiceState::Running) => stop(),
+            Ok(_) => {}
         }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// How the service is registered.
+fn service_info(start_type: ServiceStartType) -> ServiceInfo {
+    ServiceInfo {
+        name: OsString::from(SERVICE_NAME),
+        display_name: OsString::from(DISPLAY_NAME),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: installed_binary(),
+        launch_arguments: vec![OsString::from("--service-run")],
+        dependencies: vec![],
+        account_name: None,
+        account_password: None,
     }
 }
 
@@ -976,34 +1023,21 @@ pub fn install() -> Result<(), Failure> {
     let target = installed_binary();
     let access = ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG | ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::CHANGE_CONFIG;
     let existing = manager.open_service(SERVICE_NAME, access).ok();
-    let info = |start_type| ServiceInfo {
-        name: OsString::from(SERVICE_NAME),
-        display_name: OsString::from(DISPLAY_NAME),
-        service_type: ServiceType::OWN_PROCESS,
-        start_type,
-        error_control: ServiceErrorControl::Normal,
-        executable_path: target.clone(),
-        launch_arguments: vec![OsString::from("--service-run")],
-        dependencies: vec![],
-        account_name: None,
-        account_password: None,
-    };
     // Signed-in users may start the service: while its program is replaced it is
     // disabled, so a start can't hold the file. Put back if setup ends before the
     // service is registered anew.
     let mut disabled = None;
     if let Some(svc) = &existing {
-        if let Ok(was) = svc.query_config()
-            && was.start_type != ServiceStartType::Disabled
-            && svc.change_config(&info(ServiceStartType::Disabled)).is_ok()
-        {
-            let info = info(was.start_type);
+        // Disabled also when its settings can't be read; then it is put back as one that
+        // starts with Windows, which anyone can use.
+        let was = svc.query_config().map_or(ServiceStartType::AutoStart, |c| c.start_type);
+        if was != ServiceStartType::Disabled && svc.change_config(&service_info(ServiceStartType::Disabled)).is_ok() {
+            let info = service_info(was);
             disabled = Some(Restore(Some(move || {
                 let _ = svc.change_config(&info);
             })));
         }
-        let _ = svc.stop();
-        wait_stopped(svc);
+        stop_and_wait(svc);
     }
 
     // Revoke legacy enrollments even if an older service executable is restored.
@@ -1049,7 +1083,7 @@ pub fn install() -> Result<(), Failure> {
         }
     }
 
-    let info = info(ServiceStartType::AutoStart);
+    let info = service_info(ServiceStartType::AutoStart);
     if let Some(svc) = &existing {
         svc.change_config(&info).map_err(|e| Failure(EXIT_REGISTER, e.to_string()))?;
     }
@@ -1124,10 +1158,12 @@ pub fn uninstall() -> Result<(), Failure> {
     let parent = home.parent().ok_or_else(|| Failure(EXIT_UNSAFE_PATH, "missing service folder parent".into()))?;
     protected_path::directory(parent).map_err(unsafe_path)?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(|e| Failure(EXIT_NO_ADMIN, e.to_string()))?;
-    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE) {
+    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::CHANGE_CONFIG) {
         Ok(svc) => {
-            let _ = svc.stop();
-            wait_stopped(&svc);
+            // Signed-in users may start the service: disabled first, as in `install`, so a
+            // start can't bring it back before it is removed.
+            let _ = svc.change_config(&service_info(ServiceStartType::Disabled));
+            stop_and_wait(&svc);
             svc.delete().map_err(|e| Failure(EXIT_REMOVE, format!("could not remove the service: {e}")))?;
         }
         Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => {}
@@ -1394,14 +1430,18 @@ mod tests {
         assert!(svc.core.lock().await.is_some(), "the same core goes on");
 
         // A config Mihomo refuses is reported, so the app starts it over; what the
-        // Reload brought in anew goes again.
+        // Reload brought in anew goes again, and what it wrote over comes back.
         let (refusing, _) = controller("400 Bad Request").await;
         *svc.session.lock().await = Some(session(refusing));
-        let other = ("providers/kova-00000000000000bb.yaml".to_string(), LIST.to_string());
-        let answer = svc.handle(reload(app_config(""), me, vec![list.clone(), other.clone()])).await;
-        assert!(!answer.ok && answer.error.unwrap().contains("did not take"));
         let run = home.path().join("run");
-        assert!(run.join(&list.0).exists() && !run.join(&other.0).exists());
+        let config_before = std::fs::read_to_string(run.join("config.yaml")).unwrap();
+        let changed = (list.0.clone(), LIST.replace("example.org", "example.net"));
+        let other = ("providers/kova-00000000000000bb.yaml".to_string(), LIST.to_string());
+        let answer = svc.handle(reload(app_config("mode: global\n"), me, vec![changed, other.clone()])).await;
+        assert!(!answer.ok && answer.error.unwrap().contains("did not take"));
+        assert!(!run.join(&other.0).exists());
+        assert_eq!(std::fs::read_to_string(run.join(&list.0)).unwrap(), kept);
+        assert_eq!(std::fs::read_to_string(run.join("config.yaml")).unwrap(), config_before);
 
         assert!(svc.handle(Request::Stop).await.ok);
         let after = svc.handle(reload(app_config(""), me, Vec::new())).await;
@@ -1535,6 +1575,17 @@ mod tests {
         server.write_all(b"world").await.unwrap();
         client.read_exact(&mut message).await.unwrap();
         assert_eq!(&message, b"world");
+    }
+
+    /// A start that lands just before the service is disabled shows as running only later:
+    /// it is stopped then.
+    #[test]
+    fn a_service_that_starts_late_is_still_stopped() {
+        let mut states = [ServiceState::StartPending, ServiceState::StartPending, ServiceState::Running, ServiceState::StopPending, ServiceState::Stopped].into_iter();
+        let mut stops = 0;
+        wait_stopped(|| states.next().ok_or(()), || stops += 1);
+        assert_eq!(stops, 1);
+        assert_eq!(states.next(), None, "waited until it had stopped");
     }
 
     /// The installed service takes as a Start's owner only the process that sent it.

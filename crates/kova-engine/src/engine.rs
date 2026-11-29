@@ -407,6 +407,15 @@ pub struct Engine {
     /// The kill switch is holding: the connection dropped and the system proxy stays on
     /// until it is back or the user disconnects.
     holding: std::sync::atomic::AtomicBool,
+    /// The hold is from a connection that had TUN: it comes back with TUN or not at all.
+    held_tun: std::sync::atomic::AtomicBool,
+    /// The id of the connection brought back for such a hold, 0 if none: TUN failing there,
+    /// which Mihomo may say only after it answers, takes it down again.
+    strict_run: std::sync::atomic::AtomicU64,
+    /// How many such connections in a row lost TUN that way.
+    tun_losses: std::sync::atomic::AtomicUsize,
+    /// Numbers the drops, so a newer one's reconnects replace an older one's.
+    drops: std::sync::atomic::AtomicU64,
     /// Counts disconnects (`stop`). A connect or reconnect in progress watches it and
     /// gives up when it changes, so Disconnect never waits for one to finish (see
     /// `start_with`).
@@ -465,6 +474,27 @@ impl Drop for AbortOnDrop {
         }
     }
 }
+
+/// A connect that was asked for TUN and can't have it, for `why`. It goes on without TUN
+/// only when `optional` (TUN was never set up here), and never while the kill switch holds
+/// for a connection that had TUN (`held_tun`), whose traffic would go around the tunnel.
+/// `Ok` is the warning to show.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn without_tun(why: String, optional: bool, held_tun: bool) -> Result<String> {
+    if optional && !held_tun { Ok(why) } else { Err(Error::Core(why)) }
+}
+
+/// A connection the kill switch is to bring back.
+struct Dropped {
+    /// The proxy port the system proxy still leads to.
+    port: Option<u16>,
+    /// Seconds to wait before each try.
+    waits: &'static [u64],
+    /// Which drop this is (see `Engine::drops`).
+    seq: u64,
+}
+
+const RECONNECT_WAITS: &[u64] = &[2, 5, 10];
 
 /// The host of a provider address, lower case, when Kova may download from it. None for
 /// a host that is only this computer or an unusable address (`localhost`, loopback,
@@ -761,6 +791,10 @@ impl Engine {
             delay_run: Default::default(),
             network_dns: Default::default(),
             holding: Default::default(),
+            held_tun: Default::default(),
+            strict_run: Default::default(),
+            tun_losses: Default::default(),
+            drops: Default::default(),
             stops: watch::channel(0).0,
             service_started: Default::default(),
             events,
@@ -892,7 +926,9 @@ impl Engine {
         // Turning the kill switch (or the system proxy) off lets go of a hold.
         if (!new.kill_switch || !new.system_proxy) && self.holding.load(std::sync::atomic::Ordering::Relaxed) {
             let _run = self.run.lock().await;
-            if self.holding.swap(false, std::sync::atomic::Ordering::Relaxed) && !self.status().running {
+            let held = self.holding.load(std::sync::atomic::Ordering::Relaxed);
+            self.lift_hold();
+            if held && !self.status().running {
                 let _ = self.release_proxy();
                 self.set_status(|s| s.error = None);
             }
@@ -2056,7 +2092,7 @@ impl Engine {
             r = launch(opts.clone()) => Some(r),
             _ = async { let _ = cancel.wait_for(|e| *e != epoch).await; } => None,
         };
-        let Some(launched) = launched else {
+        let Some(mut launched) = launched else {
             if self.service_started.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 // The lock is held here and a disconnect waits for it: a service that
                 // doesn't answer must not keep it for long.
@@ -2087,9 +2123,23 @@ impl Engine {
             });
             return Ok(());
         };
+        // Mihomo goes on without a TUN that failed to start: while the kill switch holds
+        // for a connection that had TUN, that is no connection.
+        let tun_failed = self.tun_error.read().unwrap().clone();
+        if let Some(why) = tun_failed
+            && self.held_tun.load(std::sync::atomic::Ordering::SeqCst)
+            && launched.as_ref().is_ok_and(|(r, _)| r.tun_active)
+            && let Ok((r, _)) = std::mem::replace(&mut launched, Err(Error::Core(why)))
+        {
+            r.shutdown().await;
+        }
         match launched {
             Ok((r, plan)) => {
-                self.holding.store(false, std::sync::atomic::Ordering::Relaxed);
+                let strict = self.held_tun.load(std::sync::atomic::Ordering::SeqCst) && r.tun_active;
+                self.lift_hold();
+                if !strict {
+                    self.tun_losses.store(0, std::sync::atomic::Ordering::SeqCst);
+                }
                 let kind = r.front_kind;
                 let run_id = r.id;
                 let sidecar = r.sidecar.is_some();
@@ -2114,6 +2164,9 @@ impl Engine {
                     s.tun_active = tun_active;
                     s.warning = warning;
                 });
+                self.strict_run.store(if strict { run_id } else { 0 }, std::sync::atomic::Ordering::SeqCst);
+                // TUN may have failed since it was looked at above.
+                self.check_strict_tun();
                 drop(run);
                 // A disconnect from here on has taken the connection down (or will): leave
                 // it alone, and don't set the system proxy for it.
@@ -2173,7 +2226,7 @@ impl Engine {
     /// Disconnect fully. For the user's own disconnect see [`Engine::disconnect`].
     pub async fn stop(&self) -> Result<()> {
         // Disconnecting lifts the kill switch.
-        self.holding.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.lift_hold();
         // Before waiting for the lock: a connect that holds it gives up on seeing this.
         self.cancel_start();
         // The lock stays held through the shutdown, so a connect can't overlap it.
@@ -2183,7 +2236,7 @@ impl Engine {
 
     async fn stop_locked(&self, mut run: tokio::sync::MutexGuard<'_, Option<Running>>) -> Result<()> {
         // Again under the lock: a dropped connection cleaned up meanwhile sets the hold.
-        self.holding.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.lift_hold();
         let taken = run.take();
         self.set_status(|s| s.busy = true);
         let proxy = self.release_proxy();
@@ -2373,6 +2426,25 @@ impl Engine {
                 s.warning = Some(text);
             });
         }
+        self.check_strict_tun();
+    }
+
+    fn lift_hold(&self) {
+        self.holding.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.held_tun.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// TUN failed on a connection brought back to have it: it is taken down as a dropped
+    /// one, and the hold is back. Called both when TUN fails and when such a connection is
+    /// first noted, as either can come last.
+    fn check_strict_tun(&self) {
+        let id = self.strict_run.load(std::sync::atomic::Ordering::SeqCst);
+        let Some(why) = self.tun_error.read().unwrap().clone() else { return };
+        if id == 0 || !self.settings().kill_switch {
+            return;
+        }
+        let Some(engine) = self.me.upgrade() else { return };
+        tokio::spawn(async move { engine.drop_run(id, why).await });
     }
 
     fn log_sink(&self, quiet: bool) -> LineSink {
@@ -2519,6 +2591,9 @@ impl Engine {
         }
 
         // Mihomo in front, with an Xray sidecar for nodes only Xray can run.
+        // A reconnect, or a connect, while the kill switch holds for a connection with TUN.
+        #[cfg_attr(target_os = "android", allow(unused_variables))]
+        let held_tun = self.held_tun.load(std::sync::atomic::Ordering::SeqCst);
         // TUN needs elevated rights. Without them, Mihomo runs inside the Kova service.
         // Only Windows switches to the service on its own; elsewhere this stays as set here.
         #[cfg_attr(not(windows), allow(unused_mut))]
@@ -2547,13 +2622,13 @@ impl Engine {
                 }
                 _ => {
                     opts.tun.enabled = false;
-                    warning = Some("TUN mode needs network rights once. Allow them in Settings, TUN mode".to_string());
+                    warning = Some(without_tun("TUN mode needs network rights once. Allow them in Settings, TUN mode".into(), true, held_tun)?);
                 }
             }
             #[cfg(target_os = "macos")]
             {
                 opts.tun.enabled = false;
-                warning = Some("TUN mode on macOS needs Kova to run as administrator for now".to_string());
+                warning = Some(without_tun("TUN mode on macOS needs Kova to run as administrator for now".into(), true, held_tun)?);
             }
             // An installed service that is stopped is started here; a latency test
             // (`quiet`) has no use for it.
@@ -2561,8 +2636,12 @@ impl Engine {
             match if quiet { Err(crate::service::NOT_INSTALLED.to_string()) } else { crate::service::ensure_running().await } {
                 Ok(()) => via_service = true,
                 Err(why) => {
+                    // A service that is installed and can't be used is not passed over:
+                    // any program can hold the stopped service's pipe, and the traffic
+                    // asked into the tunnel would go direct.
+                    let optional = why == crate::service::NOT_INSTALLED;
+                    warning = Some(without_tun(why, optional, held_tun)?);
                     opts.tun.enabled = false;
-                    warning = Some(why);
                 }
             }
         }
@@ -3049,56 +3128,79 @@ impl Engine {
                 };
                 if let Some(msg) = died {
                     // Shutdown aborts the watchdog along with the other tasks for this run.
-                    tokio::spawn(async move {
-                        let mut guard = engine.run.lock().await;
-                        // A disconnect or reconnect can win the lock and take this run first.
-                        if guard.as_ref().map(|r| r.id) != Some(id) {
-                            return;
-                        }
-                        let r = guard.take();
-                        let settings = engine.settings();
-                        let kill_switch = settings.kill_switch;
-                        engine.holding.store(kill_switch, std::sync::atomic::Ordering::Relaxed);
-                        let hold_requested = kill_switch && settings.system_proxy;
-                        let port = engine.status().mixed_port;
-                        let held_port = (hold_requested && engine.proxy_holds(port)).then_some(port);
-                        if !hold_requested {
-                            let _ = engine.release_proxy();
-                        }
-                        if let Some(r) = r {
-                            r.shutdown().await;
-                        }
-                        engine.set_status(|s| {
-                            s.running = false;
-                            s.busy = false;
-                            s.core = None;
-                            s.sidecar = false;
-                            s.since = None;
-                            s.tun_active = false;
-                            s.error = Some(msg);
-                        });
-                        engine.emit(Event::Traffic { up: 0, down: 0, up_total: 0, down_total: 0 });
-                        drop(guard);
-                        if kill_switch {
-                            engine.reconnect_after_drop(held_port).await;
-                        }
-                    });
+                    tokio::spawn(async move { engine.drop_run(id, msg).await });
                     return;
                 }
             }
         })
     }
 
+    /// Connection `id` dropped, for `why`: clean up after it, and with the kill switch
+    /// bring it back. Nothing to do when it is no longer the current one.
+    async fn drop_run(&self, id: u64, why: String) {
+        if let Some(dropped) = self.take_down(id, why).await {
+            self.reconnect_after_drop(dropped).await;
+        }
+    }
+
+    /// The cleaning up of `drop_run`. `Some` when the kill switch is to bring it back.
+    async fn take_down(&self, id: u64, why: String) -> Option<Dropped> {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let mut guard = self.run.lock().await;
+        // A disconnect or reconnect can win the lock and take this run first.
+        if guard.as_ref().map(|r| r.id) != Some(id) {
+            return None;
+        }
+        let r = guard.take()?;
+        let settings = self.settings();
+        let kill_switch = settings.kill_switch;
+        // One brought back with TUN counts as having had it, also when that is what failed.
+        let strict = self.strict_run.swap(0, SeqCst) == id;
+        let tun_failed = self.tun_error.read().unwrap().is_some();
+        let had_tun = r.tun_active && (strict || !tun_failed);
+        // A TUN that keeps failing is not tried for ever.
+        let losses = if strict && tun_failed {
+            self.tun_losses.fetch_add(1, SeqCst) + 1
+        } else {
+            self.tun_losses.store(0, SeqCst);
+            0
+        };
+        self.held_tun.store(kill_switch && had_tun, SeqCst);
+        self.holding.store(kill_switch, Relaxed);
+        let seq = self.drops.fetch_add(1, SeqCst) + 1;
+        let hold_requested = kill_switch && settings.system_proxy;
+        let port = self.status().mixed_port;
+        let held_port = (hold_requested && self.proxy_holds(port)).then_some(port);
+        if !hold_requested {
+            let _ = self.release_proxy();
+        }
+        r.shutdown().await;
+        self.set_status(|s| {
+            s.running = false;
+            s.busy = false;
+            s.core = None;
+            s.sidecar = false;
+            s.since = None;
+            s.tun_active = false;
+            s.error = Some(why);
+        });
+        self.emit(Event::Traffic { up: 0, down: 0, up_total: 0, down_total: 0 });
+        drop(guard);
+        let waits = &RECONNECT_WAITS[losses.min(RECONNECT_WAITS.len())..];
+        kill_switch.then_some(Dropped { port: held_port, waits, seq })
+    }
+
     /// The kill switch: try to bring the connection back a few times while apps stay
     /// offline. Stops as soon as the user disconnects (which lifts the hold).
-    async fn reconnect_after_drop(&self, held_port: Option<u16>) {
-        use std::sync::atomic::Ordering::Relaxed;
+    async fn reconnect_after_drop(&self, dropped: Dropped) {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let Dropped { port: held_port, waits, seq } = dropped;
         let mut kept_proxy = held_port.is_some();
-        for wait in [2, 5, 10] {
+        for &wait in waits {
             tokio::time::sleep(Duration::from_secs(wait)).await;
             // The count first: a disconnect after this makes the start give up.
             let epoch = self.stop_epoch();
-            if !self.holding.load(Relaxed) || self.status().running {
+            if !self.holding.load(Relaxed) || self.status().running || self.drops.load(SeqCst) != seq {
                 return;
             }
             kept_proxy &= held_port.is_some_and(|port| self.proxy_holds(port));
@@ -3113,7 +3215,7 @@ impl Engine {
                 return;
             }
         }
-        if !self.holding.load(Relaxed) {
+        if !self.holding.load(Relaxed) || self.drops.load(SeqCst) != seq {
             return;
         }
         // Still leading to Kova's port, also when edited meanwhile: the hold stays, and
@@ -3122,7 +3224,7 @@ impl Engine {
             self.set_status(|s| s.error = Some("The connection dropped. The kill switch keeps apps offline until you connect again or disconnect".into()));
         } else {
             // There is no verified proxy hold left.
-            self.holding.store(false, Relaxed);
+            self.lift_hold();
             self.set_status(|s| s.error = Some("The connection dropped and couldn't be restored. Connect again".into()));
         }
     }
@@ -4147,6 +4249,136 @@ mod update_tests {
         s.system_proxy = false;
         s.core.presets.clear();
         s.core.mixed_port = super::free_port().unwrap();
+    }
+
+    #[test]
+    fn tun_is_passed_over_only_when_never_set_up_and_nothing_is_held() {
+        let why = || "why".to_string();
+        assert_eq!(super::without_tun(why(), true, false).unwrap(), "why");
+        for (optional, held_tun) in [(false, false), (true, true), (false, true)] {
+            assert_eq!(super::without_tun(why(), optional, held_tun).unwrap_err().to_string(), "why", "{optional} {held_tun}");
+        }
+    }
+
+    /// A launch that brings up a harmless program as the core, with TUN or without, and
+    /// decides as `launch` does when TUN can't be had (`unavailable`). `tun_failure` is
+    /// what Mihomo has said about TUN by the time it answers.
+    async fn fake_start(e: &Engine, tun: bool, unavailable: bool, tun_failure: Option<&str>) -> crate::Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let launch = async {
+            *e.tun_error.write().unwrap() = tun_failure.map(str::to_string);
+            if unavailable {
+                super::without_tun("no TUN".into(), true, e.held_tun.load(SeqCst))?;
+            }
+            #[cfg(windows)]
+            let (bin, args) = (std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("PING.EXE"), ["-n", "60", "127.0.0.1"].as_slice());
+            #[cfg(not(windows))]
+            let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
+            let core = CoreProcess::spawn("mihomo", &bin, args, &e.paths.runtime_dir(), &[], Arc::new(|_, _| {}))?;
+            let run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None };
+            Ok((run, kova_core::compat::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }))
+        };
+        e.start_with(e.stop_epoch(), |_| launch).await
+    }
+
+    /// An engine with the kill switch on, for tests that drop connections.
+    fn kill_switched(dir: &std::path::Path) -> Arc<Engine> {
+        let e = Engine::new(dir).unwrap();
+        quiet_settings(&e);
+        e.settings.write().unwrap().kill_switch = true;
+        std::fs::create_dir_all(e.paths.runtime_dir()).unwrap();
+        // So a connect doesn't go looking for the routing data.
+        std::fs::create_dir_all(e.paths.cores_dir()).unwrap();
+        for f in crate::geodata::FILES {
+            std::fs::write(e.paths.cores_dir().join(f), b"x").unwrap();
+        }
+        e
+    }
+
+    /// A connection that never had TUN comes back without it; one that had TUN does not.
+    #[tokio::test]
+    async fn only_a_dropped_connection_with_tun_must_come_back_with_it() {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        for (had_tun, failed_at_start) in [(false, None), (true, Some("TUN couldn't start")), (true, None)] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = kill_switched(dir.path());
+            fake_start(&e, had_tun, false, failed_at_start).await.unwrap();
+            let id = e.run_id().await.unwrap();
+            assert!(e.take_down(id, "the core ended".into()).await.is_some());
+            let strict = had_tun && failed_at_start.is_none();
+            assert!(e.holding.load(Relaxed));
+            assert_eq!(e.held_tun.load(SeqCst), strict);
+
+            let again = fake_start(&e, true, true, None).await;
+            assert_eq!(again.is_err(), strict, "{had_tun} {failed_at_start:?}");
+            assert_eq!(e.status().running, !strict);
+            assert_eq!(e.holding.load(Relaxed), strict, "the hold stays until it is back");
+            e.stop().await.unwrap();
+            assert!(!e.holding.load(Relaxed) && !e.held_tun.load(SeqCst));
+        }
+    }
+
+    /// While the kill switch holds for a connection with TUN, a reconnect whose TUN failed
+    /// to start is no connection, and the hold stays.
+    #[tokio::test]
+    async fn a_held_reconnect_does_not_go_on_without_tun() {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        e.holding.store(true, Relaxed);
+        e.held_tun.store(true, SeqCst);
+        let err = fake_start(&e, true, false, Some("TUN couldn't start")).await.unwrap_err();
+        assert_eq!(err.to_string(), "TUN couldn't start");
+        assert!(e.run.lock().await.is_none() && !e.status().running);
+        assert!(e.holding.load(Relaxed) && e.held_tun.load(SeqCst), "the hold stays");
+    }
+
+    /// Mihomo may say that TUN failed only after it answers: a connection brought back for
+    /// one with TUN is then taken down, and the hold is back.
+    #[tokio::test]
+    async fn a_late_tun_failure_takes_a_brought_back_connection_down() {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        e.holding.store(true, Relaxed);
+        e.held_tun.store(true, SeqCst);
+        fake_start(&e, true, false, None).await.unwrap();
+        assert!(e.status().running && !e.holding.load(Relaxed));
+        e.log_sink(false)("mihomo", r#"time="x" level=error msg="Start TUN listening error: in use""#);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while e.status().running || e.run.lock().await.is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("taken down");
+        assert!(e.holding.load(Relaxed) && e.held_tun.load(SeqCst));
+        assert!(e.status().error.is_some_and(|why| why.contains("in use")));
+        e.stop().await.unwrap();
+
+        // An ordinary connection stays up with the warning.
+        fake_start(&e, true, false, None).await.unwrap();
+        e.log_sink(false)("mihomo", r#"time="x" level=error msg="Start TUN listening error: in use""#);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(e.status().running && !e.status().tun_active);
+        e.stop().await.unwrap();
+    }
+
+    /// A TUN that fails on every reconnect is tried fewer times each round, then no more.
+    #[tokio::test]
+    async fn a_tun_that_keeps_failing_is_not_tried_for_ever() {
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        e.holding.store(true, Relaxed);
+        e.held_tun.store(true, SeqCst);
+        for left in [2, 1, 0, 0] {
+            fake_start(&e, true, false, None).await.unwrap();
+            let id = e.run_id().await.unwrap();
+            *e.tun_error.write().unwrap() = Some("TUN couldn't start".into());
+            let dropped = e.take_down(id, "TUN couldn't start".into()).await.unwrap();
+            assert_eq!(dropped.waits.len(), left);
+        }
     }
 
     /// Make `e` hold a connection made from what the active profile gives now, as a

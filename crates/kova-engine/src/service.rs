@@ -29,7 +29,9 @@ pub const NOT_ALLOWED: &str = "This account may not start the Kova service. Repa
 pub const DISABLED: &str = "The Kova service is disabled in Windows. Repair it in Settings, TUN mode";
 pub const DID_NOT_START: &str = "The Kova service did not start. Try again, or remove it and install it again in Settings, TUN mode";
 /// Another program answers where the installed service should: reinstalling won't help.
-pub const NOT_THE_SERVICE: &str = "Something other than the Kova service holds its pipe, so Kova didn't send it the connection";
+pub const NOT_THE_SERVICE: &str = "Something other than the Kova service holds its pipe, so Kova didn't send it the connection. Restart the computer, or turn TUN mode off to connect without it";
+/// The service turned the request down and gave no reason.
+pub const REFUSED: &str = "The Kova service refused the request. Repair it in Settings, TUN mode";
 
 #[cfg(windows)]
 mod start;
@@ -193,7 +195,8 @@ async fn ensure_running_at(name: &str) -> Result<(), String> {
         }
         match probe(name).await {
             Probe::Answers => Ok(()),
-            Probe::Refuses(Some(why)) => Err(why),
+            // Never "not installed": only that lets a connect go on without TUN.
+            Probe::Refuses(why) => Err(why.unwrap_or_else(|| REFUSED.into())),
             _ => Err(NOT_INSTALLED.into()),
         }
     }

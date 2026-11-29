@@ -75,11 +75,11 @@ impl Engine {
     /// otherwise, and when asked again while it stays, this is [`Engine::stop`]. Every
     /// other reason to disconnect calls `stop`.
     pub async fn disconnect(&self) -> crate::Result<()> {
-        self.holding.store(false, SeqCst);
+        self.lift_hold();
         self.cancel_start();
         let mut run = self.run.lock().await;
         // Again under the lock: a dropped connection cleaned up meanwhile sets the hold.
-        self.holding.store(false, SeqCst);
+        self.lift_hold();
         if self.start_draining(&mut run).await {
             return Ok(());
         }

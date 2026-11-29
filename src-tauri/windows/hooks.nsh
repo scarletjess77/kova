@@ -9,6 +9,7 @@ Var KovaPath
 Var KovaObjectIsDirectory
 Var KovaTrusted
 Var KovaRequireExe
+Var KovaFolderOnly
 Var KovaHelperStatus
 Var KovaProxyStatus
 Var KovaServiceStatus
@@ -283,7 +284,9 @@ Function ${PREFIX}KovaCheckInstall
     ${EndIf}
     IntOp $3 $3 + 1
   ${EndWhile}
-  Call ${PREFIX}KovaCheckTree
+  ${If} $KovaFolderOnly != 1
+    Call ${PREFIX}KovaCheckTree
+  ${EndIf}
   ${If} $KovaTrusted == 1
   ${AndIf} $KovaRequireExe == 1
     StrCpy $KovaPath "$INSTDIR\${MAINBINARYNAME}.exe"
@@ -436,6 +439,32 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; The service's own folder, which Kova removes with the service. Deleted only when it and
+; the folders above it are plain folders that only administrators can change. What is in
+; it is not checked one by one (it holds hard links, which that check refuses): only
+; administrators can have put it there, and rmdir removes a link without following it.
+!macro KOVA_REMOVE_SERVICE_FOLDER
+  ${If} ${FileExists} "$PROGRAMFILES64\Kova Service\*.*"
+    Push $INSTDIR
+    ; What the check says of Kova's own folder is still needed afterwards.
+    Push $KovaTrusted
+    StrCpy $INSTDIR "$PROGRAMFILES64\Kova Service"
+    StrCpy $KovaFolderOnly 1
+    !insertmacro KOVA_CHECK_HOOK_PATH "un." 0
+    StrCpy $KovaFolderOnly 0
+    ${If} $KovaTrusted == 1
+      DetailPrint "Removing $INSTDIR"
+      nsExec::ExecToLog '"$SYSDIR\cmd.exe" /d /c rmdir /s /q "$INSTDIR"'
+      Pop $R8
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\*.*"
+      !insertmacro KOVA_WARNING "Kova could not remove $INSTDIR. Delete that folder as administrator."
+    ${EndIf}
+    Pop $KovaTrusted
+    Pop $INSTDIR
+  ${EndIf}
+!macroend
+
 ; An uninstall must always finish, also with kova.exe gone (an antivirus quarantine) or
 ; the folder no longer protected: warn and carry on. An executable that can't be verified
 ; is not run.
@@ -458,6 +487,9 @@ FunctionEnd
   ${If} $KovaServiceStatus != "0"
     ; Windows' own tool removes the service when Kova can't.
     DetailPrint "Removing the Kova service with sc.exe"
+    ; Signed-in users may start it: disabled first, so nobody does between these steps.
+    nsExec::ExecToLog '"$SYSDIR\sc.exe" config KovaService start= disabled'
+    Pop $KovaServiceStatus
     nsExec::ExecToLog '"$SYSDIR\sc.exe" stop KovaService'
     Pop $KovaServiceStatus
     nsExec::ExecToLog '"$SYSDIR\sc.exe" delete KovaService'
@@ -483,6 +515,10 @@ FunctionEnd
     DetailPrint "Removing the Kova firewall rule"
     nsExec::ExecToLog '"$SYSDIR\netsh.exe" advfirewall firewall delete rule name="Kova TUN service"'
     Pop $R8
+    ; Not while the service is still there: its program runs from that folder.
+    ${If} $KovaServiceStatus == "0"
+      !insertmacro KOVA_REMOVE_SERVICE_FOLDER
+    ${EndIf}
   ${EndIf}
   StrCpy $KovaProxyStatus "kova.exe was not run"
   ${If} $KovaTrusted == 1
