@@ -1,44 +1,60 @@
-name: Windows 0.4.1 installer smoke
+name: Windows 0.4.1 draft installer smoke
 
 on:
   push:
     branches: [qa/v0.4.1-windows]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   installer:
+    if: github.repository == 'scarletjess77/kova'
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 20
+    permissions:
+      # GitHub exposes draft releases to callers with repository push access.
+      contents: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-      - run: npm ci
-      - name: Bundle the pinned release cores
-        run: cargo run -q -p kova-engine --example bundle_cores -- src-tauri/resources/cores
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build the unsigned 0.4.1 NSIS candidate
+      - name: Download the exact Windows EXE from the v0.4.1 draft
+        id: draft
+        timeout-minutes: 5
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $config = Join-Path $env:RUNNER_TEMP kova-smoke-tauri.json
-          '{"bundle":{"createUpdaterArtifacts":false,"resources":{"resources/cores/":"cores/"}}}' |
-            Set-Content -LiteralPath $config -Encoding utf8
-          npm run tauri -- build --bundles nsis --config $config
-      - name: Run unsigned pre-tag smoke preflight
+          #Requires -Version 7.4
+          $repoApi = "repos/$env:GITHUB_REPOSITORY"
+          $drafts = @(gh api "$repoApi/releases?per_page=100" --paginate --jq '.[] | select(.tag_name == "v0.4.1" and .draft == true) | {id, assets}')
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list draft releases.' }
+          if ($drafts.Count -ne 1) { throw 'Expected exactly one v0.4.1 draft release.' }
+          $draft = $drafts[0] | ConvertFrom-Json
+          $assetName = 'Kova_0.4.1_Windows.exe'
+          $assets = @($draft.assets | Where-Object { $_.name -ceq $assetName })
+          if ($assets.Count -ne 1) { throw "Expected exactly one $assetName on draft $($draft.id)." }
+          $asset = $assets[0]
+          if ($asset.state -cne 'uploaded' -or $asset.id -le 0 -or $asset.size -le 0 -or
+              $asset.digest -notmatch '\Asha256:[0-9a-fA-F]{64}\z') {
+            throw "Draft asset $assetName requires a completed upload and a GitHub SHA-256 digest."
+          }
+          $sha256 = $asset.digest.Substring(7)
+          $path = Join-Path $env:RUNNER_TEMP $assetName
+          # PowerShell 7.4+ preserves the native stdout bytes in this redirect.
+          gh api "$repoApi/releases/assets/$($asset.id)" --header 'Accept: application/octet-stream' > $path
+          if ($LASTEXITCODE -ne 0) { throw "Could not download draft asset $($asset.id)." }
+          if ((Get-Item -LiteralPath $path).Length -ne $asset.size -or
+              (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $sha256) {
+            throw "Downloaded $assetName differs from the uploaded asset metadata."
+          }
+          Write-Host "Verified draft release $($draft.id), asset $($asset.id), SHA-256 $sha256"
+          "sha256=$sha256" >> $env:GITHUB_OUTPUT
+      - name: Smoke-test the verified draft installer
         timeout-minutes: 15
         shell: pwsh
+        env:
+          DRAFT_SHA256: ${{ steps.draft.outputs.sha256 }}
         run: |
-          ./scripts/windows-installer-smoke.ps1 `
-            -CandidateInstaller target/release/bundle/nsis/Kova_0.4.1_x64-setup.exe `
-            -CandidateApp target/release/kova.exe `
-            -StagedCores src-tauri/resources/cores
+          $installer = Join-Path $env:RUNNER_TEMP 'Kova_0.4.1_Windows.exe'
+          ./scripts/windows-installer-smoke.ps1 -CandidateInstaller $installer -DraftInstallerSha256 $env:DRAFT_SHA256

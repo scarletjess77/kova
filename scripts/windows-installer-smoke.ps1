@@ -2,7 +2,8 @@
 [CmdletBinding(DefaultParameterSetName = 'Preflight')]
 param(
     [Parameter(Mandatory)][string]$CandidateInstaller,
-    [Parameter(Mandatory, ParameterSetName = 'Preflight')][string]$CandidateApp,
+    [Parameter(Mandatory, ParameterSetName = 'Preflight', HelpMessage = 'The executable packaged inside the NSIS installer.')]
+    [string]$CandidateApp,
     [Parameter(Mandatory, ParameterSetName = 'Draft')]
     [ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$DraftInstallerSha256,
     [Parameter(Mandatory, ParameterSetName = 'Preflight')]
@@ -26,6 +27,7 @@ $started = Get-Date
 $temp = Join-Path $env:RUNNER_TEMP 'kova-installer-smoke'
 $installDir = Join-Path $env:ProgramFiles 'Kova'
 $serviceDir = Join-Path $env:ProgramFiles 'Kova Service'
+$serviceCoreDir = Join-Path $serviceDir 'cores'
 $appExe = Join-Path $installDir 'kova.exe'
 $uninstaller = Join-Path $installDir 'uninstall.exe'
 $serviceExe = Join-Path $serviceDir 'kova-service.exe'
@@ -96,32 +98,45 @@ function Get-Sha256([string]$Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Assert-PeProductVersion([string]$Path, [string]$Version) {
+    $actual = (Get-Item -LiteralPath $Path).VersionInfo.ProductVersion
+    if ($actual -ne $Version) {
+        throw "Expected PE product version $Version at $Path, found '$actual'."
+    }
+}
+
 function Assert-Installer([string]$Path, [string]$Version, [string]$ExpectedHash) {
     $hash = Get-Sha256 $Path
     if ($ExpectedHash -and $hash -ne $ExpectedHash) {
         throw "Installer $Version SHA-256 was $hash, expected $ExpectedHash."
     }
-    $info = (Get-Item -LiteralPath $Path).VersionInfo
-    if ($info.ProductVersion -ne $Version) {
-        throw "Expected installer version $Version at $Path, found '$($info.ProductVersion)'."
-    }
+    Assert-PeProductVersion $Path $Version
     Write-Host "Installer $Version at $Path SHA-256 $hash"
 }
 
-function Assert-CorePayload {
+function Test-ServiceCoreFile([string]$Name) {
+    $Name -eq 'mihomo.exe' -or $Name.EndsWith('.dat', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Assert-CoreFile([string]$Path, [string]$ExpectedHash) {
+    $hash = Get-Sha256 $Path
+    if ($ExpectedHash -and $hash -ne $ExpectedHash) {
+        throw "Core payload at $Path has SHA-256 $hash, expected $ExpectedHash."
+    }
+    Write-Host "Core payload at $Path SHA-256 $hash"
+    $hash
+}
+
+function Assert-CorePayload([hashtable]$RetainedServiceCores = @{}) {
     foreach ($file in $coreHashes.Keys) {
-        $paths = @(Join-Path $installDir "cores\$file")
-        # The service seeds Mihomo and routing data from the installer.
-        if ($file -eq 'mihomo.exe' -or $file.EndsWith('.dat', [StringComparison]::OrdinalIgnoreCase)) {
-            $paths += Join-Path $serviceDir "cores\$file"
+        $appCoreHash = Assert-CoreFile (Join-Path $installDir "cores\$file") $coreHashes[$file]
+        $servicePath = Join-Path $serviceCoreDir $file
+        if ((Test-ServiceCoreFile $file) -and -not $RetainedServiceCores.ContainsKey($servicePath)) {
+            $null = Assert-CoreFile $servicePath $appCoreHash
         }
-        foreach ($path in $paths) {
-            $hash = Get-Sha256 $path
-            if ($coreHashes[$file] -and $hash -ne $coreHashes[$file]) {
-                throw "Core payload at $path has SHA-256 $hash, expected $($coreHashes[$file])."
-            }
-            Write-Host "Core payload at $path SHA-256 $hash"
-        }
+    }
+    foreach ($cached in $RetainedServiceCores.GetEnumerator()) {
+        $null = Assert-CoreFile $cached.Key $cached.Value
     }
 }
 
@@ -153,6 +168,7 @@ function Assert-Installed([string]$Version, [string]$ExpectedHash, [switch]$Keep
         throw 'The original uninstall entry was replaced during an in-place install.'
     }
 
+    Assert-PeProductVersion $appExe $Version
     $appHash = Get-Sha256 $appExe
     if ($ExpectedHash -and $appHash -ne $ExpectedHash) {
         throw "Installed app SHA-256 $appHash differs from expected $ExpectedHash."
@@ -174,7 +190,7 @@ function Assert-Installed([string]$Version, [string]$ExpectedHash, [switch]$Keep
     if ($serviceHash -ne $appHash) {
         throw "Running service SHA-256 $serviceHash differs from installed app SHA-256 $appHash."
     }
-    Write-Host "Installed Kova $Version at $appExe SHA-256 $appHash"
+    Write-Host "Installed Kova PE $Version at $appExe SHA-256 $appHash"
     Write-Host "Running KovaService PID $($service.ProcessId) created $($process.CreationDate.ToString('o')) at $serviceExe SHA-256 $serviceHash"
     [pscustomobject]@{ ProcessId = $service.ProcessId; Created = $process.CreationDate; AppHash = $appHash }
 }
@@ -239,7 +255,7 @@ try {
         }
     } else {
         foreach ($file in $requiredCores) { $coreHashes[$file] = $null }
-        $checks.Add('Staging was unavailable. Core paths and installed hashes are logged.')
+        $checks.Add('Compared newly seeded service core files with the installed application payload.')
     }
 
     $phase = 'v0.4.0 download and silent install'
@@ -269,6 +285,16 @@ try {
     }
 
     $phase = 'in-place upgrade to v0.4.1'
+    # The service installer seeds missing files and preserves its existing cache.
+    $retainedServiceCores = @{}
+    if (Test-Path -LiteralPath $serviceCoreDir -PathType Container) {
+        foreach ($file in Get-ChildItem -LiteralPath $serviceCoreDir -File) {
+            if (Test-ServiceCoreFile $file.Name) {
+                $retainedServiceCores[$file.FullName] = Get-Sha256 $file.FullName
+                Write-Host "Pre-upgrade service cache at $($file.FullName) SHA-256 $($retainedServiceCores[$file.FullName])"
+            }
+        }
+    }
     $upgradeStarted = Get-Date
     Invoke-InstallerProcess 'upgrade-install' $CandidateInstaller '/S'
     $upgradedState = Assert-Installed '0.4.1' $candidateHash -KeepMarker
@@ -279,9 +305,10 @@ try {
         throw 'The upgrade left the baseline app bytes installed.'
     }
     $candidateHash = $upgradedState.AppHash
-    Assert-CorePayload
+    Assert-CorePayload $retainedServiceCores
     Assert-Fixtures
     $checks.Add('Upgraded in place to v0.4.1, replaced the running service and retained registration and user data.')
+    $checks.Add('Verified preservation of existing service core and routing files during upgrade.')
 
     $phase = 'repair a missing service with the same candidate installer'
     Invoke-InstallerProcess 'remove-service-for-repair' $appExe '--service-uninstall'
@@ -309,7 +336,7 @@ try {
     Invoke-Uninstall 'fresh-uninstall'
     $checks.Add('Installed v0.4.1 from a clean state and silently uninstalled it.')
     if ($StagedCores) {
-        $checks.Add('Verified installed application and service core payloads against pinned staging hashes.')
+        $checks.Add('Matched application payloads and newly seeded service files against pinned staging hashes.')
     }
 } catch {
     $checks.Add("Failed during $phase. See the job log for the error.")
