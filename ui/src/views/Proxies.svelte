@@ -19,6 +19,23 @@
   let view = $derived(app.layout.proxies!);
   let viewOpen = $state(false);
   const setView = (k: 'compact' | 'protocol' | 'transport' | 'cores' | 'address') => app.saveLayout({ ...app.layout, proxies: { ...view, [k]: !view[k] } });
+  // The list hangs under the button's end. The toolbar wraps, so the button can end up
+  // near either side of the page: slide the list back inside it.
+  function keepInPage(node: HTMLElement) {
+    const fit = () => {
+      node.style.translate = '';
+      const page = node.closest('main')!;
+      const r = node.getBoundingClientRect();
+      const zoom = r.width / node.offsetWidth || 1; // the interface size setting
+      const left = page.getBoundingClientRect().left + (page.clientLeft + 8) * zoom;
+      const right = left + (page.clientWidth - 16) * zoom;
+      const dx = Math.max(left - r.left, 0) + Math.min(right - r.right, 0);
+      if (dx) node.style.translate = `${dx / zoom}px`;
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    return { destroy: () => window.removeEventListener('resize', fit) };
+  }
 
   // A window that sent the user here names the group it was showing; it counts once.
   let groupName = $state<string | null>(app.proxiesGroup);
@@ -101,7 +118,7 @@
       {#if viewOpen}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <div class="view-scrim" onclick={() => (viewOpen = false)}></div>
-        <div class="view-pop" role="group" aria-label={t('View')}>
+        <div class="view-pop" role="group" aria-label={t('View')} use:keepInPage>
           <label class="vrow"><input type="checkbox" checked={view.compact} onchange={() => setView('compact')} />{t('Compact rows')}</label>
           <label class="vrow" class:dim={view.compact}><input type="checkbox" checked={view.protocol} disabled={view.compact} onchange={() => setView('protocol')} />{t('Protocol')}</label>
           <label class="vrow" class:dim={view.compact}><input type="checkbox" checked={view.transport} disabled={view.compact} onchange={() => setView('transport')} />{t('Transport and security')}</label>

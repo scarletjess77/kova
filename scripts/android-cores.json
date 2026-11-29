@@ -31,12 +31,12 @@
     }
   },
   "shoes": {
-    "tag": "v0.3.7",
+    "tag": "v0.3.8",
     "sha256": {
-      "shoes-aarch64-apple-darwin.tar.gz": "f6e4fb30692b9304304cac7bef01a6d8737a3089d21546511217e2f5dd0d7be2",
-      "shoes-aarch64-unknown-linux-musl.tar.gz": "37f6d7da72bbef195287eb2c94fd23ab3930b237b420ddb1a9e0a03db9d05d28",
-      "shoes-x86_64-apple-darwin.tar.gz": "835b39516de8a38e337efe6607f914fd89de9e1bb55acaef98a2a25d43bd94b2",
-      "shoes-x86_64-unknown-linux-musl.tar.gz": "c594d7b30b474b6b3ab4cd30cc0996ba39aac2e66ffaadd725894037866a2705"
+      "shoes-aarch64-apple-darwin.tar.gz": "ed2b821d3639a145cc97ee1f9de51c2837b2176888508833d679ac1c2a03dc93",
+      "shoes-aarch64-unknown-linux-musl.tar.gz": "e394e1f447102935a286ab8616970f762a9cd53ee816033e0e151cb7788aca55",
+      "shoes-x86_64-apple-darwin.tar.gz": "ab13a7d15c5c50f1e366e7a50812b62a172ed0250a3b53405875dfaceb06dd45",
+      "shoes-x86_64-unknown-linux-musl.tar.gz": "83a31e39a622b0a28d74b8c73488bb8aa42b1758251b355685f65c80f484e5a6"
     }
   }
 }

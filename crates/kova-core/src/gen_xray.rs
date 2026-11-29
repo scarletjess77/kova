@@ -33,7 +33,9 @@ fn stream(n: &Node) -> Value {
                 x["host"] = h.clone().into();
             }
             if let Some(e) = extra {
-                x["extra"] = e.clone();
+                let mut e = e.clone();
+                confine_stream(&mut e);
+                x["extra"] = e;
             }
             s.insert("xhttpSettings".into(), x);
         }
@@ -88,6 +90,52 @@ fn stream(n: &Node) -> Value {
     Value::Object(s)
 }
 
+/// Settings of a stream that a server does not get to choose: files Xray would write (TLS
+/// key logs) or read (certificates and keys from disk) or keep a folder in (XDRIVE), and
+/// how the connection leaves this computer (network interface, firewall mark, raw socket
+/// options).
+const NOT_THE_SERVERS: [&str; 7] = ["masterkeylog", "certificatefile", "keyfile", "xdrivesettings", "interface", "mark", "customsockopt"];
+
+/// Take [`NOT_THE_SERVERS`] out of stream settings a subscription wrote, wherever they are
+/// nested (XHTTP's `extra` and `downloadSettings`, ECH's socket, Finalmask's TLS). Xray
+/// matches keys without regard to case. A certificate that is a file goes as a whole:
+/// Xray refuses one that is left with nothing.
+fn confine_stream(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.retain(|k, _| !NOT_THE_SERVERS.contains(&crate::fold_key(k).as_str()));
+            for (k, v) in m.iter_mut() {
+                match crate::fold_key(k).as_str() {
+                    // Names of HTTP headers, not settings.
+                    "headers" => continue,
+                    "certificates" => {
+                        if let Value::Array(certs) = v {
+                            certs.retain(|c| !c.as_object().is_some_and(|c| c.keys().any(|k| ["certificatefile", "keyfile"].contains(&crate::fold_key(k).as_str()))));
+                        }
+                    }
+                    _ => {}
+                }
+                confine_stream(v);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(confine_stream),
+        _ => {}
+    }
+}
+
+/// Take out of an outbound kept whole what a subscription may not set. `sendThrough`
+/// picks the address of this computer to leave by, and `proxySettings` goes around
+/// `dialerProxy`, and with it Anti-DPI (the Xray Kova ships refuses it altogether).
+fn confine_outbound(o: &mut Value) {
+    let Some(m) = o.as_object_mut() else { return };
+    m.retain(|k, _| !["sendthrough", "proxysettings"].contains(&crate::fold_key(k).as_str()));
+    for (k, v) in m.iter_mut() {
+        if crate::fold_key(k) == "streamsettings" {
+            confine_stream(v);
+        }
+    }
+}
+
 /// One Xray outbound for `n`, tagged with the node name. `None` if Xray can't run it.
 pub fn outbound(n: &Node) -> Option<Value> {
     if let Protocol::XrayOutbound { raw, .. } = &n.protocol {
@@ -97,6 +145,7 @@ pub fn outbound(n: &Node) -> Option<Value> {
             return None;
         }
         let mut o = raw.clone();
+        confine_outbound(&mut o);
         o["tag"] = n.name.clone().into();
         return Some(o);
     }
@@ -669,5 +718,66 @@ mod tests {
         let nodes = hostile_nodes();
         assert!(outbound(&nodes[8]).is_none());
         assert!(outbound(&nodes[0]).is_some());
+    }
+
+    /// Stream settings as a hostile subscription might write them, in any spelling and at
+    /// any depth.
+    fn reaching_stream() -> Value {
+        json!({
+            "security": "tls",
+            "TlsSettings": {
+                "serverName": "a.example", "MasterKeyLog": "C:/keys.log", "echSockopt": { "Interface": "eth0", "mar\u{212a}": 1 },
+                "certificates": [
+                    { "usage": "verify", "CertificateFile": "C:/ca.pem" },
+                    { "certificate": ["inline"], "keyfile": "C:/key.pem" },
+                    { "certificate": ["inline"], "key": ["inline"] },
+                ],
+            },
+            "realitySettings": { "masterKeyLog": "r.log" },
+            "sockopt": { "interface": "eth0", "mar\u{212a}": 255, "customSockopt": [{ "opt": "1" }], "tcpFastOpen": true },
+            "wsSettings": { "headers": { "Mark": "kept", "interface": "kept" } },
+            "xdriveSettings": { "service": "local", "remoteFolder": "C:/out" },
+            "finalmask": { "udp": [{ "type": "xdns", "settings": { "resolvers": [{ "tlsConfig": { "masterkeylog": "f.log" } }] } }] },
+            "xhttpSettings": { "downloadSettings": { "tlsSettings": { "masterKeyLog": "d.log" } }, "extra": { "downloadSettings": { "sockopt": { "interface": "x" } } } },
+        })
+    }
+
+    fn assert_confined(v: &Value) {
+        let text = v.to_string().to_ascii_lowercase();
+        for gone in ["keylog", ".log", "c:/", "xdrive", "customsockopt", "eth0", "mar\u{212a}", "\"mark\":255", "\"x\""] {
+            assert!(!text.contains(gone), "{gone}: {v}");
+        }
+    }
+
+    #[test]
+    fn a_server_cannot_make_xray_touch_files_or_pick_the_way_out() {
+        let raw = json!({ "protocol": "masque", "SendThrough": "192.0.2.1", "proxysettings": { "tag": "direct" }, "settings": { "address": "203.0.113.1", "port": 443 }, "streamSettings": reaching_stream() });
+        let n = Node {
+            name: "R".into(),
+            server: "203.0.113.1".into(),
+            port: 443,
+            protocol: Protocol::XrayOutbound { kind: "masque".into(), raw },
+            transport: Transport::Tcp,
+            tls: None,
+            udp: true,
+            mux: None,
+        };
+        let o = outbound(&n).unwrap();
+        let keys: Vec<&str> = o.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["protocol", "settings", "streamSettings", "tag"]);
+        assert_confined(&o);
+        let s = &o["streamSettings"];
+        assert_eq!(s["TlsSettings"]["certificates"], json!([{ "certificate": ["inline"], "key": ["inline"] }]));
+        assert_eq!((&s["sockopt"], &s["TlsSettings"]["serverName"]), (&json!({ "tcpFastOpen": true }), &json!("a.example")));
+        assert_eq!(s["wsSettings"]["headers"], json!({ "Mark": "kept", "interface": "kept" }));
+
+        // XHTTP's `extra` from a share link is passed on too.
+        let mut n = crate::links::parse_link("vless://b831381d-6324-4d53-ad4f-8cda48b30811@203.0.113.1:443?security=tls&type=xhttp&path=%2Fx#X").unwrap();
+        let Transport::Xhttp { extra, .. } = &mut n.transport else { panic!("{:?}", n.transport) };
+        *extra = Some(json!({ "xPaddingBytes": "100-200", "downloadSettings": reaching_stream(), "headers": { "Mark": "kept" } }));
+        let o = outbound(&n).unwrap();
+        let x = &o["streamSettings"]["xhttpSettings"]["extra"];
+        assert_confined(x);
+        assert_eq!((&x["xPaddingBytes"], &x["headers"]["Mark"]), (&json!("100-200"), &json!("kept")));
     }
 }

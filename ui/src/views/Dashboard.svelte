@@ -136,9 +136,14 @@
     }
     exitLoading = false;
   }
+  let wasDraining = false;
   $effect(() => {
     void s.running;
-    if (!s.busy) void checkExit(true);
+    // While direct connections finish, each change of their count is a new status: look
+    // up the exit point once, not every time.
+    const counting = wasDraining && s.draining != null;
+    wasDraining = s.draining != null;
+    if (!s.busy && !counting) void checkExit(true);
   });
 
   // Connection quality: ten probes, on request. A result belongs to the connection it
@@ -253,7 +258,7 @@
         aria-pressed={s.running} aria-label={s.running ? t('Disconnect') : t('Connect')}><Icon name="power" /></button>
       <div class="hero-text">
         <div class="eyebrow">{t('Status')}</div>
-        <div class="state" class:off={!s.running && !s.busy}>{s.busy ? (s.running ? t('Switching…') : t('Connecting…')) : s.running ? (capturing ? t('Protected') : t('Proxy only')) : t('Disconnected')}</div>
+        <div class="state" class:off={!s.running && !s.busy}>{s.draining != null ? t('Disconnecting') : s.busy ? (s.running ? t('Switching…') : t('Connecting…')) : s.running ? (capturing ? t('Protected') : t('Proxy only')) : t('Disconnected')}</div>
         {#if !profile}
           <ol class="start">
             <li><b>{t('Where are you?')}</b><span>{t('Local sites go direct, the rest through the server. Rules can change it later.')}</span>
@@ -283,6 +288,9 @@
               <span class="chip acc"><Icon name="bolt" />{s.core === 'xray' ? 'Xray' : s.bridged.length ? t('Mihomo + Xray bridge') : 'Mihomo'}</span>{#if settings?.core.anti_dpi && s.sidecar}<span class="chip">{t('Anti-DPI')}</span>{/if}
               <span>{t('Connected for')} <span class="num">{fmtDur(now - (s.since ?? 0) * 1000)}</span></span>
               {#if app.mobile}<span class="speed num">↓ {fmtSpeed(app.down[app.down.length - 1])} · ↑ {fmtSpeed(app.up[app.up.length - 1])}</span>{/if}
+            {:else if s.draining != null}
+              <span>{tn(s.draining, '{n} direct connection still open', '{n} direct connections still open')}</span>
+              <button class="btn" disabled={s.busy || app.toggling} onclick={() => app.disconnectNow()}>{t('Disconnect now')}</button>
             {:else if s.error}
               <span class="chip bad"><Icon name="alert" />{friendly(s.error)}</span>
             {:else}

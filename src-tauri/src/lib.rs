@@ -210,6 +210,14 @@ async fn connect(app: AppHandle, engine: Eng<'_>) -> R<()> {
 
 #[tauri::command]
 async fn disconnect(app: AppHandle, engine: Eng<'_>) -> R<()> {
+    // The user's own disconnect: on the desktop direct connections may be kept. Quitting
+    // and the rest use `stop`.
+    #[cfg(desktop)]
+    {
+        let _ = app;
+        engine.disconnect().await
+    }
+    #[cfg(not(desktop))]
     stop(&app, engine.inner()).await
 }
 
@@ -333,11 +341,13 @@ struct ServiceView {
     supported: bool,
     installed: bool,
     running: bool,
+    /// Installed and stopped as it should be: Kova starts it when it needs it.
+    ready: bool,
     version: Option<String>,
     app_version: String,
     core_version: Option<String>,
-    /// The running service is a different build from this app (compared by executable
-    /// hash, so same-version rebuilds count too).
+    /// The service is a different build from this app (compared by executable hash, so
+    /// same-version rebuilds count too).
     outdated: bool,
 }
 
@@ -348,11 +358,19 @@ async fn service_status(app: AppHandle) -> ServiceView {
     let _ = &app;
     #[cfg(windows)]
     {
+        // Looking never starts the service: it is started when something needs it.
         let state = tokio::task::spawn_blocking(kova_service::query).await.ok().flatten();
         let hello = kova_engine::service::hello().await;
+        let ready = hello.is_none() && state == Some(false) && tokio::task::spawn_blocking(kova_engine::service::may_start).await.unwrap_or(false);
         let own = tokio::task::spawn_blocking(kova_engine::service::own_exe_sha256).await.ok().flatten();
-        let outdated = match (hello.as_ref().and_then(|h| h.exe_sha256.as_ref()), own) {
-            (Some(theirs), Some(ours)) => *theirs != ours,
+        // A stopped one can't be asked: its program, which anyone may read, is hashed.
+        let theirs = match &hello {
+            Some(h) => h.exe_sha256.clone(),
+            None if ready => tokio::task::spawn_blocking(|| kova_engine::service::file_sha256(&kova_service::installed_binary())).await.ok().flatten(),
+            None => None,
+        };
+        let outdated = match (theirs, own) {
+            (Some(theirs), Some(ours)) => theirs != ours,
             // A service too old to report its hash is outdated by definition.
             (None, _) => hello.is_some(),
             _ => false,
@@ -361,6 +379,7 @@ async fn service_status(app: AppHandle) -> ServiceView {
             supported: true,
             installed: state.is_some(),
             running: hello.is_some(),
+            ready,
             version: hello.as_ref().and_then(|h| h.version.clone()),
             app_version,
             core_version: hello.and_then(|h| h.core_version),
@@ -372,19 +391,24 @@ async fn service_status(app: AppHandle) -> ServiceView {
         let ours = kova_engine::cores::binary_path(&app.state::<Arc<Engine>>().paths.cores_dir(), kova_core::CoreKind::Mihomo);
         let granted = kova_engine::tun_linux::granted().is_some();
         let outdated = tokio::task::spawn_blocking(move || kova_engine::tun_linux::outdated(&ours)).await.unwrap_or(false);
-        ServiceView { supported: true, installed: granted, running: granted, version: None, app_version, core_version: None, outdated }
+        ServiceView { supported: true, installed: granted, running: granted, ready: false, version: None, app_version, core_version: None, outdated }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = &app;
-        ServiceView { supported: false, installed: false, running: false, version: None, app_version, core_version: None, outdated: false }
+        ServiceView { supported: false, installed: false, running: false, ready: false, version: None, app_version, core_version: None, outdated: false }
     }
 }
 
-/// Run `--service-install` / `--service-uninstall` elevated (one UAC prompt).
+/// Run `--service-install` / `--service-uninstall` elevated (one UAC prompt) and return
+/// its exit code.
 #[cfg(windows)]
-async fn elevated(arg: &'static str) -> R<()> {
-    let code = tokio::task::spawn_blocking(move || kova_service::run_elevated(arg)).await.map_err(|e| Error::Other(e.to_string()))?.map_err(Error::Other)?;
+async fn elevated_code(arg: &'static str) -> R<i32> {
+    tokio::task::spawn_blocking(move || kova_service::run_elevated(arg)).await.map_err(|e| Error::Other(e.to_string()))?.map_err(Error::Other)
+}
+
+#[cfg(windows)]
+fn exit_ok(code: i32) -> R<()> {
     if code == 0 {
         return Ok(());
     }
@@ -393,9 +417,14 @@ async fn elevated(arg: &'static str) -> R<()> {
 
 #[tauri::command]
 async fn service_install(engine: Eng<'_>) -> R<()> {
+    engine.end_draining().await;
     #[cfg(windows)]
     {
-        elevated("--service-install").await?;
+        let code = elevated_code("--service-install").await?;
+        // Installed all the same, only not on demand: said once the rest is done.
+        if code != kova_service::EXIT_ALWAYS_ON {
+            exit_ok(code)?;
+        }
         // Give the service a moment to open its pipe, then let TUN use it.
         for _ in 0..20 {
             if kova_engine::service::hello().await.is_some() {
@@ -406,7 +435,7 @@ async fn service_install(engine: Eng<'_>) -> R<()> {
         if engine.status().running && engine.settings().core.tun.enabled {
             engine.restart().await?;
         }
-        Ok(())
+        exit_ok(code)
     }
     #[cfg(target_os = "linux")]
     {
@@ -426,6 +455,7 @@ async fn service_install(engine: Eng<'_>) -> R<()> {
 
 #[tauri::command]
 async fn service_uninstall(engine: Eng<'_>) -> R<()> {
+    engine.end_draining().await;
     #[cfg(windows)]
     {
         // Disconnect first if the connection runs inside the service (TUN may even have
@@ -433,7 +463,7 @@ async fn service_uninstall(engine: Eng<'_>) -> R<()> {
         if engine.uses_service().await {
             engine.stop().await?;
         }
-        elevated("--service-uninstall").await
+        exit_ok(elevated_code("--service-uninstall").await?)
     }
     #[cfg(target_os = "linux")]
     {

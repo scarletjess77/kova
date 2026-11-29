@@ -23,7 +23,7 @@
 {/snippet}
 
 <footer class="status" class:editing>
-  {#if on('state')}<span class:off={hidden('state')}><span class="led" class:on={s.running}></span>{s.busy ? t('Working…') : s.running ? t('Running · {core}', { core: coreName(s.core) + (s.bridged.length ? ' + Xray' : '') }) : t('Stopped')}{@render eye('state')}</span>{/if}
+  {#if on('state')}<span class:off={hidden('state')}><span class="led" class:on={s.running}></span>{s.draining != null ? t('Disconnecting') : s.busy ? t('Working…') : s.running ? t('Running · {core}', { core: coreName(s.core) + (s.bridged.length ? ' + Xray' : '') }) : t('Stopped')}{@render eye('state')}</span>{/if}
   {#if st}
     {#if on('port')}<span class:off={hidden('port')}>{t('Port')} <span class="num">{st.core.mixed_port}</span>{@render eye('port')}</span>{/if}
     {#if on('capture') && (s.running || editing)}<span class:off={hidden('capture')}>{[s.tun_active && 'TUN', st.system_proxy && t('System proxy')].filter(Boolean).join(' + ') || t('Proxy port only')}{@render eye('capture')}</span>{/if}

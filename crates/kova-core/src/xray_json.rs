@@ -23,7 +23,46 @@ fn port(v: &Value) -> Option<u16> {
     }
 }
 
-const SKIP: &[&str] = &["freedom", "blackhole", "dns", "loopback"];
+/// `direct` and `block` are Xray's other names for `freedom` and `blackhole`.
+const SKIP: &[&str] = &["freedom", "direct", "blackhole", "block", "dns", "loopback"];
+
+/// An outbound's protocol. Xray takes it in any case.
+fn protocol_of(o: &Value) -> String {
+    s(o, "protocol").unwrap_or_default().to_lowercase()
+}
+
+/// An outbound kept whole, with the settings Kova sets or goes by written the one way.
+/// Xray (Go's JSON) matches a key without regard to case, and the later of two spellings
+/// counts: `Tag` would replace the tag Kova gives the outbound, and `streamsettings` the
+/// chain through Anti-DPI. `None` when one is there twice.
+fn spelled(o: &Value) -> Option<Value> {
+    fn fix(v: &mut Value, names: &[&str]) -> Option<()> {
+        let Some(m) = v.as_object_mut() else { return Some(()) };
+        for &name in names {
+            let wanted = crate::fold_key(name);
+            let found: Vec<String> = m.keys().filter(|k| crate::fold_key(k) == wanted).cloned().collect();
+            match found.as_slice() {
+                [] => {}
+                [k] if k == name => {}
+                [k] => {
+                    let value = m.shift_remove(k)?;
+                    m.insert(name.to_string(), value);
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+    let mut o = o.clone();
+    fix(&mut o, &["protocol", "tag", "streamSettings"])?;
+    if let Some(stream) = o.get_mut("streamSettings") {
+        fix(stream, &["sockopt"])?;
+        if let Some(sockopt) = stream.get_mut("sockopt") {
+            fix(sockopt, &["dialerProxy"])?;
+        }
+    }
+    Some(o)
+}
 
 /// Whether `doc` is Xray JSON rather than sing-box: Xray outbounds name their `protocol`,
 /// sing-box ones their `type`.
@@ -60,7 +99,7 @@ pub fn parse(doc: &Value) -> (Vec<Node>, Vec<String>) {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|o| !SKIP.contains(&s(o, "protocol").unwrap_or_default().as_str()))
+            .filter(|o| !SKIP.contains(&protocol_of(o).as_str()))
             .collect();
         for o in &proxies {
             let tag = s(o, "tag").unwrap_or_else(|| "proxy".into());
@@ -97,7 +136,7 @@ fn server_entry(settings: &Value) -> Option<&Value> {
 const MODELED: &[&str] = &["vless", "vmess", "trojan", "shadowsocks", "socks", "http", "wireguard"];
 
 fn convert(o: &Value, name: String) -> Result<Node, String> {
-    let kind = s(o, "protocol").unwrap_or_default();
+    let kind = protocol_of(o);
     let label = name.clone();
     let fail = |why: &str| format!("{label}: {why}");
     if !o.is_object() {
@@ -110,11 +149,12 @@ fn convert(o: &Value, name: String) -> Result<Node, String> {
     if !kind.is_empty() && !MODELED.contains(&kind.as_str()) {
         // MASQUE and what newer Xray adds: its server, for the list and TUN's exceptions.
         let entry = server_entry(&settings);
+        let raw = spelled(o).ok_or_else(|| fail("an outbound that gives a setting twice, spelled differently, was skipped"))?;
         return Ok(Node {
             name,
             server: entry.and_then(|e| s(e, "address")).unwrap_or_default(),
             port: entry.and_then(port).unwrap_or(0),
-            protocol: Protocol::XrayOutbound { kind, raw: o.clone() },
+            protocol: Protocol::XrayOutbound { kind, raw },
             transport: Transport::Tcp,
             tls: None,
             udp: true,
@@ -362,6 +402,49 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("not a JSON object")), "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("without a protocol")), "{warnings:?}");
+    }
+
+    /// Xray takes a protocol in any case, and `direct` and `block` for `freedom` and
+    /// `blackhole`: none of these is a server.
+    #[test]
+    fn no_name_of_a_utility_outbound_becomes_a_server() {
+        let outbounds: Vec<Value> = ["freedom", "Freedom", "direct", "DIRECT", "block", "BlackHole", "DNS", "Loopback"].iter().map(|p| json!({ "tag": p, "protocol": p })).collect();
+        let (nodes, warnings) = parse(&json!({ "outbounds": outbounds }));
+        assert!(nodes.is_empty() && warnings.is_empty(), "{nodes:?} {warnings:?}");
+        // A modeled protocol in capitals is rebuilt like any other, not passed on whole.
+        let (nodes, _) = parse(&json!({ "outbounds": [{ "protocol": "TROJAN", "sendThrough": "192.0.2.1", "settings": { "servers": [{ "address": "203.0.113.9", "port": 443, "password": "pw" }] } }] }));
+        assert!(matches!(nodes[0].protocol, Protocol::Trojan { .. }), "{nodes:?}");
+        assert!(crate::gen_xray::outbound(&nodes[0]).unwrap().get("sendThrough").is_none());
+    }
+
+    /// Xray reads `Tag` or `streamsettings` like the keys Kova sets, and the later one
+    /// counts: an outbound kept whole has them written the one way.
+    #[test]
+    fn a_raw_outbound_cannot_outspell_kovas_settings() {
+        let raw = json!({ "Tag": "direct", "protocol": "masque", "StreamSettings": { "soc\u{212a}opt": { "DialerProxy": "elsewhere", "tcpFastOpen": true } }, "settings": { "address": "203.0.113.1", "port": 443 } });
+        let (nodes, warnings) = parse(&json!({ "remarks": "M", "outbounds": [raw] }));
+        assert_eq!(nodes.len(), 1, "{warnings:?}");
+        let o = crate::RuntimeOptions { anti_dpi: true, anti_dpi_port: Some(17100), ..Default::default() };
+        let full: Value = serde_json::from_str(&crate::gen_xray::full(&nodes, &crate::gen_xray::Selection::Auto, &o)).unwrap();
+        let sidecar: Value = serde_json::from_str(&crate::gen_xray::sidecar(&[(&nodes[0], 17001)], &o)).unwrap();
+        for (doc, tag) in [(full, crate::gen_xray::node_tag("M")), (sidecar, "M".to_string())] {
+            let out = &doc["outbounds"][0];
+            let mut keys: Vec<&str> = out.as_object().unwrap().keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["protocol", "settings", "streamSettings", "tag"], "{out}");
+            assert_eq!(out["tag"], tag);
+            assert_eq!(out["streamSettings"], json!({ "sockopt": { "tcpFastOpen": true, "dialerProxy": crate::gen_xray::ANTI_DPI_TAG } }));
+        }
+        for twice in [
+            json!({ "protocol": "masque", "tag": "a", "TAG": "direct" }),
+            json!({ "protocol": "masque", "Protocol": "freedom" }),
+            json!({ "protocol": "masque", "streamSettings": {}, "\u{17f}treamSettings": {} }),
+            json!({ "protocol": "masque", "streamSettings": { "sockopt": {}, "SockOpt": {} } }),
+            json!({ "protocol": "masque", "streamSettings": { "sockopt": { "dialerProxy": "a", "dialerproxy": "b" } } }),
+        ] {
+            let (nodes, warnings) = parse(&json!({ "outbounds": [twice] }));
+            assert!(nodes.is_empty() && warnings.iter().any(|w| w.contains("twice")), "{twice}: {warnings:?}");
+        }
     }
 
     #[test]

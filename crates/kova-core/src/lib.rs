@@ -21,3 +21,10 @@ pub mod subscription;
 pub use compat::{CoreKind, CorePreference, Plan};
 pub use model::Node;
 pub use options::RuntimeOptions;
+
+/// A key as the cores match it where they ignore case (Mihomo for servers, groups,
+/// providers and listeners; Xray everywhere): lower case, with the two letters outside
+/// ASCII that Unicode folds onto it (the long s and the Kelvin sign).
+fn fold_key(key: &str) -> String {
+    key.chars().map(|c| match c { '\u{17f}' => 's', '\u{212a}' => 'k', c => c.to_ascii_lowercase() }).collect()
+}

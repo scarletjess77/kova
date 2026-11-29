@@ -76,6 +76,8 @@ async fn engine_runs_mihomo_through_the_service() {
         std::env::set_var("KOVA_SERVICE_PIPE", &pipe);
         std::env::set_var("KOVA_FORCE_SERVICE", "1");
     }
+    // A release build ignores the variable and would drive the installed service.
+    assert_eq!(kova_engine::service::pipe_name(), pipe, "run these tests as a debug build");
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(kova_service::serve(pipe.clone(), home.path().to_path_buf(), async {
         let _ = stop_rx.await;

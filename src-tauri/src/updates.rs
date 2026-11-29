@@ -221,7 +221,8 @@ pub async fn install_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R
             Err(e) => return Err(update_error(e)),
         }
     };
-    if engine.status().running {
+    let st = engine.status();
+    if st.running || st.draining.is_some() {
         engine.stop().await?;
     }
     update.install(bytes).map_err(update_error)?;

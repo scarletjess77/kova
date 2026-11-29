@@ -60,6 +60,7 @@
 
   async function restore() {
     busy = true;
+    const shown = app.toast;
     const r = await app.run(() => api.backupRestore(withSettings));
     busy = false;
     if (!r) return;
@@ -69,9 +70,12 @@
       app.settings = st.settings;
       app.applyTheme();
     }
-    app.notify(r.skipped
+    const done = r.skipped
       ? `${tn(r.added, 'Restored {n} profile', 'Restored {n} profiles')} · ${tn(r.skipped, '{n} profile was already here', '{n} profiles were already here')}`
-      : tn(r.added, 'Restored {n} profile', 'Restored {n} profiles'));
+      : tn(r.added, 'Restored {n} profile', 'Restored {n} profiles');
+    // There is one toast: keep what the restore had to say, such as settings that failed to apply.
+    const during = app.toast !== shown ? app.toast : null;
+    app.notify(during ? `${done} · ${during}` : done);
     onclose();
   }
 

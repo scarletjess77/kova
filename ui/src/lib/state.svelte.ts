@@ -41,7 +41,7 @@ class AppState {
   view = $state<View>('dashboard');
   /** One-shot: the group the Proxies page opens on, set by a window that sends the user there. */
   proxiesGroup = $state<string | null>(null);
-  status = $state<Status>({ running: false, busy: false, core: null, sidecar: false, since: null, error: null, mixed_port: 7890, bridged: [], dropped: [], tun_active: false, warning: null });
+  status = $state<Status>({ running: false, busy: false, core: null, sidecar: false, since: null, error: null, mixed_port: 7890, bridged: [], dropped: [], tun_active: false, warning: null, draining: null });
   settings = $state<Settings | null>(null);
   /** Edits made on the Rules tab that are not applied yet, as the `core` settings they
    *  change. Any change to the core restarts the connection, so these wait for Apply and
@@ -571,6 +571,17 @@ class AppState {
         await this.applyRules(false);
         await this.run(() => api.connect());
       }
+    } finally {
+      this.toggling = false;
+    }
+  }
+
+  /** Stop the core that stayed for direct connections after a disconnect. */
+  async disconnectNow() {
+    if (this.status.busy || this.toggling) return;
+    this.toggling = true;
+    try {
+      await this.run(() => api.disconnect());
     } finally {
       this.toggling = false;
     }

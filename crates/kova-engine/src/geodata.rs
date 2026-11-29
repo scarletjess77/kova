@@ -90,6 +90,19 @@ pub fn info(cores_dir: &Path, needed_site: &[&str], needed_ip: &[&str]) -> GeoIn
     GeoInfo { installed: marker(cores_dir), files, missing }
 }
 
+/// Of the categories in `site` and `ip`, those the files in `dir` don't have although
+/// they are in `added` (what a settings change newly names) or the installed files have
+/// them: what putting `dir`'s files in use would break. Written like [`GeoInfo::missing`].
+/// A file that is absent says nothing.
+pub fn lacking(dir: &Path, cores_dir: &Path, site: &[&str], ip: &[&str], added: &[String]) -> Vec<String> {
+    let installed = info(cores_dir, site, ip);
+    let installed_has = |m: &String| {
+        let file = if m.starts_with("geosite:") { "geosite.dat" } else { "geoip.dat" };
+        installed.files.iter().any(|f| f.name == file) && !installed.missing.contains(m)
+    };
+    info(dir, site, ip).missing.into_iter().filter(|m| added.contains(m) || installed_has(m)).collect()
+}
+
 /// How long a downloaded copy counts as current.
 pub fn max_age(source: &GeoSource) -> i64 {
     max_age_of(&source.id())
@@ -100,7 +113,7 @@ fn max_age_of(id: &str) -> i64 {
     if id == GeoSource::Runetfreedom.id() { 12 * 3600 } else { 7 * 86400 }
 }
 
-fn cache_dir(cores_dir: &Path, source: &GeoSource) -> std::path::PathBuf {
+pub(crate) fn cache_dir(cores_dir: &Path, source: &GeoSource) -> std::path::PathBuf {
     let id = hex::encode(&Sha256::digest(source.id().as_bytes())[..6]);
     cores_dir.join("geodata-cache").join(id)
 }
@@ -272,6 +285,19 @@ pub async fn switch_to(cores_dir: &Path, source: &GeoSource, proxy: Option<&str>
         return Ok((install(&cache, cores_dir)?, false));
     }
     Ok((update(cores_dir, source, proxy).await?, true))
+}
+
+/// A current copy of `source`, to look at before it is made active: the installed one,
+/// the cached one, or one downloaded now into the cache. Returns its folder.
+pub async fn fetch_copy(cores_dir: &Path, source: &GeoSource, proxy: Option<&str>) -> Result<std::path::PathBuf, Error> {
+    if is_fresh(cores_dir, source).is_some() {
+        return Ok(cores_dir.to_path_buf());
+    }
+    let cache = cache_dir(cores_dir, source);
+    if is_fresh(&cache, source).is_none() {
+        download_into(&cache, source, proxy).await?;
+    }
+    Ok(cache)
 }
 
 /// The first half of [`update`]: download `source` into its cache and verify it, without

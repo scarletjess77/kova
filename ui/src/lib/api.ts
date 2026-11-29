@@ -17,7 +17,7 @@ export interface Probe {
   detail: string | null;
 }
 export interface SiteResult { url: string; via_kova: Probe | null; direct: Probe }
-export interface ServiceView { supported: boolean; installed: boolean; running: boolean; version: string | null; app_version: string; core_version: string | null; outdated: boolean }
+export interface ServiceView { supported: boolean; installed: boolean; running: boolean; ready: boolean; version: string | null; app_version: string; core_version: string | null; outdated: boolean }
 export interface GeoMarker { source: string; verified: boolean; updated_at: number }
 export interface GeoInfo { installed: GeoMarker | null; files: { name: string; size: number; categories: number }[]; missing: string[] }
 export type RuleKind = 'domain' | 'domain-suffix' | 'domain-keyword' | 'geosite' | 'geoip' | 'ip-cidr' | 'process-name' | 'match';
@@ -94,6 +94,9 @@ export interface Settings {
   mobile_server: string | null;
   /** Beta, desktop: keep apps offline when the connection drops, and reconnect. */
   kill_switch: boolean;
+  /** Desktop: keep direct connections alive after disconnecting, at most this long. */
+  keep_direct: boolean;
+  keep_direct_minutes: number;
   /** Profiles left out of the combined list; new ones join it. */
   combined_skip: string[];
   /** The interface's layout, one for phones and one for desktops. */
@@ -122,6 +125,8 @@ export interface Status {
   dropped: [string, string][];
   tun_active: boolean;
   warning: string | null;
+  /** Disconnected, but the core stays for this many connections that go direct. */
+  draining: number | null;
 }
 
 /** A newer Kova release. */

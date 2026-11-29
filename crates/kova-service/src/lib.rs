@@ -6,6 +6,10 @@
 //! with `--service-run`. The app talks to it over the named pipe described in
 //! `kova_engine::service`.
 //!
+//! The service starts on demand: installing lets signed-in users start it (and nothing
+//! else, see `access`), the app starts it when it needs it, and it stops itself after a
+//! few minutes with no core and nothing to do.
+//!
 //! What keeps this from being a privilege-escalation hole:
 //! - it only runs its own Mihomo, at the version Kova ships, checksum-verified into a
 //!   folder ordinary users can't write;
@@ -14,11 +18,19 @@
 //! - Mihomo's controller has a secret only the service knows; the port and secret the
 //!   app uses are answered by a gate that passes on only the requests Kova makes, so
 //!   no program of the user's can load another config into the running Mihomo;
-//! - the pipe refuses remote clients and is created as the first instance; while the
-//!   service is stopped another program could take the name, so the app checks the
-//!   pipe belongs to SYSTEM or an administrator before sending anything;
-//! - Mihomo is stopped when the app process that started it exits.
+//! - a running Mihomo gets a changed config only through the pipe (`Request::Reload`),
+//!   from the app that started it, sanitised and moved like the config of a start;
+//! - the pipe refuses remote clients and is created as the first instance, and
+//!   signed-in users may talk through it but not add instances of it; while the service
+//!   is stopped another program could take the name, so before sending anything the app
+//!   checks the pipe belongs to SYSTEM or an administrator and was made by the process
+//!   now running the service;
+//! - Mihomo is stopped when the app process that started it exits;
+//! - who may start the service can only start it: it ignores the arguments a start can
+//!   carry, and what it runs is what was installed.
 
+#[cfg(windows)]
+mod access;
 #[cfg(any(windows, test))]
 mod gate;
 #[cfg(windows)]
@@ -59,6 +71,8 @@ pub const EXIT_NO_ADMIN: i32 = 10;
 pub const EXIT_COPY: i32 = 11;
 pub const EXIT_REGISTER: i32 = 12;
 pub const EXIT_START: i32 = 13;
+/// Installed and running, but left to start with Windows: not a failed setup.
+pub const EXIT_ALWAYS_ON: i32 = 14;
 pub const EXIT_REMOVE: i32 = 20;
 
 /// What a `--service-install` / `--service-uninstall` exit code means, for the app.
@@ -68,6 +82,7 @@ pub fn describe_exit(code: i32) -> String {
         EXIT_COPY => "Could not copy the service into Program Files".into(),
         EXIT_REGISTER => "Could not register the Windows service".into(),
         EXIT_START => "The service was installed but did not start".into(),
+        EXIT_ALWAYS_ON => "The Kova service is installed, but stays running all the time: Windows did not let it be set to start only when needed".into(),
         EXIT_REMOVE => "Could not remove the Windows service".into(),
         other => format!("The service setup failed (code {other})"),
     }

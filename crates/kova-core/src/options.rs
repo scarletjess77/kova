@@ -624,6 +624,45 @@ impl RuntimeOptions {
     pub fn listen_addr(&self) -> &'static str {
         if self.allow_lan { "0.0.0.0" } else { "127.0.0.1" }
     }
+
+    /// These with the fields that only shape rules and groups taken from `from`: what a
+    /// running Mihomo can take by loading a new config, without starting over. Everything
+    /// else (ports, TUN, DNS, mode, routing data, ...) stays.
+    pub fn with_routing_of(&self, from: &RuntimeOptions) -> RuntimeOptions {
+        RuntimeOptions {
+            presets: from.presets.clone(),
+            custom_rules: from.custom_rules.clone(),
+            torrent: from.torrent,
+            apply_rules_to_clash_profiles: from.apply_rules_to_clash_profiles,
+            smart_profile_rules: from.smart_profile_rules,
+            smart_learn_direct: from.smart_learn_direct,
+            test_url: from.test_url.clone(),
+            auto_tolerance: from.auto_tolerance,
+            ..self.clone()
+        }
+    }
+
+    /// The routing data categories Kova's own rules name, as (geosite, geoip), written
+    /// the way the data files list them. A core refuses a config that names one its files
+    /// don't have.
+    pub fn rule_categories(&self) -> (Vec<String>, Vec<String>) {
+        let (mut site, mut ip) = (Vec::new(), Vec::new());
+        for r in self.rules().into_iter().chain(self.tail_rules()) {
+            let list = match r.kind {
+                RuleKind::Geosite => &mut site,
+                RuleKind::Geoip => &mut ip,
+                _ => continue,
+            };
+            // "category-ru@ads" is the category with a filter on its entries.
+            let name = r.value.split('@').next().unwrap_or_default().trim().to_ascii_lowercase();
+            // Mihomo knows "lan" by itself; a negation names no category of its own.
+            let builtin = r.kind == RuleKind::Geoip && name == "lan";
+            if !name.is_empty() && !name.starts_with('!') && !builtin && !list.contains(&name) {
+                list.push(name);
+            }
+        }
+        (site, ip)
+    }
 }
 
 #[cfg(test)]
@@ -672,6 +711,60 @@ mod tests {
         assert!(json.contains(r#""torrent":"block""#), "{json}");
         assert_eq!(serde_json::from_str::<RuntimeOptions>(&json).unwrap(), o);
         assert_eq!(serde_json::from_str::<RuntimeOptions>(r#"{"torrent": null}"#).unwrap().torrent, None);
+    }
+
+    #[test]
+    fn only_rule_and_group_settings_count_as_routing() {
+        let old = RuntimeOptions::default();
+        let rule = Rule { kind: RuleKind::DomainSuffix, value: "example.com".into(), target: PROXY.into() };
+        for change in [
+            RuntimeOptions { presets: Vec::new(), ..old.clone() },
+            RuntimeOptions { custom_rules: vec![rule], ..old.clone() },
+            RuntimeOptions { torrent: Some(TorrentRoute::Block), ..old.clone() },
+            RuntimeOptions { auto_tolerance: 200, ..old.clone() },
+            RuntimeOptions { test_url: "https://a.example/204".into(), ..old.clone() },
+            RuntimeOptions { apply_rules_to_clash_profiles: false, ..old.clone() },
+            RuntimeOptions { smart_profile_rules: true, ..old.clone() },
+            RuntimeOptions { smart_learn_direct: true, ..old.clone() },
+        ] {
+            assert_eq!(old.with_routing_of(&change), change);
+        }
+        for change in [
+            RuntimeOptions { mixed_port: 7001, ..old.clone() },
+            RuntimeOptions { allow_lan: true, ..old.clone() },
+            RuntimeOptions { ipv6: false, ..old.clone() },
+            RuntimeOptions { mode: Mode::Global, ..old.clone() },
+            RuntimeOptions { sniff: false, ..old.clone() },
+            RuntimeOptions { tun: TunOptions { enabled: true, ..old.tun.clone() }, ..old.clone() },
+            RuntimeOptions { dns: DnsOptions { fake_ip: false, ..old.dns.clone() }, ..old.clone() },
+            RuntimeOptions { geodata: GeoSource::Runetfreedom, ..old.clone() },
+            RuntimeOptions { smart_routing: true, ..old.clone() },
+            RuntimeOptions { anti_dpi: true, ..old.clone() },
+            RuntimeOptions { hidden_countries: vec!["RU".into()], ..old.clone() },
+            RuntimeOptions { hidden_protocols: vec!["VMess".into()], ..old.clone() },
+            RuntimeOptions { log_level: LogLevel::Debug, ..old.clone() },
+        ] {
+            assert_ne!(old.with_routing_of(&change), change);
+        }
+    }
+
+    #[test]
+    fn rule_categories_are_the_ones_the_data_files_list() {
+        let rule = |kind, value: &str| Rule { kind, value: value.into(), target: "DIRECT".into() };
+        let o = RuntimeOptions {
+            presets: vec![Preset::ProxyBlockedRu],
+            custom_rules: vec![rule(RuleKind::Geosite, "Google@ads"), rule(RuleKind::Geoip, "LAN"), rule(RuleKind::Geoip, "US"), rule(RuleKind::Domain, "a.example")],
+            ..Default::default()
+        };
+        let (site, ip) = o.rule_categories();
+        assert_eq!(site, ["google", "ru-blocked", "private"]);
+        assert_eq!(ip, ["us", "ru-blocked"]);
+        // Every list a preset needs is among its rules' lists.
+        for p in Preset::ALL {
+            let (site, ip) = RuntimeOptions { presets: vec![p], ..Default::default() }.rule_categories();
+            let (s, i) = p.needs();
+            assert!(s.iter().all(|c| site.iter().any(|x| x == c)) && i.iter().all(|c| ip.iter().any(|x| x == c)), "{p:?}");
+        }
     }
 
     #[test]

@@ -18,10 +18,12 @@ use tokio::sync::{Mutex, broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::cores::{self, CoreStatus};
-use crate::mihomo_api::{ConnectionsSnapshot, Mihomo, ProxyGroup, ProxyInfo, ProxySnapshot};
+use crate::mihomo_api::{ConnectionsSnapshot, Mihomo, ProxyGroup, ProxyInfo, ProxySnapshot, Rerouted};
 use crate::process::{CoreProcess, LineSink, check_config};
 use crate::store::{Paths, Profile, ProfileIndex, Settings, Source, now};
 use crate::{Error, Result, fetch, sysproxy};
+
+mod drain;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -56,6 +58,9 @@ pub struct Status {
     pub tun_active: bool,
     /// Something the user should know that didn't stop the connection.
     pub warning: Option<String>,
+    /// Disconnected (`running` is false), but the core stays for this many connections
+    /// that go direct; see [`Engine::disconnect`].
+    pub draining: Option<usize>,
 }
 
 /// A node as the UI lists it, available without a running core.
@@ -140,6 +145,188 @@ impl Front {
     }
 }
 
+/// How `localize_providers` gets the providers' lists.
+#[derive(Clone, Copy)]
+enum ProviderRoute {
+    /// For a connect: the profile's way (see `fetch_subscription_as`).
+    Connect { via_proxy: bool },
+    /// For comparing an update with the running connection: only directly, as the connect
+    /// that would follow does, so a name that leads to this computer is refused where the
+    /// request is made (through the proxy Mihomo looks the name up, past that check).
+    Compare,
+}
+
+/// A profile with more providers than this is not compared after a subscription update:
+/// the update counts as a change. A connect has no limit.
+const COMPARED_PROVIDERS: usize = 64;
+
+/// A folder that goes when this does, also when the work using it is dropped half way.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Remove the folders a comparison of provider lists left behind when Kova was killed:
+/// they hold the servers' keys.
+fn remove_stale_scratch(runtime: &Path) {
+    for e in std::fs::read_dir(runtime).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".update.") && name.ends_with(".tmp") && e.file_type().is_ok_and(|t| t.is_dir()) {
+            drop(RemoveOnDrop(e.path()));
+        }
+    }
+}
+
+/// A Clash config as Mihomo gets it from a profile: the document and its providers'
+/// server lists, written out again so comments and layout don't count.
+#[derive(Clone, PartialEq)]
+struct ClashContent {
+    config: String,
+    providers: Vec<(String, String)>,
+}
+
+impl ClashContent {
+    /// `config` and `providers` as [`Engine::localize_providers`] returns them.
+    fn of(config: &str, providers: &[(String, String)]) -> Self {
+        Self { config: gen_mihomo::canonical_yaml(config), providers: providers.iter().map(|(name, text)| (name.clone(), gen_mihomo::canonical_yaml(text))).collect() }
+    }
+}
+
+/// The active profile as an update left it, with what loading it into the running core
+/// needs.
+struct Fresh {
+    body: String,
+    nodes: Vec<Node>,
+    /// For a Clash config: it with its providers read from `files`, as
+    /// [`Engine::localize_providers`] returns them. Empty otherwise.
+    localized: String,
+    files: Vec<(String, String)>,
+}
+
+/// What [`Engine::content_changed`] found.
+enum Content {
+    Same,
+    /// Changed, and everything the cores would be given is here.
+    Changed(Box<Fresh>),
+    /// Counts as changed, and only a reconnect can bring it in.
+    Reconnect,
+}
+
+/// What the config of a running Mihomo was made from, to make a changed one that it can
+/// load without a restart (see [`Engine::reload_live`]).
+#[derive(Clone)]
+struct Live {
+    /// The settings the running config stands for.
+    settings: RuntimeOptions,
+    /// Those with what this run added (ports, bridges, TUN's exceptions): what the
+    /// config was written with.
+    opts: RuntimeOptions,
+    profile: Profile,
+    /// The profile's content it was made from.
+    body: String,
+    /// See [`Fresh::localized`] and [`Fresh::files`].
+    localized: String,
+    files: Vec<(String, String)>,
+    /// How the servers were to be run, and how they are (a helper core missing here
+    /// leaves its servers out).
+    planned: Plan,
+    plan: Plan,
+    /// Local ports of the helper cores' servers.
+    bridges: Bridges,
+    /// The config Mihomo runs, as Kova wrote it.
+    config: String,
+    /// It was prepared for a Mihomo with more rights than the user has.
+    sanitize: bool,
+    /// Mihomo's folder, when it is a process of Kova's own.
+    home: PathBuf,
+    /// Smart routing's task, which holds the rules it was started with.
+    learner: Option<tokio::task::AbortHandle>,
+}
+
+#[cfg(test)]
+impl Content {
+    fn changed(&self) -> bool {
+        !matches!(self, Content::Same)
+    }
+}
+
+/// What a live reload brings into the running core.
+enum Update {
+    /// The settings that shape rules and groups; the profile is as it was.
+    Settings,
+    /// A changed profile, compared with the connection `run`.
+    Profile { run: u64, fresh: Box<Fresh> },
+}
+
+/// The Mihomo config for a profile: its own Clash config (`body`, with providers already
+/// localized) or one made from its servers. `sanitize`: for a Mihomo with more rights
+/// than the user, which gets the care the Kova service gives every config.
+fn mihomo_config(format: Format, body: &str, nodes: &[Node], plan: &Plan, bridges: &Bridges, opts: &RuntimeOptions, sanitize: bool) -> Result<String> {
+    let yaml = if format == Format::Clash {
+        gen_mihomo::merge_clash(body, opts).map_err(|e| Error::Config(e.to_string()))?
+    } else {
+        gen_mihomo::from_nodes(nodes, plan, bridges, opts)
+    };
+    if sanitize { gen_mihomo::sanitize_for_service(&yaml).map_err(|e| Error::Config(e.to_string())) } else { Ok(yaml) }
+}
+
+/// The servers called `names`, to tell whether a helper core still gets the same ones.
+fn named<'a>(nodes: &'a [Node], names: &[String]) -> Vec<&'a Node> {
+    let mut out: Vec<&Node> = nodes.iter().filter(|n| names.contains(&n.name)).collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// The whole-settings save `new`, prepared from `before`, for settings that are `now`:
+/// only what it changes goes in.
+fn rebased(before: &Settings, new: Settings, now: Settings) -> Settings {
+    use serde_json::Value;
+    fn take(before: &Value, new: &Value, into: &mut Value) {
+        let (Some(new), Some(into)) = (new.as_object(), into.as_object_mut()) else { return };
+        for (k, v) in new {
+            if before.get(k) == Some(v) {
+                continue;
+            }
+            match into.get_mut(k).filter(|_| k == "core") {
+                Some(core) => take(&before[k.as_str()], v, core),
+                None => {
+                    into.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    let value = |s: &Settings| serde_json::to_value(s).expect("settings are plain data");
+    let mut out = value(&now);
+    take(&value(before), &value(&new), &mut out);
+    serde_json::from_value(out).unwrap_or(new)
+}
+
+/// Why settings that name routing lists the data doesn't have can't be used.
+fn missing_lists(missing: &[String]) -> String {
+    let hint = if missing.iter().any(|m| m.contains("ru-blocked")) {
+        "The \"Only blocked sites\" preset needs the runetfreedom lists: choose them in Settings, Routing data"
+    } else {
+        "Update the routing data in Settings or turn off the preset that needs it"
+    };
+    format!("The routing data has no {}. {hint}", missing.join(", "))
+}
+
+/// Whether Mihomo is given the profile's own config, not one made from its servers. On
+/// Android a profile set to Xray runs as Automatic (see `launch`).
+fn runs_clash_config(profile: &Profile) -> bool {
+    profile.format == Format::Clash && (cfg!(target_os = "android") || profile.core != CorePreference::Xray)
+}
+
+/// Seconds the background updater waits after `failures` failed updates in a row: 15
+/// minutes, doubling, never more than 6 hours or the profile's own interval.
+fn update_retry_delay(failures: u32, update_hours: u32) -> i64 {
+    let longest = (i64::from(update_hours) * 3600).min(6 * 3600);
+    (900i64 << failures.saturating_sub(1).min(5)).min(longest)
+}
+
 struct Running {
     /// Tells this connection from a later one (see `spawn_watchdog`).
     id: u64,
@@ -151,6 +338,11 @@ struct Running {
     tasks: Vec<JoinHandle<()>>,
     api: Option<Mihomo>,
     nodes: Vec<Node>,
+    /// Set when Mihomo runs the profile's own config; with `nodes`, what this connection
+    /// took from the profile (see `Engine::reload_if_changed`).
+    clash: Option<ClashContent>,
+    /// Set when the core can take a changed config without a restart.
+    live: Option<Box<Live>>,
     metrics_port: u16,
     /// The group `GLOBAL` should point at in Global mode.
     main_group: String,
@@ -178,6 +370,8 @@ pub struct Engine {
     settings: RwLock<Settings>,
     profiles: RwLock<ProfileIndex>,
     run: Mutex<Option<Running>>,
+    /// The core a disconnect left for the direct connections; `run` is empty meanwhile.
+    draining: std::sync::Mutex<Option<drain::Draining>>,
     status: RwLock<Status>,
     delays: RwLock<HashMap<String, Option<u32>>>,
     /// Set when the main Mihomo reports that TUN failed to start.
@@ -201,6 +395,9 @@ pub struct Engine {
     /// When (unix seconds) the last routing-data update failed, 0 if none has: the
     /// background updater waits an hour before trying again (see `geodata_due`).
     geodata_failed: std::sync::atomic::AtomicI64,
+    /// Subscription updates that failed, by profile id: how many in a row and when
+    /// (unix seconds) the last one did (see `profiles_due`).
+    update_failures: std::sync::Mutex<HashMap<String, (u32, i64)>>,
     /// Numbers latency tests, so a newer one replaces an older one still running.
     delay_run: std::sync::atomic::AtomicU64,
     /// Android: the DNS servers of the network the phone is on (see `set_network_dns`).
@@ -311,12 +508,66 @@ impl Engine {
         if info.files.is_empty() || info.missing.is_empty() {
             return Ok(());
         }
-        let hint = if info.missing.iter().any(|m| m.contains("ru-blocked")) {
-            "The \"Only blocked sites\" preset needs the runetfreedom lists: choose them in Settings, Routing data"
-        } else {
-            "Update the routing data in Settings or turn off the preset that needs it"
-        };
-        Err(Error::Other(format!("The routing data has no {}. {hint}", info.missing.join(", "))))
+        Err(Error::Other(missing_lists(&info.missing)))
+    }
+
+    /// Whether the installed routing data is `source`'s. Files without a marker (they
+    /// came with Xray) are the default source's.
+    fn has_geodata_of(&self, source: &kova_core::options::GeoSource) -> bool {
+        match crate::geodata::marker(&self.paths.cores_dir()) {
+            Some(m) => m.source == source.id(),
+            None => *source == kova_core::options::GeoSource::Default,
+        }
+    }
+
+    /// Before a settings change is stored: refuse one that would leave the rules naming
+    /// lists the routing data doesn't have. No core starts with that, so the next
+    /// connect or reconnect would fail. Nothing is left out to make it work instead:
+    /// that could send traffic direct that was to go through the proxy, or let through
+    /// what was to be blocked.
+    ///
+    /// `Some(error)`: the change chose a new source whose data couldn't be downloaded
+    /// (and the change can still be made with the data in place).
+    ///
+    /// When there was something to check, the routing data's lock comes back with the
+    /// answer: held until the change is stored, so no update can meanwhile put data in
+    /// place that was checked against the settings from before it.
+    async fn check_new_lists(&self, new: &RuntimeOptions) -> Result<(Option<tokio::sync::MutexGuard<'_, ()>>, Option<Error>)> {
+        let old = self.settings().core;
+        let source_changed = old.geodata != new.geodata;
+        let (had_site, had_ip) = old.rule_categories();
+        let (site, ip) = new.rule_categories();
+        let added: Vec<String> = site.iter().filter(|c| !had_site.contains(c)).map(|c| format!("geosite:{c}")).chain(ip.iter().filter(|c| !had_ip.contains(c)).map(|c| format!("geoip:{c}"))).collect();
+        if !source_changed && added.is_empty() {
+            return Ok((None, None));
+        }
+        let held = self.geodata_lock.lock().await;
+        let cores_dir = self.paths.cores_dir();
+        let mut used = cores_dir.clone();
+        let mut failed = None;
+        if source_changed {
+            // Downloaded to the side: the installed data stays until the change is made.
+            match crate::geodata::fetch_copy(&cores_dir, &new.geodata, self.fetch_proxy(true).as_deref()).await {
+                Ok(copy) => used = copy,
+                Err(e) => failed = Some(e),
+            }
+        } else if self.has_geodata() && !self.has_geodata_of(&new.geodata) {
+            // The chosen source couldn't be downloaded before; what is added may be in it.
+            let done = self.refresh_geodata_locked(false).await;
+            self.note_geodata(&done);
+        }
+        let missing = tokio::task::spawn_blocking(move || {
+            let site: Vec<&str> = site.iter().map(String::as_str).collect();
+            let ip: Vec<&str> = ip.iter().map(String::as_str).collect();
+            crate::geodata::lacking(&used, &cores_dir, &site, &ip, &added)
+        })
+        .await
+        .expect("geodata check");
+        if missing.is_empty() {
+            return Ok((Some(held), failed));
+        }
+        let why = failed.map(|e| format!(" (the chosen source's data could not be downloaded: {e})")).unwrap_or_default();
+        Err(Error::Other(format!("Nothing was changed. {}{why}", missing_lists(&missing))))
     }
 }
 
@@ -481,12 +732,14 @@ impl Engine {
         #[cfg(target_os = "linux")]
         bins.push(crate::tun_linux::mihomo_path());
         crate::process::end_leftovers(&paths.runtime_dir(), &bins);
+        remove_stale_scratch(&paths.runtime_dir());
         let settings = Settings::load(&paths);
         let profiles = ProfileIndex::load(&paths);
         let (events, _) = broadcast::channel(2048);
         let smart = crate::smart::Smart::load(paths.learned());
         Ok(Arc::new_cyclic(|me| Self {
             status: RwLock::new(Status { mixed_port: settings.core.mixed_port, ..Default::default() }),
+            draining: Default::default(),
             paths,
             settings: RwLock::new(settings),
             profiles: RwLock::new(profiles),
@@ -501,6 +754,7 @@ impl Engine {
             on_mobile: Default::default(),
             network_restarting: Default::default(),
             geodata_failed: Default::default(),
+            update_failures: Default::default(),
             delay_run: Default::default(),
             network_dns: Default::default(),
             holding: Default::default(),
@@ -552,18 +806,34 @@ impl Engine {
 
     // ------------------------------------------------------------------ settings
 
+    /// Every change of the settings goes through here: made on the ones in use and saved
+    /// under the write lock, so no other change can come between and be lost, in memory or
+    /// on disk. A refused change or a failed save leaves both as they were. `change` runs
+    /// under the lock: it must not read the engine's settings itself. Returns the settings
+    /// as they were.
+    fn change_settings(&self, change: impl FnOnce(&mut Settings) -> Result<()>) -> Result<Settings> {
+        let mut s = self.settings.write().unwrap();
+        let mut new = s.clone();
+        change(&mut new)?;
+        new.save(&self.paths)?;
+        Ok(std::mem::replace(&mut *s, new))
+    }
+
     pub async fn update_settings(&self, new: Settings) -> Result<()> {
-        // New rules only: one saved earlier must not block every other change.
-        let before = self.settings().core.custom_rules;
-        if let Some((r, why)) = new.core.custom_rules.iter().filter(|r| !before.contains(r)).find_map(|r| r.problem().map(|why| (r, why))) {
-            return Err(Error::Other(format!("The rule \"{}\" can't be used: {why}", r.value.trim())));
-        }
-        if let Some(why) = new.core.test_url_problem() {
-            return Err(Error::Other(format!("The test address can't be used: {why}")));
-        }
-        let old = {
-            let mut s = self.settings.write().unwrap();
-            let mut new = new;
+        let before = self.settings();
+        let (geodata, download_failed) = self.check_new_lists(&new.core).await?;
+        let old = self.store_settings(&before, new)?;
+        drop(geodata);
+        self.apply_change_from(old, download_failed).await
+    }
+
+    /// Store `new`, a whole settings save prepared from `before`; returns the settings as
+    /// they were. Nothing is set off: see `apply_change_from`.
+    fn store_settings(&self, before: &Settings, new: Settings) -> Result<Settings> {
+        self.change_checked(move |s| {
+            // Preparing it can take a download: what changed meanwhile stays. Merged here,
+            // under the write lock, so nothing can change in between.
+            let mut new = if *s == *before { new } else { rebased(before, new, s.clone()) };
             // These change only through their own engine calls (select, set_active_profile);
             // a settings save from the UI carries a possibly stale copy of them.
             new.core.secret = s.core.secret.clone();
@@ -575,12 +845,46 @@ impl Engine {
             // Favorites change only through set_favorites (and a backup import, remove_profile):
             // a whole-settings save prepared earlier carries a stale list that must not come back.
             new.favorites = s.favorites.clone();
-            std::mem::replace(&mut *s, new)
-        };
+            *s = new;
+        })
+    }
+
+    /// `change_settings` for what the user can type, which is checked first.
+    fn change_checked(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings> {
+        self.change_settings(|s| {
+            // What is new only: a rule or address saved earlier must not block every
+            // other change.
+            let (rules, test_url) = (s.core.custom_rules.clone(), s.core.test_url.clone());
+            change(s);
+            if let Some((r, why)) = s.core.custom_rules.iter().filter(|r| !rules.contains(r)).find_map(|r| r.problem().map(|why| (r, why))) {
+                return Err(Error::Other(format!("The rule \"{}\" can't be used: {why}", r.value.trim())));
+            }
+            match s.core.test_url_problem().filter(|_| s.core.test_url != test_url) {
+                Some(why) => Err(Error::Other(format!("The test address can't be used: {why}"))),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// Make `change` to the settings, then do what the difference needs.
+    async fn apply_settings(&self, change: impl FnOnce(&mut Settings) + Send) -> Result<()> {
+        let old = self.change_checked(change)?;
+        self.apply_change_from(old, None).await
+    }
+
+    /// Do what the settings now in use need, compared with `old`. They are stored
+    /// already: an error here is about putting them into effect. `download_failed`: the
+    /// new routing data source was tried just now (see `check_new_lists`).
+    async fn apply_change_from(&self, old: Settings, download_failed: Option<Error>) -> Result<()> {
         let new = self.settings();
-        new.save(&self.paths)?;
-        if old.core.geodata != new.core.geodata {
-            self.refresh_geodata_files(false).await?;
+        // A new source stays chosen when its files can't be downloaded (the background
+        // updater tries again) and the rest of the change still applies; the error is
+        // returned at the end.
+        let mut geodata_error = download_failed;
+        if geodata_error.is_some() {
+            self.geodata_failed.store(now(), std::sync::atomic::Ordering::Relaxed);
+        } else if old.core.geodata != new.core.geodata {
+            geodata_error = self.refresh_geodata_files(false).await.err();
         }
         // Turning the kill switch (or the system proxy) off lets go of a hold.
         if (!new.kill_switch || !new.system_proxy) && self.holding.swap(false, std::sync::atomic::Ordering::Relaxed) && !self.status().running {
@@ -589,33 +893,69 @@ impl Engine {
         }
         // A changed server for mobile data takes over at once while on mobile data.
         if old.mobile_server != new.mobile_server && self.on_mobile.load(std::sync::atomic::Ordering::Relaxed) {
-            self.apply_network_choice().await;
+            self.apply_network_choice(false).await;
         }
         if !self.status().running {
+            // A core left for direct connections takes no changes: any to the core's options
+            // but the mode (TUN, LAN sharing, ...), or turning keeping it off, ends it.
+            if drain::differ_beyond_mode(&old.core, &new.core) || (old.keep_direct && !new.keep_direct) {
+                self.end_draining().await;
+            }
             self.set_status(|s| s.mixed_port = new.core.mixed_port);
-            return Ok(());
+            return geodata_error.map_or(Ok(()), Err);
+        }
+        let proxy_changed = old.system_proxy != new.system_proxy || old.proxy_bypass != new.proxy_bypass;
+        // Settings that need lists the installed files don't have must not cost the
+        // connection: the core stays as it is.
+        if geodata_error.is_some() && self.check_geodata(&new.core).await.is_err() {
+            if proxy_changed {
+                self.apply_system_proxy()?;
+            }
+            return geodata_error.map_or(Ok(()), Err);
+        }
+        // Without the new files, a restart for the source alone would change nothing.
+        let mut wanted = new.core.clone();
+        if geodata_error.is_some() {
+            wanted.geodata = old.core.geodata.clone();
         }
         let combined_changed = new.active_profile.as_deref() == Some(COMBINED) && old.combined_skip != new.combined_skip;
-        let mut core_changed = old.core != new.core || combined_changed;
-        if core_changed && !combined_changed && (RuntimeOptions { mode: new.core.mode, ..old.core.clone() }) == new.core {
+        let mut core_changed = old.core != wanted || combined_changed;
+        if core_changed && !combined_changed && (RuntimeOptions { mode: new.core.mode, ..old.core.clone() }) == wanted {
             // Only the routing mode changed: Mihomo can switch live.
             let api = self.run.lock().await.as_ref().and_then(|r| r.api.clone());
             // The Android build of Mihomo refuses config changes over its API; then the
             // core restarts with the new mode like for any other change.
             if let Some(api) = api {
                 core_changed = api.set_mode(new.core.mode).await.is_err();
-                // Connections opened in the old mode keep their route; start them over.
+                // Connections opened in the old mode keep their route; start them over. Into
+                // Direct mode only those that go through a server (or are rejected) have to
+                // move: connections that already go direct, like a game's with a Direct rule,
+                // are not affected and stay. Rule and Global mode may send a Direct
+                // connection to the proxy, so every connection starts over there.
                 if !core_changed {
-                    let _ = api.close_all().await;
+                    if let Some(live) = self.run.lock().await.as_mut().and_then(|r| r.live.as_mut()) {
+                        live.settings.mode = new.core.mode;
+                        live.opts.mode = new.core.mode;
+                    }
+                    let _ = if new.core.mode == Mode::Direct { api.close_not_direct().await } else { api.close_all().await };
                 }
             }
         }
+        let epoch = self.stop_epoch();
+        let mut loaded = false;
         if core_changed {
-            self.restart().await?;
-        } else if old.system_proxy != new.system_proxy || old.proxy_bypass != new.proxy_bypass {
+            // Rules and groups alone are loaded into the running core, so open
+            // connections stay; anything else starts it over.
+            loaded = !combined_changed && self.reload_live(epoch, Update::Settings).await;
+            if !loaded && self.stop_epoch() == epoch {
+                self.restart_at(epoch).await?;
+            }
+        }
+        // A restart sets the system proxy itself; after a disconnect it stays released.
+        if proxy_changed && (!core_changed || (loaded && self.stop_epoch() == epoch)) {
             self.apply_system_proxy()?;
         }
-        Ok(())
+        geodata_error.map_or(Ok(()), Err)
     }
 
     /// Stores the favorites (keys are "<profile id>/<server>") and returns what was kept.
@@ -625,12 +965,10 @@ impl Engine {
     pub async fn set_favorites(&self, favorites: Vec<String>) -> Result<Vec<String>> {
         let ids: Vec<String> = self.profiles.read().unwrap().profiles.iter().map(|p| p.id.clone()).collect();
         let favorites = live_favorites(favorites, &ids);
-        let saved = {
-            let mut s = self.settings.write().unwrap();
+        self.change_settings(|s| {
             s.favorites = favorites.clone();
-            s.clone()
-        };
-        saved.save(&self.paths)?;
+            Ok(())
+        })?;
         Ok(favorites)
     }
 
@@ -642,7 +980,8 @@ impl Engine {
             return false;
         }
         let s = self.settings();
-        s.system_proxy && self.status().running && !sysproxy::is_ours(&format!("127.0.0.1:{}", s.core.mixed_port))
+        let st = self.status();
+        s.system_proxy && st.running && !sysproxy::is_ours(&format!("127.0.0.1:{}", st.mixed_port))
     }
 
     fn apply_system_proxy(&self) -> Result<()> {
@@ -652,8 +991,11 @@ impl Engine {
         }
         let s = self.settings();
         let marker = self.paths.proxy_marker();
-        if s.system_proxy && self.status().running {
-            sysproxy::enable(&marker, &format!("127.0.0.1:{}", s.core.mixed_port), &s.proxy_bypass)
+        let st = self.status();
+        if s.system_proxy && st.running {
+            // The port the core listens on, which a stored change it hasn't taken yet
+            // doesn't move.
+            sysproxy::enable(&marker, &format!("127.0.0.1:{}", st.mixed_port), &s.proxy_bypass)
         } else {
             self.release_proxy()
         }
@@ -785,8 +1127,29 @@ impl Engine {
 
     pub async fn update_profile(&self, id: &str) -> Result<Profile> {
         let p = self.profiles.read().unwrap().get(id).cloned().ok_or_else(|| Error::Other("profile not found".into()))?;
-        let Source::Remote { url, user_agent, via_proxy, headers, .. } = &p.source else {
+        if !matches!(p.source, Source::Remote { .. }) {
             return Ok(p);
+        }
+        let updated = self.download_update(&p).await;
+        {
+            let mut failures = self.update_failures.lock().unwrap();
+            if updated.is_ok() {
+                failures.remove(id);
+            } else {
+                let f = failures.entry(id.to_string()).or_default();
+                *f = (f.0.saturating_add(1), now());
+            }
+        }
+        let updated = updated?;
+        self.reload_if_changed(id).await?;
+        Ok(updated)
+    }
+
+    /// Download the remote profile `p` again and store what came.
+    async fn download_update(&self, p: &Profile) -> Result<Profile> {
+        let id = p.id.as_str();
+        let Source::Remote { url, user_agent, via_proxy, headers, .. } = &p.source else {
+            return Ok(p.clone());
         };
         let sub = self.fetch_subscription(url, user_agent.as_deref(), headers, *via_proxy).await?;
         let parsed = subscription::parse(&sub.body)?;
@@ -806,7 +1169,6 @@ impl Engine {
             e.clone()
         };
         self.save_profiles()?;
-        self.reload_if_active(id).await?;
         Ok(updated)
     }
 
@@ -822,17 +1184,29 @@ impl Engine {
         failed
     }
 
-    /// Remote profiles whose auto-update interval has elapsed.
+    /// Remote profiles whose auto-update interval has elapsed. One whose update failed
+    /// waits longer after each failure (see `update_retry_delay`).
     pub fn profiles_due(&self) -> Vec<String> {
-        let t = now();
-        self.profiles()
+        self.profiles_due_at(now())
+    }
+
+    fn profiles_due_at(&self, t: i64) -> Vec<String> {
+        let profiles = self.profiles();
+        let failures = self.update_failures.lock().unwrap();
+        profiles
             .into_iter()
-            .filter(|p| matches!(p.source, Source::Remote { update_hours, .. } if update_hours > 0 && t - p.updated_at >= update_hours as i64 * 3600))
+            .filter(|p| {
+                let Source::Remote { update_hours, .. } = p.source else { return false };
+                update_hours > 0
+                    && t - p.updated_at >= i64::from(update_hours) * 3600
+                    && failures.get(&p.id).is_none_or(|&(n, at)| !(0..update_retry_delay(n, update_hours)).contains(&(t - at)))
+            })
             .map(|p| p.id)
             .collect()
     }
 
     pub async fn remove_profile(&self, id: &str) -> Result<()> {
+        self.end_draining().await;
         {
             let mut idx = self.profiles.write().unwrap();
             idx.profiles.retain(|p| p.id != id);
@@ -842,22 +1216,17 @@ impl Engine {
         // go before the profile list is saved and sent, so a settings save the UI makes on
         // seeing the new list can't bring them back.
         let prefix = format!("{id}/");
-        if self.settings().favorites.iter().any(|k| k.starts_with(&prefix)) {
-            let mut s = self.settings();
+        let next = self.profiles().first().map(|p| p.id.clone());
+        let old = self.change_settings(|s| {
             s.favorites.retain(|k| !k.starts_with(&prefix));
-            *self.settings.write().unwrap() = s.clone();
-            s.save(&self.paths)?;
-        }
-        self.save_profiles()?;
-        if self.settings().active_profile.as_deref() == Some(id) {
-            let next = self.profiles().first().map(|p| p.id.clone());
-            let mut s = self.settings();
-            s.active_profile = next.clone();
-            *self.settings.write().unwrap() = s.clone();
-            s.save(&self.paths)?;
-            if self.status().running {
-                if next.is_some() { self.restart().await? } else { self.stop().await? }
+            if s.active_profile.as_deref() == Some(id) {
+                s.active_profile = next.clone();
             }
+            Ok(())
+        })?;
+        self.save_profiles()?;
+        if old.active_profile.as_deref() == Some(id) && self.status().running {
+            if next.is_some() { self.restart().await? } else { self.stop().await? }
         }
         Ok(())
     }
@@ -866,11 +1235,11 @@ impl Engine {
         if id != COMBINED && self.profiles.read().unwrap().get(id).is_none() {
             return Err(Error::Other("profile not found".into()));
         }
-        let mut s = self.settings();
-        s.active_profile = Some(id.to_string());
-        s.xray_selection = None;
-        *self.settings.write().unwrap() = s.clone();
-        s.save(&self.paths)?;
+        self.change_settings(|s| {
+            s.active_profile = Some(id.to_string());
+            s.xray_selection = None;
+            Ok(())
+        })?;
         self.emit(Event::Profiles);
         if self.status().running {
             self.restart().await?;
@@ -879,6 +1248,10 @@ impl Engine {
     }
 
     pub async fn edit_profile(&self, id: &str, patch: ProfilePatch) -> Result<Profile> {
+        // Before anything changes: a refused edit leaves the profile as it was.
+        if let Some(why) = patch.headers.iter().flatten().find_map(|h| h.problem()) {
+            return Err(Error::Other(format!("That header can't be sent: {why}")));
+        }
         let core_changed;
         let updated = {
             let mut idx = self.profiles.write().unwrap();
@@ -889,9 +1262,6 @@ impl Engine {
             core_changed = patch.core.is_some_and(|c| c != p.core);
             if let Some(c) = patch.core {
                 p.core = c;
-            }
-            if let Some(why) = patch.headers.iter().flatten().find_map(|h| h.problem()) {
-                return Err(Error::Other(format!("That header can't be sent: {why}")));
             }
             if let Source::Remote { url, user_agent, update_hours, via_proxy, headers } = &mut p.source {
                 if let Some(h) = patch.headers {
@@ -912,6 +1282,8 @@ impl Engine {
             }
             p.clone()
         };
+        // The edit may be the fix: don't keep the background updater waiting.
+        self.update_failures.lock().unwrap().remove(id);
         self.save_profiles()?;
         if core_changed {
             self.reload_if_active(id).await?;
@@ -968,7 +1340,9 @@ impl Engine {
     /// Add a backup's profiles, skipping ones already here (the same subscription
     /// address, or the same content for a local profile), and with `with_settings` take
     /// its settings too, keeping what belongs to this install. Returns how many profiles
-    /// were added and how many skipped.
+    /// were added and how many skipped. Settings that are stored but can't be put into
+    /// effect (routing data that can't be downloaded) don't end the restore: they are
+    /// reported as a warning.
     pub async fn import_backup(&self, b: crate::backup::Backup, with_settings: bool) -> Result<(usize, usize)> {
         let mut ids: HashMap<String, String> = HashMap::new(); // backup's id -> id here
         let (mut added, mut skipped) = (0, 0);
@@ -1017,12 +1391,6 @@ impl Engine {
                     Some(format!("{}/{name}", ids.get(profile)?))
                 })
                 .collect();
-            // Like the selections below: the favorites of this install stay, the imported ones join.
-            for key in &here.favorites {
-                if !favorites.contains(key) {
-                    favorites.push(key.clone());
-                }
-            }
             let selections: HashMap<String, String> = std::mem::take(&mut s.selections)
                 .into_iter()
                 .filter_map(|(key, member)| {
@@ -1031,19 +1399,33 @@ impl Engine {
                 })
                 .collect();
             let xray_selection = s.xray_selection.take();
-            // update_settings keeps the choices of profile, servers and favorites; they follow here.
-            self.update_settings(s).await?;
-            if let Some(id) = active {
-                self.set_active_profile(&id).await?;
+            // A settings save keeps the choices of profile, servers and favorites; they
+            // follow here.
+            let old = self.store_settings(&here, s)?;
+            let mut failed = self.apply_change_from(old, None).await.err();
+            if let Some(id) = active
+                && let Err(e) = self.set_active_profile(&id).await
+            {
+                failed.get_or_insert(e);
             }
-            let s = {
-                let mut s = self.settings.write().unwrap();
+            self.change_settings(|s| {
                 s.selections.extend(selections);
                 s.xray_selection = xray_selection;
+                // Like the selections: the favorites of this install stay, also one starred
+                // while the import ran, and the imported ones join.
+                for key in std::mem::take(&mut s.favorites) {
+                    if !favorites.contains(&key) {
+                        favorites.push(key);
+                    }
+                }
                 s.favorites = favorites;
-                s.clone()
-            };
-            s.save(&self.paths)?;
+                Ok(())
+            })?;
+            if let Some(e) = failed {
+                let text = format!("The backup is restored, but not all of it is in effect: {e}");
+                self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: text.clone() });
+                self.emit(Event::Notice { text });
+            }
         }
         if self.settings().active_profile.is_none()
             && let Some(id) = self.profiles().first().map(|p| p.id.clone())
@@ -1065,9 +1447,22 @@ impl Engine {
     /// running here): its file holds one server that can't connect, so the groups that
     /// use it have no way out around the proxy and Mihomo doesn't fetch the address.
     ///
+    /// Mihomo downloads rule providers itself; one whose address is refused the same way
+    /// becomes a list that matches nothing.
+    ///
     /// Returns the config and the files it now reads, as (name in Mihomo's folder,
     /// content): a Mihomo that runs elsewhere (in the Kova service) needs them too.
-    async fn localize_providers(&self, body: &str, home: &std::path::Path, via_proxy: bool, sub_url: Option<&str>) -> (String, Vec<(String, String)>) {
+    async fn localize_providers(&self, body: &str, home: &std::path::Path, route: ProviderRoute, sub_url: Option<&str>) -> (String, Vec<(String, String)>) {
+        let local: Vec<String> = gen_mihomo::http_rule_providers(body).into_iter().filter(|(_, url)| !provider_allowed(url, sub_url)).map(|(name, _)| name).collect();
+        let mut closed = None;
+        if !local.is_empty() {
+            for name in &local {
+                self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("the rule provider {name} was skipped: its address points to this computer") });
+                tracing::warn!("rule provider {name} skipped: its address points to this computer");
+            }
+            closed = gen_mihomo::close_rule_providers(body, &local).ok();
+        }
+        let body = closed.as_deref().unwrap_or(body);
         let providers = gen_mihomo::http_providers(body);
         if providers.is_empty() {
             return (body.to_string(), Vec::new());
@@ -1087,7 +1482,11 @@ impl Engine {
             // is checked, and a name that leads to this computer is refused.
             let allow = |u: &str| provider_allowed(u, sub_url);
             let guard = fetch::Guard { allow: &allow, local_dns_except: sub_url.map(|_| sub_host.as_deref().unwrap_or_default()) };
-            let fetched = self.fetch_subscription_as(&url, Some(ua.as_deref().unwrap_or("clash.meta")), &[], via_proxy, &device, &guard).await;
+            let agent = Some(ua.as_deref().unwrap_or("clash.meta"));
+            let fetched = match route {
+                ProviderRoute::Connect { via_proxy } => self.fetch_subscription_as(&url, agent, &[], via_proxy, &device, &guard).await,
+                ProviderRoute::Compare => fetch::subscription_guarded(&url, agent, &[], None, &device, &guard).await,
+            };
             match fetched {
                 // Redirected or resolved to this computer: Mihomo must not fetch it either.
                 Err(Error::Refused(_)) => {
@@ -1106,8 +1505,14 @@ impl Engine {
                 Ok(_) => self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("the provider {name} answered, but with no servers Kova could read") }),
                 Err(e) => self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("the provider {name} could not be downloaded: {e}") }),
             }
-            // The copy from the last run is better than nothing.
-            if std::fs::read_to_string(&file).is_ok_and(|t| gen_mihomo::provider_has_servers(&t)) {
+            // The copy from the last run is better than nothing. A refused provider's
+            // stays refused.
+            if let Ok(copy) = std::fs::read_to_string(&file)
+                && gen_mihomo::provider_has_servers(&copy)
+            {
+                if copy == REFUSED_PROVIDER {
+                    refused.push(name.clone());
+                }
                 ready.push(name);
             }
         }
@@ -1152,16 +1557,305 @@ impl Engine {
         checked
     }
 
-    async fn reload_if_active(&self, id: &str) -> Result<()> {
+    /// Whether the profile `id` is the active one, or part of the active combined list.
+    fn in_use(&self, id: &str) -> bool {
         let s = self.settings();
-        let in_use = match s.active_profile.as_deref() {
+        match s.active_profile.as_deref() {
             Some(COMBINED) => !s.combined_skip.iter().any(|x| x == id),
             active => active == Some(id),
-        };
-        if in_use && self.status().running {
+        }
+    }
+
+    async fn reload_if_active(&self, id: &str) -> Result<()> {
+        if self.in_use(id) && self.status().running {
             self.restart().await?;
         }
         Ok(())
+    }
+
+    /// After a subscription update: nothing when it didn't change what the cores were
+    /// given. A change is loaded into the running core where that can be done (only the
+    /// connections through servers that are gone or changed end), else Kova reconnects,
+    /// which ends every open connection, direct ones too.
+    async fn reload_if_changed(&self, id: &str) -> Result<()> {
+        if !self.in_use(id) {
+            return Ok(());
+        }
+        let epoch = self.stop_epoch();
+        // Waits for a connect in progress, which may have read the old content.
+        let used = self.run.lock().await.as_ref().map(|r| (r.id, r.nodes.clone(), r.clash.clone()));
+        let Some((run, nodes, clash)) = used else { return Ok(()) };
+        let fresh = match self.content_changed(&nodes, clash.as_ref()).await? {
+            Content::Same => return Ok(()),
+            Content::Changed(fresh) => Some(fresh),
+            Content::Reconnect => None,
+        };
+        // A disconnect meanwhile: a connection made after it already has the new content.
+        if self.stop_epoch() != epoch {
+            return Ok(());
+        }
+        let loaded = match fresh {
+            Some(fresh) => self.reload_live(epoch, Update::Profile { run, fresh }).await,
+            None => false,
+        };
+        if !loaded && self.stop_epoch() == epoch {
+            self.restart_at(epoch).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether the active profile would now give the cores something other than `nodes`
+    /// and `clash`, which the running connection was made from.
+    async fn content_changed(&self, nodes: &[Node], clash: Option<&ClashContent>) -> Result<Content> {
+        let (profile, body, now_nodes) = self.active()?;
+        if runs_clash_config(&profile) != clash.is_some() {
+            return Ok(Content::Reconnect);
+        }
+        let Some(clash) = clash else {
+            return Ok(if now_nodes == nodes { Content::Same } else { Content::Changed(Box::new(Fresh { body, nodes: now_nodes, localized: String::new(), files: Vec::new() })) });
+        };
+        let sub_url = match &profile.source {
+            Source::Remote { url, .. } => Some(url.as_str()),
+            _ => None,
+        };
+        // The proxy providers' lists are Mihomo's servers too, and Kova downloads them.
+        // Where they can't be compared the update counts as a change that only a
+        // reconnect brings in (it downloads them before TUN is up): a server may have
+        // been replaced or withdrawn. Under TUN Kova's own requests go
+        // into the tunnel and a name lookup answers with Mihomo's stand-in addresses, so
+        // a name that leads to this computer would pass the check: nothing is downloaded
+        // then. (On Android Kova is outside the VPN; a TUN that failed to start is none.)
+        let providers = gen_mihomo::http_providers(&body).len();
+        if providers > 0 {
+            let asked_tun = self.run.lock().await.as_ref().is_some_and(|r| r.tun_active);
+            let tunnelled = asked_tun && !self.has_tun_fd() && self.tun_error.read().unwrap().is_none();
+            if tunnelled || providers > COMPARED_PROVIDERS {
+                return Ok(Content::Reconnect);
+            }
+        }
+        // They are downloaded into a folder of their own, so the running
+        // Mihomo's files stay as they are; the copies from before stand in for a provider
+        // that doesn't answer, as in a connect.
+        let home = self.paths.runtime_dir().join("main").join("mihomo");
+        let scratch = RemoveOnDrop(crate::store::temp_path(&self.paths.runtime_dir().join("update")));
+        let scratch = &scratch.0;
+        for (name, _) in gen_mihomo::http_providers(&body) {
+            let file = gen_mihomo::provider_file(&name);
+            if let Some(dir) = scratch.join(&file).parent() {
+                let _ = std::fs::create_dir_all(dir);
+                let _ = std::fs::copy(home.join(&file), scratch.join(&file));
+            }
+        }
+        let (config, providers) = self.localize_providers(&body, scratch, ProviderRoute::Compare, sub_url).await;
+        if ClashContent::of(&config, &providers) == *clash && now_nodes == nodes {
+            return Ok(Content::Same);
+        }
+        // A reconnect downloads them again; should that fail there, it falls back on
+        // these rather than on the old ones.
+        for (file, _) in &providers {
+            let _ = std::fs::copy(scratch.join(file), home.join(file));
+        }
+        Ok(Content::Changed(Box::new(Fresh { body, nodes: now_nodes, localized: config, files: providers })))
+    }
+
+    // ------------------------------------------------------------------ live reload
+
+    /// Load what the settings and the active profile give now into the running Mihomo,
+    /// without restarting it, so open connections stay. `false`: this change can't be
+    /// made that way, or trying failed, and the caller reconnects (which gives the core
+    /// exactly what the settings say, also after a half-done attempt). `true` also after
+    /// a disconnect since `epoch`: there is nothing left to do.
+    async fn reload_live(&self, epoch: u64, update: Update) -> bool {
+        // Held throughout, so no connect, restart or other reload comes between.
+        let mut run = self.run.lock().await;
+        let mut cancel = self.stops.subscribe();
+        if *cancel.borrow_and_update() != epoch {
+            return true;
+        }
+        let Some(r) = run.as_mut() else { return false };
+        let Some((mut next, nodes)) = self.next_config(r, update).await else { return false };
+        // A Mihomo that has exited leaves its port to whoever takes it. (The service
+        // looks at its own.)
+        if let Front::Local(p) = &mut r.front
+            && p.exited().is_some()
+        {
+            return false;
+        }
+        let (Some(api), Some(was)) = (r.api.clone(), r.live.as_deref()) else { return false };
+        let main_group = if next.profile.format == Format::Clash { gen_mihomo::main_group_of(&next.body) } else { PROXY.to_string() };
+        // The same config as the running one is not loaded again: loading closes the
+        // connections through a proxy provider's servers.
+        if next.config != was.config || next.files != was.files {
+            let Ok(before) = api.proxies().await else { return false };
+            // Open connections may have to move off the routes the old rules gave them.
+            let changes = gen_mihomo::rule_changes(&was.config, &next.config);
+            let old_rules = match &changes {
+                Some(_) => match api.rules().await {
+                    Ok(rules) => rules,
+                    Err(_) => return false,
+                },
+                None => Vec::new(),
+            };
+            let service = matches!(r.front, Front::Service(_));
+            let loaded = tokio::select! {
+                done = self.load_config(&api, &next, service) => done,
+                // A disconnect waits for the lock held here.
+                _ = async { let _ = cancel.wait_for(|e| *e != epoch).await; } => return true,
+            };
+            if let Err(e) = loaded {
+                self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("the change could not be applied to the running core, reconnecting: {e}") });
+                return false;
+            }
+            // As after a connect, then what was chosen just before, which may differ
+            // from the saved choice (a server picked after one stopped answering). A
+            // choice that is gone is refused by Mihomo and the above stands.
+            let _ = api.select("GLOBAL", &main_group).await;
+            self.restore_selections(&api).await;
+            for g in before.groups.iter().filter(|g| g.kind == "Selector" && !g.now.is_empty()) {
+                let now = if g.name == "GLOBAL" && g.now == r.main_group { &main_group } else { &g.now };
+                let _ = api.select(&g.name, now).await;
+            }
+            // Mihomo keeps the connections made through a server of the config's own that
+            // is gone or changed, those through a group that now chooses otherwise, and
+            // those the old rules routed.
+            let mut kept = gen_mihomo::unchanged_servers(&was.config, &was.files, &next.config, &next.files);
+            // A server the core doesn't have now (hidden by a provider's filters, say) is
+            // not kept, though a list still names it.
+            if let Some(kept) = &mut kept {
+                let Ok(now) = api.proxies().await else { return false };
+                kept.retain(|name| now.proxies.contains_key(name));
+            }
+            let groups = gen_mihomo::changed_groups(&was.config, &next.config);
+            let after = match &changes {
+                Some(_) => match api.rules().await {
+                    Ok(rules) => rules,
+                    Err(_) => return false,
+                },
+                None => Vec::new(),
+            };
+            let rerouted = changes.as_ref().map(|changes| Rerouted { before: &old_rules, after: &after, changes });
+            if (kept.is_some() || !groups.is_empty() || rerouted.is_some()) && api.close_stale(kept.as_ref(), &groups, rerouted.as_ref()).await.is_err() {
+                return false;
+            }
+        }
+        if let Some(task) = next.learner.take() {
+            task.abort();
+            r.tasks.retain(|t| t.id() != task.id());
+        }
+        if let Some(sm) = next.opts.smart.clone() {
+            let task = self.spawn_learner(api.clone(), sm);
+            next.learner = Some(task.abort_handle());
+            r.tasks.push(task);
+        }
+        r.nodes = nodes;
+        r.clash = runs_clash_config(&next.profile).then(|| ClashContent::of(&next.localized, &next.files));
+        r.main_group = main_group;
+        let plan = next.plan.clone();
+        r.live = Some(Box::new(next));
+        self.set_status(|s| {
+            s.bridged = plan.bridged;
+            s.dropped = plan.dropped;
+        });
+        self.emit(Event::Log { source: "kova".into(), level: "info".into(), message: "the change was applied without reconnecting".into() });
+        // The groups and servers may be others now.
+        self.emit(Event::Profiles);
+        true
+    }
+
+    /// The config the running connection `r` would have after `update`, and the servers
+    /// it is made from. `None` when it takes more than loading a config: something other
+    /// than servers, groups and rules differs, a helper core would need another config,
+    /// or there is no telling.
+    async fn next_config(&self, r: &Running, update: Update) -> Option<(Live, Vec<Node>)> {
+        let was = r.live.as_deref()?;
+        // A TUN that failed to start would be tried again by a new config.
+        if self.tun_error.read().unwrap().is_some() {
+            return None;
+        }
+        let settings = self.settings().core;
+        let (profile, body, nodes) = self.active().ok()?;
+        let url = |p: &Profile| match &p.source {
+            Source::Remote { url, .. } => Some(url.clone()),
+            _ => None,
+        };
+        if profile.id != was.profile.id || profile.format != was.profile.format || profile.core != was.profile.core || url(&profile) != url(&was.profile) {
+            return None;
+        }
+        let mut next = was.clone();
+        let from_settings = match update {
+            Update::Settings => {
+                let same_content = nodes == r.nodes && (profile.format != Format::Clash || gen_mihomo::canonical_yaml(&body) == gen_mihomo::canonical_yaml(&was.body));
+                if was.settings.with_routing_of(&settings) != settings || !same_content {
+                    return None;
+                }
+                true
+            }
+            Update::Profile { run, fresh } => {
+                // Changed again since it was compared, or compared with another connection.
+                if r.id != run || was.settings != settings || fresh.body != body || fresh.nodes != nodes {
+                    return None;
+                }
+                next.body = fresh.body;
+                next.localized = fresh.localized;
+                next.files = fresh.files;
+                false
+            }
+        };
+        let planned = if profile.format == Format::Clash && profile.core != CorePreference::Xray {
+            Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }
+        } else {
+            compat::plan(&nodes, profile.core)
+        };
+        // The helper cores run on with the configs they have.
+        if planned.front != CoreKind::Mihomo || named(&nodes, &planned.bridged) != named(&r.nodes, &was.planned.bridged) || named(&nodes, &planned.shoes) != named(&r.nodes, &was.planned.shoes) {
+            return None;
+        }
+        // With Anti-DPI under TUN every server's address is kept out of the tunnel.
+        let addresses = |list: &[Node]| list.iter().map(|n| (n.server.clone(), n.port)).collect::<std::collections::BTreeSet<_>>();
+        if was.opts.anti_dpi && was.opts.tun.enabled && addresses(&nodes) != addresses(&r.nodes) {
+            return None;
+        }
+        next.plan = Plan { dropped: planned.dropped.clone(), ..was.plan.clone() };
+        next.plan.dropped.extend(was.plan.dropped.iter().filter(|(n, _)| was.planned.bridged.contains(n) || was.planned.shoes.contains(n)).cloned());
+        next.planned = planned;
+        next.opts = was.opts.with_routing_of(&settings);
+        next.settings = settings;
+        // Smart routing needs Kova's rules in the config (see `launch`). Turning it on
+        // or off takes more than a config.
+        let smart = next.opts.smart_routing && (profile.format != Format::Clash || next.opts.apply_rules_to_clash_profiles);
+        if smart != was.opts.smart.is_some() {
+            return None;
+        }
+        let profile_rules = next.opts.smart_profile_rules && profile.format == Format::Clash;
+        let scope = gen_mihomo::smart_scope(&next.opts, profile_rules);
+        if let Some(sm) = &mut next.opts.smart {
+            sm.scope = scope;
+        }
+        self.check_geodata(&next.opts).await.ok()?;
+        next.config = mihomo_config(profile.format, &next.localized, &nodes, &next.plan, &was.bridges, &next.opts, was.sanitize).ok()?;
+        next.profile = profile;
+        // The routing presets also say which resolver answers for their names.
+        gen_mihomo::only_routing_differs(&was.config, &next.config, from_settings).then_some((next, nodes))
+    }
+
+    /// Give the running Mihomo the config in `next`, itself or through the service.
+    async fn load_config(&self, api: &Mihomo, next: &Live, service: bool) -> Result<()> {
+        if service {
+            // The service's gate lets no config through to its Mihomo: it takes it
+            // itself, and treats it as it does a Start's.
+            let reload = crate::service::Request::Reload { config: next.config.clone(), owner_pid: std::process::id(), files: next.files.clone() };
+            crate::service::call(&reload, Duration::from_secs(45)).await?;
+            return Ok(());
+        }
+        for (name, text) in &next.files {
+            let file = next.home.join(name);
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(file, text)?;
+        }
+        std::fs::write(next.home.join("config.yaml"), &next.config)?;
+        api.reload(&next.config).await
     }
 
     pub fn profile_nodes(&self, id: &str) -> Result<Vec<NodeView>> {
@@ -1255,8 +1949,19 @@ impl Engine {
 
     // ------------------------------------------------------------------ running
 
+    /// Connect because the user asked to.
     pub async fn start(&self) -> Result<()> {
-        self.start_at(self.stop_epoch()).await
+        self.start_for_user(self.stop_epoch()).await
+    }
+
+    /// `start_at` for a connect the user asked for, unlike a restart or a reconnect.
+    pub async fn start_for_user(&self, epoch: u64) -> Result<()> {
+        self.start_at(epoch).await?;
+        // A subscription that couldn't be reached may be reachable through this.
+        if self.status().running {
+            self.update_failures.lock().unwrap().clear();
+        }
+        Ok(())
     }
 
     /// The number of disconnects so far; read it before an action that a disconnect
@@ -1296,6 +2001,8 @@ impl Engine {
             s.busy = true;
             s.error = None;
         });
+        // A core left for direct connections holds the ports and TUN: it goes first.
+        self.stop_draining(&mut run).await;
         self.service_started.store(false, std::sync::atomic::Ordering::Relaxed);
         let opts = self.settings().core;
         let launched = tokio::select! {
@@ -1417,19 +2124,25 @@ impl Engine {
         self.stops.send_modify(|e| *e = e.wrapping_add(1));
     }
 
+    /// Disconnect fully. For the user's own disconnect see [`Engine::disconnect`].
     pub async fn stop(&self) -> Result<()> {
         // Disconnecting lifts the kill switch.
         self.holding.store(false, std::sync::atomic::Ordering::Relaxed);
         // Before waiting for the lock: a connect that holds it gives up on seeing this.
         self.cancel_start();
         // The lock stays held through the shutdown, so a connect can't overlap it.
-        let mut run = self.run.lock().await;
+        let run = self.run.lock().await;
+        self.stop_locked(run).await
+    }
+
+    async fn stop_locked(&self, mut run: tokio::sync::MutexGuard<'_, Option<Running>>) -> Result<()> {
         let taken = run.take();
         self.set_status(|s| s.busy = true);
         let proxy = self.release_proxy();
         if let Some(r) = taken {
             r.shutdown().await;
         }
+        self.stop_draining(&mut run).await;
         self.remove_run_configs();
         self.set_status(|s| {
             s.running = false;
@@ -1500,6 +2213,13 @@ impl Engine {
                     Ok(_) => {
                         // The download can take minutes: look again before reconnecting.
                         if e.stop_epoch() == epoch && e.run_id().await == Some(run_id) {
+                            // Data that lacks a list the settings name would only cost
+                            // the connection.
+                            if let Err(err) = e.check_geodata(&e.settings().core).await {
+                                e.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: err.to_string() });
+                                e.emit(Event::Notice { text: err.to_string() });
+                                return;
+                            }
                             let _ = e.restart_at(epoch).await;
                             e.emit(Event::Notice { text: "Routing data downloaded through the server; every rule works now".into() });
                         }
@@ -1528,19 +2248,46 @@ impl Engine {
     /// Without `force`, a current cached copy is reused instead of downloading again.
     /// Running cores keep their loaded copy until they restart.
     pub async fn refresh_geodata_files(&self, force: bool) -> Result<crate::geodata::Marker> {
-        let done = self.refresh_geodata_inner(force).await;
-        self.geodata_failed.store(if done.is_err() { now() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        let _one_at_a_time = self.geodata_lock.lock().await;
+        let done = self.refresh_geodata_locked(force).await;
+        self.note_geodata(&done);
         done
     }
 
-    async fn refresh_geodata_inner(&self, force: bool) -> Result<crate::geodata::Marker> {
-        let _one_at_a_time = self.geodata_lock.lock().await;
+    /// Remember a failed update (see `geodata_due`).
+    fn note_geodata(&self, done: &Result<crate::geodata::Marker>) {
+        self.geodata_failed.store(if done.is_err() { now() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// [`Engine::refresh_geodata_files`] for a caller that holds `geodata_lock`.
+    async fn refresh_geodata_locked(&self, force: bool) -> Result<crate::geodata::Marker> {
         let source = self.settings().core.geodata;
         let (dir, proxy) = (self.paths.cores_dir(), self.fetch_proxy(true));
-        let m = if force {
-            crate::geodata::update(&dir, &source, proxy.as_deref()).await?
+        // The data to put in use: downloaded now, or a current copy.
+        let copy = if force {
+            crate::geodata::download(&dir, &source, proxy.as_deref()).await?;
+            crate::geodata::cache_dir(&dir, &source)
         } else {
-            crate::geodata::switch_to(&dir, &source, proxy.as_deref()).await?.0
+            crate::geodata::fetch_copy(&dir, &source, proxy.as_deref()).await?
+        };
+        let m = if copy == dir {
+            crate::geodata::marker(&dir).ok_or_else(|| Error::Other("the routing data could not be read".into()))?
+        } else {
+            // New data without a list the settings name, and the data in place has,
+            // would keep the next connect from starting: the data in place stays.
+            let (site, ip) = self.settings().core.rule_categories();
+            let (from, at) = (copy, dir.clone());
+            let lost = tokio::task::spawn_blocking(move || {
+                let site: Vec<&str> = site.iter().map(String::as_str).collect();
+                let ip: Vec<&str> = ip.iter().map(String::as_str).collect();
+                crate::geodata::lacking(&from, &at, &site, &ip, &[])
+            })
+            .await
+            .expect("geodata check");
+            if !lost.is_empty() {
+                return Err(Error::Other(format!("{}. The routing data from before stays in use", missing_lists(&lost))));
+            }
+            crate::geodata::install_downloaded(&dir, &source)?
         };
         let rt = self.paths.runtime_dir();
         for home in [rt.join("main").join("mihomo"), rt.join("tester").join("mihomo"), rt.join("check")] {
@@ -1603,6 +2350,8 @@ impl Engine {
         let run_dir = self.paths.runtime_dir().join(sub);
         std::fs::create_dir_all(&run_dir)?;
         let quiet = purpose == Purpose::Tester;
+        // As the user has them, before this run's own values go in.
+        let settings = opts.clone();
         // Internal ports are picked fresh each run so they can't collide with other clients
         // (Clash Verge also defaults its controller to 9097) or with a leftover core.
         opts.controller_port = free_port()?;
@@ -1632,6 +2381,11 @@ impl Engine {
                 }
             }
             if !opts.without_geodata {
+                // What is installed lacks a list and is not the chosen source's, which
+                // couldn't be downloaded before: it may be reachable now.
+                if self.check_geodata(&opts).await.is_err() && !self.has_geodata_of(&opts.geodata) {
+                    let _ = tokio::time::timeout(Duration::from_secs(20), self.refresh_geodata_files(false)).await;
+                }
                 self.check_geodata(&opts).await?;
             }
         }
@@ -1648,6 +2402,8 @@ impl Engine {
         if quiet && plan.front == CoreKind::Xray {
             plan = compat::plan(&nodes, CorePreference::Auto);
         }
+        // Before the servers of a helper core missing here are left out of it.
+        let planned = plan.clone();
         let xray_bin = cores::binary_path(&cores_dir, CoreKind::Xray);
         // An Xray from before Finalmask (kept from an older Kova) gets Anti-DPI the old way.
         if opts.anti_dpi && xray_bin.exists() {
@@ -1700,6 +2456,8 @@ impl Engine {
                 tasks: Vec::new(),
                 api: None,
                 nodes,
+                clash: None,
+                live: None,
                 metrics_port: opts.xray_metrics_port,
                 main_group: PROXY.into(),
                 tun_active: false,
@@ -1749,12 +2507,15 @@ impl Engine {
                 opts.tun.enabled = false;
                 warning = Some("TUN mode on macOS needs Kova to run as administrator for now".to_string());
             }
+            // An installed service that is stopped is started here; a latency test
+            // (`quiet`) has no use for it.
             #[cfg(windows)]
-            if !quiet && crate::service::hello().await.is_some() {
-                via_service = true;
-            } else {
-                opts.tun.enabled = false;
-                warning = Some("TUN mode needs the Kova service. Install it in Settings, TUN mode".to_string());
+            match if quiet { Err(crate::service::NOT_INSTALLED.to_string()) } else { crate::service::ensure_running().await } {
+                Ok(()) => via_service = true,
+                Err(why) => {
+                    opts.tun.enabled = false;
+                    warning = Some(why);
+                }
             }
         }
         let main_group = if profile.format == Format::Clash { gen_mihomo::main_group_of(&body) } else { PROXY.to_string() };
@@ -1874,39 +2635,57 @@ impl Engine {
             }
         }
         let mut provider_files = Vec::new();
-        let yaml = if profile.format == Format::Clash {
+        let mut localized = String::new();
+        let mut clash = None;
+        if profile.format == Format::Clash {
             let (sub_url, via_proxy) = match &profile.source {
                 Source::Remote { url, via_proxy, .. } => (Some(url.as_str()), *via_proxy),
                 _ => (None, false),
             };
-            let (body, files) = self.localize_providers(&body, &home, via_proxy, sub_url).await;
-            provider_files = files;
-            gen_mihomo::merge_clash(&body, &opts).map_err(|e| Error::Config(e.to_string()))?
-        } else {
-            gen_mihomo::from_nodes(&nodes, &plan, &bridges, &opts)
-        };
+            (localized, provider_files) = self.localize_providers(&body, &home, ProviderRoute::Connect { via_proxy }, sub_url).await;
+            clash = runs_clash_config(&profile).then(|| ClashContent::of(&localized, &provider_files));
+        }
         // Kova itself has administrator or root rights (TUN on macOS, or started that
         // way), or the Mihomo it starts has network rights (the Linux TUN copy): its
         // config, which a subscription may have written, gets the care the Kova service
         // gives every config.
-        let yaml = if !via_service && (crate::process::is_elevated() || has_net_rights) { gen_mihomo::sanitize_for_service(&yaml).map_err(|e| Error::Config(e.to_string()))? } else { yaml };
+        let sanitize = !via_service && (crate::process::is_elevated() || has_net_rights);
+        let yaml = mihomo_config(profile.format, &localized, &nodes, &plan, &bridges, &opts, sanitize)?;
         let cfg = home.join("config.yaml");
         std::fs::write(&cfg, &yaml)?;
+        // What a live reload needs. Not on Android, nor for a run without the routing
+        // data, which reconnects once it has it.
+        let live = (!quiet && !cfg!(target_os = "android") && opts.tun_fd.is_none() && !opts.without_geodata).then(|| Live {
+            settings,
+            opts: opts.clone(),
+            profile: profile.clone(),
+            body: body.clone(),
+            localized,
+            files: provider_files.clone(),
+            planned,
+            plan: plan.clone(),
+            bridges: bridges.clone(),
+            config: yaml.clone(),
+            sanitize,
+            home: home.clone(),
+            learner: None,
+        });
         let (h, c) = (home.to_string_lossy().to_string(), cfg.to_string_lossy().to_string());
         let mut log_poller = None;
         // Ends the log poller if this launch is dropped half way (a cancelled connect).
         let mut poller_guard = AbortOnDrop(None);
         let mut front = if via_service {
-            use crate::service::{Request, call};
-            // Only show log lines from this run.
-            let since = call(&Request::Status, Duration::from_secs(5)).await?.log_seq;
+            use crate::service::{Request, call_on_demand};
+            // Only show log lines from this run. The service may have stopped itself
+            // while the sidecars above were being fetched: both requests start it again.
+            let since = call_on_demand(&Request::Status, Duration::from_secs(5)).await?.log_seq;
             let tail = Arc::new(std::sync::Mutex::new(Vec::new()));
             log_poller = Some(self.spawn_service_logs(since, tail.clone()));
             poller_guard.0 = log_poller.as_ref().map(|p| p.abort_handle());
             // The first start may download Mihomo and the routing data into the service.
             let start = Request::Start { config: yaml, geodata: opts.geodata.clone(), owner_pid: std::process::id(), files: provider_files };
             self.service_started.store(true, std::sync::atomic::Ordering::Relaxed);
-            if let Err(e) = call(&start, Duration::from_secs(600)).await {
+            if let Err(e) = call_on_demand(&start, Duration::from_secs(600)).await {
                 if let Some(p) = log_poller {
                     p.abort();
                 }
@@ -1963,6 +2742,8 @@ impl Engine {
             tasks: Vec::new(),
             api: Some(api.clone()),
             nodes,
+            clash,
+            live: live.map(Box::new),
             metrics_port: 0,
             main_group,
             tun_active: opts.tun.enabled,
@@ -1971,7 +2752,11 @@ impl Engine {
         r.tasks.extend(log_poller);
         if !quiet {
             if let Some(sm) = opts.smart.clone() {
-                r.tasks.push(self.spawn_learner(api.clone(), sm));
+                let task = self.spawn_learner(api.clone(), sm);
+                if let Some(live) = &mut r.live {
+                    live.learner = Some(task.abort_handle());
+                }
+                r.tasks.push(task);
             }
             r.tasks.push(self.spawn_mihomo_streams(api));
             r.tasks.push(self.spawn_watchdog());
@@ -2039,12 +2824,13 @@ impl Engine {
             Some(std::net::IpAddr::V6(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/128"), target: target.into() },
             None => Rule { kind: RuleKind::DomainSuffix, value: l.domain.clone(), target: target.into() },
         };
-        let mut s = self.settings();
-        s.core.custom_rules.retain(|r| !(r.kind == rule.kind && r.value == rule.value));
-        // On top, like every new rule.
-        s.core.custom_rules.insert(0, rule);
         self.smart.forget(domain);
-        self.update_settings(s).await
+        self.apply_settings(move |s| {
+            s.core.custom_rules.retain(|r| !(r.kind == rule.kind && r.value == rule.value));
+            // On top, like every new rule.
+            s.core.custom_rules.insert(0, rule);
+        })
+        .await
     }
 
     pub fn smart_suggestions(&self) -> Vec<kova_core::smart::Suggestion> {
@@ -2068,13 +2854,14 @@ impl Engine {
             Some(std::net::IpAddr::V6(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/128"), target: target.into() },
             None => Rule { kind: RuleKind::DomainSuffix, value: s.domain.clone(), target: target.into() },
         };
-        let mut settings = self.settings();
-        let rules = &mut settings.core.custom_rules;
-        rules.retain(|r| !(r.kind == rule.kind && r.value == rule.value));
-        let key = |r: &Rule| kova_core::smart::rule_key(r.kind.mihomo_name(), &r.value);
-        let at = rules.iter().position(|r| key(r) == s.rule).unwrap_or(0);
-        rules.insert(at, rule);
-        self.update_settings(settings).await
+        self.apply_settings(move |settings| {
+            let rules = &mut settings.core.custom_rules;
+            rules.retain(|r| !(r.kind == rule.kind && r.value == rule.value));
+            let key = |r: &Rule| kova_core::smart::rule_key(r.kind.mihomo_name(), &r.value);
+            let at = rules.iter().position(|r| key(r) == s.rule).unwrap_or(0);
+            rules.insert(at, rule);
+        })
+        .await
     }
 
     /// Make the running core pick up a changed learned list.
@@ -2389,24 +3176,26 @@ impl Engine {
 
     pub async fn select(&self, group: &str, name: &str) -> Result<()> {
         let key = self.selection_key(group);
-        {
-            let mut s = self.settings.write().unwrap();
+        self.change_settings(|s| {
             s.selections.insert(key, name.to_string());
-        }
+            Ok(())
+        })?;
         let (api, front) = {
             let run = self.run.lock().await;
             (run.as_ref().and_then(|r| r.api.clone()), run.as_ref().map(|r| r.front_kind))
         };
         if front == Some(CoreKind::Xray) || (front.is_none() && group == PROXY) {
-            let mut s = self.settings.write().unwrap();
-            s.xray_selection = (name != AUTO && name != FALLBACK).then(|| name.to_string());
+            self.change_settings(|s| {
+                s.xray_selection = (name != AUTO && name != FALLBACK).then(|| name.to_string());
+                Ok(())
+            })?;
         }
-        self.settings().save(&self.paths)?;
         match (api, front) {
             (Some(api), _) => {
                 api.select(group, name).await?;
-                // Existing connections keep their old route; close them so the switch is immediate.
-                let _ = api.close_all().await;
+                // Existing connections keep their old route; close those through this group
+                // so the switch is immediate. The others (a Direct rule's) are not affected.
+                let _ = api.close_via(group).await;
                 Ok(())
             }
             (None, Some(CoreKind::Xray)) => self.restart().await,
@@ -2587,12 +3376,13 @@ impl Engine {
         if self.on_mobile.swap(mobile, Relaxed) == mobile || self.settings().mobile_server.is_none() {
             return;
         }
-        self.apply_network_choice().await;
+        self.apply_network_choice(true).await;
     }
 
     /// Select the main group's server for the current network: the mobile-data one on
-    /// mobile data (when set), else the user's own choice.
-    async fn apply_network_choice(&self) {
+    /// mobile data (when set), else the user's own choice. `network_changed`: the phone
+    /// moved to another network, so every open connection has a dead path.
+    async fn apply_network_choice(&self, network_changed: bool) {
         let mobile = self.on_mobile.load(std::sync::atomic::Ordering::Relaxed);
         let (api, main) = {
             let run = self.run.lock().await;
@@ -2607,8 +3397,15 @@ impl Engine {
             None => (self.settings().selections.get(&self.selection_key(&main)).cloned().unwrap_or_else(|| AUTO.to_string()), false),
         };
         if api.select(&main, &target).await.is_ok() {
-            // Connections made on the other network keep their old route; start them over.
-            let _ = api.close_all().await;
+            if network_changed {
+                // Connections made on the other network have a dead path, direct ones too;
+                // start them all over.
+                let _ = api.close_all().await;
+            } else {
+                // Only the server for mobile data changed: connections through the main
+                // group move to it, the others are not affected.
+                let _ = api.close_via(&main).await;
+            }
             let text = match (mobile, on_mobile_server) {
                 (true, true) => format!("Mobile data: switched to {target}"),
                 // The mobile-data server was just turned off in Settings.
@@ -2701,7 +3498,7 @@ impl Engine {
         let (best, _) = tested.into_iter().filter_map(|(n, d)| d.map(|d| (n, d))).min_by_key(|(_, d)| *d)?;
         api.select(&main, &best).await.ok()?;
         // Connections stuck on the dead node would keep hanging; start them over.
-        let _ = api.close_all().await;
+        let _ = api.close_via(&main).await;
         Some((chosen, best))
     }
 
@@ -2787,6 +3584,9 @@ impl Engine {
 
     /// Restart the connection if it runs on `core`, whose program was just replaced.
     async fn core_replaced(&self, core: CoreKind) -> Result<()> {
+        if core == CoreKind::Mihomo {
+            self.end_draining().await;
+        }
         let in_use = {
             let run = self.run.lock().await;
             run.as_ref().is_some_and(|r| r.front_kind == core || (core == CoreKind::Xray && r.sidecar.is_some()) || (core == CoreKind::Shoes && r.shoes.is_some()))
@@ -3051,12 +3851,35 @@ proxy-groups:
 rules:
   - MATCH,Sel
 ";
-        let (out, files) = e.localize_providers(body, &home, false, Some("https://sub.example.com/s")).await;
+        let (out, files) = e.localize_providers(body, &home, super::ProviderRoute::Connect { via_proxy: false }, Some("https://sub.example.com/s")).await;
         assert!(!out.contains("127.0.0.1") && !out.contains("http"), "{out}");
         assert!(out.contains("type: file") && out.contains("use:"), "{out}");
         let file = super::gen_mihomo::provider_file("Mine");
         assert_eq!(files, [(file.clone(), super::REFUSED_PROVIDER.to_string())]);
         assert_eq!(std::fs::read_to_string(home.join(file)).unwrap(), super::REFUSED_PROVIDER);
+    }
+
+    /// Mihomo fetches rule lists itself: one aimed at this computer by a subscription from
+    /// elsewhere never reaches it. A local profile, and a subscription on that host, may.
+    #[tokio::test]
+    async fn a_rule_list_on_this_computer_is_not_left_for_mihomo_to_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let home = dir.path().join("home");
+        let body = "rule-providers:
+  Near: {type: http, behavior: domain, url: 'http://LOCALHOST:9/r', header: {X: [y]}}
+  Far: {type: http, behavior: domain, url: 'https://e.example/r'}
+rules:
+  - RULE-SET,Near,REJECT
+";
+        let route = || super::ProviderRoute::Connect { via_proxy: false };
+        let (out, files) = e.localize_providers(body, &home, route(), Some("https://sub.example.com/s")).await;
+        assert!(files.is_empty() && !out.to_ascii_lowercase().contains("localhost") && !out.contains("header"), "{out}");
+        assert!(out.contains("kova.invalid") && out.contains("https://e.example/r"), "{out}");
+        for own in [None, Some("http://localhost:25500/sub")] {
+            let (out, _) = e.localize_providers(body, &home, route(), own).await;
+            assert_eq!(out, body, "{own:?}");
+        }
     }
 
     #[test]
@@ -3111,7 +3934,7 @@ rules:
         let home = dir.path().join("home");
         let body = format!("proxy-providers:\n  Mine: {{type: http, url: 'http://{host}/p', interval: 3600}}\nproxy-groups:\n  - {{name: Sel, type: select, use: [Mine]}}\nrules:\n  - MATCH,Sel\n");
         // The subscription is on that same host (a converter here): the provider itself is allowed.
-        let (out, files) = e.localize_providers(&body, &home, false, Some(&format!("http://{host}/sub"))).await;
+        let (out, files) = e.localize_providers(&body, &home, super::ProviderRoute::Connect { via_proxy: false }, Some(&format!("http://{host}/sub"))).await;
         assert!(out.contains("type: file") && !out.contains("http://"), "{out}");
         assert_eq!(files, [(super::gen_mihomo::provider_file("Mine"), super::REFUSED_PROVIDER.to_string())]);
     }
@@ -3195,6 +4018,604 @@ rules:
         assert!(!st.busy && !st.running && st.error.is_none(), "{st:?}");
         // From the current count on, a start really starts (and fails: no profile).
         assert!(e.start().await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use kova_core::options::GeoSource;
+
+    use super::{COMPARED_PROVIDERS, ClashContent, CoreKind, CoreProcess, Engine, Front, ProviderRoute, REFUSED_PROVIDER, Running, next_run_id, runs_clash_config, update_retry_delay};
+    use crate::store::{Header, now};
+
+    pub(super) type Pages = Arc<std::sync::Mutex<HashMap<&'static str, String>>>;
+
+    /// A server on this computer whose pages the test can change; others are a 404.
+    pub(super) async fn site() -> (String, Pages) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let pages = Pages::default();
+        let served = pages.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = vec![0; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let page = served.lock().unwrap().get(request.split_whitespace().nth(1).unwrap_or_default()).cloned();
+                let (status, body) = page.map_or(("404 Not Found", String::new()), |b| ("200 OK", b));
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        (base, pages)
+    }
+
+    pub(super) fn set(pages: &Pages, path: &'static str, body: impl Into<String>) {
+        pages.lock().unwrap().insert(path, body.into());
+    }
+
+    /// Settings under which a test's reconnect touches nothing outside its folder.
+    fn quiet_settings(e: &Engine) {
+        let mut s = e.settings.write().unwrap();
+        s.system_proxy = false;
+        s.core.presets.clear();
+        s.core.mixed_port = super::free_port().unwrap();
+    }
+
+    /// Make `e` hold a connection made from what the active profile gives now, as a
+    /// launch records it. The "core" is a harmless program.
+    async fn connected(e: &Engine) -> u64 {
+        let (profile, body, nodes) = e.active().unwrap();
+        let dir = e.paths.runtime_dir().join("main").join("mihomo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let clash = if runs_clash_config(&profile) {
+            let url = match &profile.source {
+                crate::store::Source::Remote { url, .. } => Some(url.as_str()),
+                _ => None,
+            };
+            let (config, files) = e.localize_providers(&body, &dir, ProviderRoute::Connect { via_proxy: false }, url).await;
+            Some(ClashContent::of(&config, &files))
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let (bin, args) = (std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("PING.EXE"), ["-n", "60", "127.0.0.1"].as_slice());
+        #[cfg(not(windows))]
+        let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
+        let core = CoreProcess::spawn("mihomo", &bin, args, &dir, &[], Arc::new(|_, _| {})).unwrap();
+        let id = next_run_id();
+        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None });
+        id
+    }
+
+    #[tokio::test]
+    async fn an_update_reconnects_only_when_the_servers_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        quiet_settings(&e);
+        let (base, pages) = site().await;
+        set(&pages, "/sub", "trojan://pw@a.example:443#A\n");
+        let p = e.add_profile(&format!("{base}/sub"), Some("sub".into())).await.unwrap();
+        // Routing data in place, so the reconnect below doesn't try to download it.
+        for f in crate::geodata::FILES {
+            std::fs::write(e.paths.cores_dir().join(f), b"x").unwrap();
+        }
+        let id = connected(&e).await;
+
+        // The same servers; the traffic figures and the time of the update are new.
+        set(&pages, "/sub", "#subscription-userinfo: upload=1; download=2; total=3; expire=4\n# fetched again\ntrojan://pw@a.example:443#A\n");
+        e.profiles.write().unwrap().get_mut(&p.id).unwrap().updated_at = 0;
+        let updated = e.update_profile(&p.id).await.unwrap();
+        assert!(updated.updated_at > 0);
+        assert_eq!(updated.usage.map(|u| u.total), Some(3));
+        assert_eq!(e.run_id().await, Some(id), "the connection is left alone");
+
+        // Another server: a reconnect, which fails here for want of a core.
+        set(&pages, "/sub", "trojan://pw@b.example:443#A\n");
+        e.update_profile(&p.id).await.expect_err("it tried to reconnect");
+        assert_eq!(e.run_id().await, None);
+    }
+
+    #[tokio::test]
+    async fn changed_rules_and_provider_servers_count_as_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        let config = |rule: &str| format!("proxy-providers:\n  Mine: {{type: http, url: '{base}/p', interval: 3600}}\nproxy-groups:\n  - {{name: Sel, type: select, use: [Mine]}}\nrules:\n  - {rule}\n");
+        let provider = |host: &str| format!("proxies:\n  - {{name: P, type: socks5, server: {host}, port: 1080}}\n");
+        set(&pages, "/sub", config("MATCH,Sel"));
+        set(&pages, "/p", provider("a.example"));
+        let p = e.add_profile(&format!("{base}/sub"), Some("clash".into())).await.unwrap();
+        let id = connected(&e).await;
+        let used = e.run.lock().await.as_ref().map(|r| (r.nodes.clone(), r.clash.clone())).unwrap();
+        assert!(used.1.as_ref().is_some_and(|c| c.providers.len() == 1));
+        let changed = || async { e.content_changed(&used.0, used.1.as_ref()).await.map(|c| c.changed()) };
+
+        assert!(!changed().await.unwrap());
+        // Comments and layout don't count, in the config or in a provider's list.
+        set(&pages, "/p", format!("# at 12:00\n{}", provider("a.example")));
+        e.paths.write_body(&p.id, &format!("# at 12:00\n{}\n\n", config("MATCH,Sel"))).unwrap();
+        assert!(!changed().await.unwrap());
+        e.update_profile(&p.id).await.unwrap();
+        assert_eq!(e.run_id().await, Some(id));
+        // A provider that doesn't answer keeps the servers it gave before.
+        pages.lock().unwrap().remove("/p");
+        assert!(!changed().await.unwrap());
+        set(&pages, "/p", provider("a.example"));
+        // A rule alone.
+        e.paths.write_body(&p.id, &config("MATCH,DIRECT")).unwrap();
+        assert!(changed().await.unwrap());
+        e.paths.write_body(&p.id, &config("MATCH,Sel")).unwrap();
+        assert!(!changed().await.unwrap());
+        // The provider's servers alone.
+        set(&pages, "/p", provider("b.example"));
+        assert!(changed().await.unwrap());
+        let kept = e.paths.runtime_dir().join("main").join("mihomo").join(kova_core::gen_mihomo::provider_file("Mine"));
+        assert!(std::fs::read_to_string(kept).unwrap().contains("b.example"));
+        // Nothing is left of the downloads made to compare.
+        assert!(std::fs::read_dir(e.paths.runtime_dir()).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().starts_with(".update.")));
+        e.stop().await.unwrap();
+    }
+
+    /// A Clash profile from `site` with one provider, "Mine", at `provider`, and a
+    /// connection made from it; returns what that connection took.
+    async fn with_provider(e: &Engine, base: &str, pages: &Pages, provider: &str) -> (Vec<kova_core::model::Node>, Option<ClashContent>) {
+        set(pages, "/sub", format!("proxy-providers:\n  Mine: {{type: http, url: '{provider}', interval: 3600}}\nproxy-groups:\n  - {{name: Sel, type: select, use: [Mine]}}\nrules:\n  - MATCH,Sel\n"));
+        e.add_profile(&format!("{base}/sub"), Some("clash".into())).await.unwrap();
+        connected(e).await;
+        e.run.lock().await.as_ref().map(|r| (r.nodes.clone(), r.clash.clone())).unwrap()
+    }
+
+    const SERVER_A: &str = "proxies:\n  - {name: P, type: socks5, server: a.example, port: 1080}\n";
+
+    /// While connected, a provider is not asked for through Kova's proxy, where the check
+    /// for names that lead to this computer doesn't reach, even when it can't be reached
+    /// directly.
+    #[tokio::test]
+    async fn comparing_an_update_never_goes_through_the_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        // On the subscription's host, so allowed, and nothing listens there.
+        let (nodes, clash) = with_provider(&e, &base, &pages, "http://127.0.0.1:1/p").await;
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        e.set_status(|s| {
+            s.running = true;
+            s.mixed_port = port;
+        });
+        assert!(!e.content_changed(&nodes, clash.as_ref()).await.unwrap().changed());
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), proxy.accept()).await.is_err(), "the proxy was asked");
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn under_tun_an_update_with_providers_counts_as_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/p", SERVER_A);
+        let (nodes, clash) = with_provider(&e, &base, &pages, &format!("{base}/p")).await;
+        assert!(!e.content_changed(&nodes, clash.as_ref()).await.unwrap().changed());
+        // The same servers, but under TUN there is no telling.
+        e.run.lock().await.as_mut().unwrap().tun_active = true;
+        assert!(e.content_changed(&nodes, clash.as_ref()).await.unwrap().changed());
+        // TUN was asked for and failed to start: the downloads go direct as without it.
+        *e.tun_error.write().unwrap() = Some("TUN couldn't start".into());
+        assert!(!e.content_changed(&nodes, clash.as_ref()).await.unwrap().changed());
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn under_tun_a_config_without_providers_is_still_compared() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let p = e.add_profile("proxies:\n  - {name: A, type: socks5, server: a.example, port: 1080}\nrules:\n  - MATCH,A\n", Some("clash".into())).await.unwrap();
+        connected(&e).await;
+        let (nodes, clash) = e.run.lock().await.as_mut().map(|r| {
+            r.tun_active = true;
+            (r.nodes.clone(), r.clash.clone())
+        })
+        .unwrap();
+        assert!(clash.is_some() && !e.content_changed(&nodes, clash.as_ref()).await.unwrap().changed());
+        e.paths.write_body(&p.id, "proxies:\n  - {name: A, type: socks5, server: a.example, port: 1080}\nrules:\n  - MATCH,DIRECT\n").unwrap();
+        assert!(e.content_changed(&nodes, clash.as_ref()).await.unwrap().changed());
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn too_many_providers_to_compare_count_as_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/p", SERVER_A);
+        let config = |n: usize| {
+            let providers: String = (0..n).map(|i| format!("  P{i}: {{type: http, url: '{base}/p'}}\n")).collect();
+            format!("proxy-providers:\n{providers}rules:\n  - MATCH,DIRECT\n")
+        };
+        set(&pages, "/sub", config(COMPARED_PROVIDERS));
+        let p = e.add_profile(&format!("{base}/sub"), Some("many".into())).await.unwrap();
+        connected(&e).await;
+        let used = e.run.lock().await.as_ref().map(|r| (r.nodes.clone(), r.clash.clone())).unwrap();
+        assert!(!e.content_changed(&used.0, used.1.as_ref()).await.unwrap().changed());
+        e.paths.write_body(&p.id, &config(COMPARED_PROVIDERS + 1)).unwrap();
+        e.stop().await.unwrap();
+        connected(&e).await;
+        let used = e.run.lock().await.as_ref().map(|r| (r.nodes.clone(), r.clash.clone())).unwrap();
+        assert!(e.content_changed(&used.0, used.1.as_ref()).await.unwrap().changed(), "nothing changed, but it can't be told");
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_providers_copy_stays_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, _pages) = site().await;
+        let body = format!("proxy-providers:\n  Gone: {{type: http, url: '{base}/gone'}}\nproxy-groups:\n  - {{name: Sel, type: select, use: [Gone]}}\n");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join("providers")).unwrap();
+        std::fs::write(home.join(kova_core::gen_mihomo::provider_file("Gone")), REFUSED_PROVIDER).unwrap();
+        let (out, files) = e.localize_providers(&body, &home, ProviderRoute::Compare, Some(&format!("{base}/sub"))).await;
+        assert_eq!(files.len(), 1);
+        assert!(out.contains("REJECT"), "{out}");
+    }
+
+    /// A restart or a reconnect leaves the wait after a failed update as it is.
+    #[tokio::test]
+    async fn a_reconnect_does_not_end_the_wait_after_a_failed_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        quiet_settings(&e);
+        e.add_profile("trojan://pw@a.example:443#A", Some("one".into())).await.unwrap();
+        connected(&e).await;
+        let made = e.run.lock().await.take().unwrap();
+        e.update_failures.lock().unwrap().insert("x".into(), (3, now()));
+        // What `start_at` runs, with a launch that succeeds.
+        let plan = super::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() };
+        e.start_with(e.stop_epoch(), |_| async move { Ok((made, plan)) }).await.unwrap();
+        assert!(e.status().running);
+        assert_eq!(e.update_failures.lock().unwrap().len(), 1);
+        // The user's own connect (here: already connected) does end it.
+        e.start().await.unwrap();
+        assert!(e.update_failures.lock().unwrap().is_empty());
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_old_invalid_test_address_does_not_block_other_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        e.settings.write().unwrap().core.test_url = "ftp://old".into();
+        let mut s = e.settings();
+        s.kill_switch = true;
+        e.update_settings(s).await.unwrap();
+        assert!(e.settings().kill_switch);
+        let mut s = e.settings();
+        s.core.test_url = "ftp://new".into();
+        e.update_settings(s).await.unwrap_err();
+        assert_eq!(e.settings().core.test_url, "ftp://old");
+    }
+
+    #[tokio::test]
+    async fn a_restore_goes_on_when_the_routing_data_cannot_be_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = Engine::new(dir.path().join("from")).unwrap();
+        let p = from.add_profile("trojan://pw@a.example:443#A", Some("one".into())).await.unwrap();
+        let mut settings = from.settings();
+        settings.system_proxy = false;
+        settings.core.geodata = unreachable_source();
+        settings.active_profile = Some(p.id.clone());
+        settings.favorites = vec![format!("{}/A", p.id)];
+        settings.selections = HashMap::from([(format!("{}/Proxy", p.id), "A".to_string())]);
+        let backup = crate::backup::Backup { kova: "0".into(), created: 1, settings, profiles: vec![crate::backup::BackupProfile { body: from.paths.read_body(&p.id).unwrap(), profile: p }] };
+
+        let e = Engine::new(dir.path().join("to")).unwrap();
+        // A profile of its own is active here, so only the restore can switch.
+        e.add_profile("trojan://pw@b.example:443#B", Some("mine".into())).await.unwrap();
+        let mut events = e.subscribe();
+        assert_eq!(e.import_backup(backup, true).await.unwrap(), (1, 0));
+        let (s, added) = (e.settings(), e.profiles()[1].id.clone());
+        assert_eq!(s.active_profile.as_ref(), Some(&added));
+        assert_eq!(s.favorites, vec![format!("{added}/A")]);
+        assert_eq!(s.selections.get(&format!("{added}/Proxy")).map(String::as_str), Some("A"));
+        let mut told = false;
+        while let Ok(event) = events.try_recv() {
+            told |= matches!(event, super::Event::Notice { text } if text.contains("not all of it is in effect"));
+        }
+        assert!(told);
+    }
+
+    #[test]
+    fn scratch_folders_left_behind_are_removed_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = dir.path().join("runtime").join(".update.1.0.tmp");
+        let kept = dir.path().join("runtime").join("main");
+        std::fs::create_dir_all(left.join("providers")).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(left.join("providers").join("kova-1.yaml"), SERVER_A).unwrap();
+        Engine::new(dir.path()).unwrap();
+        assert!(!left.exists() && kept.exists());
+    }
+
+    /// Changes made at the same time all stay, in memory and on disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn settings_changes_at_the_same_time_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        quiet_settings(&e);
+        let p = e.add_profile("trojan://pw@a.example:443#A", Some("one".into())).await.unwrap();
+        let star = format!("{}/A", p.id);
+        let tasks: Vec<_> = (0..12)
+            .map(|i| {
+                let e = e.clone();
+                tokio::spawn(async move { e.select(&format!("g{i}"), "A").await.unwrap() })
+            })
+            .collect();
+        let mut s = e.settings();
+        s.kill_switch = true;
+        let (saved, starred) = tokio::join!(e.update_settings(s), e.set_favorites(vec![star.clone()]));
+        saved.unwrap();
+        starred.unwrap();
+        for t in tasks {
+            t.await.unwrap();
+        }
+        for s in [e.settings(), Engine::new(dir.path()).unwrap().settings()] {
+            assert!(s.kill_switch);
+            assert_eq!(s.favorites, vec![star.clone()]);
+            assert_eq!(s.selections.len(), 12);
+        }
+    }
+
+    #[test]
+    fn the_wait_after_a_failed_update_doubles_up_to_a_limit() {
+        let waits: Vec<i64> = (1..=7).map(|n| update_retry_delay(n, 12)).collect();
+        assert_eq!(waits, [900, 1800, 3600, 7200, 14400, 21600, 21600]);
+        assert_eq!(update_retry_delay(u32::MAX, 72), 21600);
+        // Never longer than the profile's own interval.
+        assert_eq!(update_retry_delay(9, 1), 3600);
+    }
+
+    #[tokio::test]
+    async fn a_failing_update_is_not_due_again_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", "trojan://pw@a.example:443#A\n");
+        let p = e.add_profile(&format!("{base}/sub"), Some("sub".into())).await.unwrap();
+        e.profiles.write().unwrap().get_mut(&p.id).unwrap().updated_at = 0;
+        let due = |later: i64| e.profiles_due_at(now() + later).contains(&p.id);
+        assert!(due(0));
+        pages.lock().unwrap().clear();
+
+        e.update_profile(&p.id).await.unwrap_err();
+        assert!(!due(0) && due(901));
+        e.update_profile(&p.id).await.unwrap_err();
+        assert!(!due(901) && due(1801));
+        // An edit may have fixed it.
+        e.edit_profile(&p.id, super::ProfilePatch { name: Some("renamed".into()), ..Default::default() }).await.unwrap();
+        assert!(due(0));
+        // A success ends the waiting.
+        e.update_profile(&p.id).await.unwrap_err();
+        set(&pages, "/sub", "trojan://pw@a.example:443#A\n");
+        e.update_profile(&p.id).await.unwrap();
+        assert!(e.update_failures.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_edit_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let p = e.add_profile("trojan://pw@a.example:443#A", Some("one".into())).await.unwrap();
+        let patch = super::ProfilePatch {
+            name: Some("two".into()),
+            core: Some(super::CorePreference::Xray),
+            headers: Some(vec![Header { name: "bad name".into(), value: "x".into() }]),
+            ..Default::default()
+        };
+        e.edit_profile(&p.id, patch).await.unwrap_err();
+        let kept = &e.profiles()[0];
+        assert_eq!((kept.name.as_str(), kept.core), ("one", p.core));
+    }
+
+    #[tokio::test]
+    async fn settings_that_cannot_be_saved_do_not_replace_the_ones_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let before = e.settings();
+        // A folder in the file's place: the save fails.
+        std::fs::remove_file(e.paths.settings()).unwrap();
+        std::fs::create_dir(e.paths.settings()).unwrap();
+        let mut s = before.clone();
+        s.core.mixed_port = 7999;
+        e.update_settings(s).await.unwrap_err();
+        assert_eq!(e.settings(), before);
+    }
+
+    /// An empty custom source fails to download without any network.
+    pub(super) fn unreachable_source() -> GeoSource {
+        GeoSource::Custom { geoip: String::new(), geosite: String::new() }
+    }
+
+    #[tokio::test]
+    async fn a_failed_routing_data_download_does_not_leave_the_rest_unapplied() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let mut s = e.settings();
+        s.core.geodata = unreachable_source();
+        s.core.mixed_port = 7999;
+        e.update_settings(s).await.expect_err("the download is reported");
+        // The choice stays, and everything else about the change is in effect.
+        assert_eq!(e.settings().core.geodata, unreachable_source());
+        assert_eq!(e.status().mixed_port, 7999);
+        assert_eq!(Engine::new(dir.path()).unwrap().settings().core.mixed_port, 7999);
+    }
+
+    #[tokio::test]
+    async fn a_failed_routing_data_download_keeps_the_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        quiet_settings(&e);
+        e.add_profile("trojan://pw@a.example:443#A", Some("one".into())).await.unwrap();
+        let id = connected(&e).await;
+        e.set_status(|s| s.running = true);
+        let mut s = e.settings();
+        s.core.geodata = unreachable_source();
+        e.update_settings(s).await.expect_err("the download is reported");
+        assert_eq!(e.run_id().await, Some(id), "a restart would change nothing");
+        e.stop().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod routing_data_tests {
+    use kova_core::options::{GeoSource, Preset, Rule, RuleKind};
+
+    use super::Engine;
+    use super::update_tests::{Pages, set, site, unreachable_source};
+
+    /// A geodata file (see `kova_core::geodata`) with the categories `names`.
+    fn data(names: &[&str]) -> String {
+        let mut file = Vec::new();
+        for n in names {
+            file.extend([0x0a, n.len() as u8 + 2, 0x0a, n.len() as u8]);
+            file.extend(n.as_bytes());
+        }
+        String::from_utf8(file).unwrap()
+    }
+
+    const SITE: &[&str] = &["private", "category-ru", "category-ads-all"];
+    const IP: &[&str] = &["private", "ru"];
+    const BLOCKED_SITE: &[&str] = &["private", "category-ru", "category-ads-all", "ru-blocked"];
+    const BLOCKED_IP: &[&str] = &["private", "ru", "ru-blocked"];
+
+    /// A source of the user's own, served from this computer.
+    fn served(pages: &Pages, base: &str, site_lists: &[&str], ip_lists: &[&str]) -> GeoSource {
+        set(pages, "/geoip.dat", data(ip_lists));
+        set(pages, "/geosite.dat", data(site_lists));
+        GeoSource::Custom { geoip: format!("{base}/geoip.dat"), geosite: format!("{base}/geosite.dat") }
+    }
+
+    /// An engine with the default source's data in place.
+    fn engine(dir: &std::path::Path) -> std::sync::Arc<Engine> {
+        let e = Engine::new(dir).unwrap();
+        e.change_settings(|s| {
+            s.system_proxy = false;
+            Ok(())
+        })
+        .unwrap();
+        std::fs::write(e.paths.cores_dir().join("geoip.dat"), data(IP)).unwrap();
+        std::fs::write(e.paths.cores_dir().join("geosite.dat"), data(SITE)).unwrap();
+        e
+    }
+
+    fn installed_site(e: &Engine) -> String {
+        std::fs::read_to_string(e.paths.cores_dir().join("geosite.dat")).unwrap()
+    }
+
+    async fn change(e: &Engine, f: impl FnOnce(&mut kova_core::options::RuntimeOptions)) -> crate::Result<()> {
+        let mut s = e.settings();
+        f(&mut s.core);
+        e.update_settings(s).await
+    }
+
+    #[tokio::test]
+    async fn a_preset_or_rule_the_data_has_no_list_for_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let before = e.settings();
+        let refused = change(&e, |c| c.presets.push(Preset::ProxyBlockedRu)).await.unwrap_err().to_string();
+        assert!(refused.starts_with("Nothing was changed.") && refused.contains("geosite:ru-blocked") && refused.contains("runetfreedom"), "{refused}");
+        let refused = change(&e, |c| c.custom_rules.push(Rule { kind: RuleKind::Geosite, value: "no-such-list".into(), target: "REJECT".into() })).await.unwrap_err();
+        assert!(refused.to_string().contains("geosite:no-such-list"), "{refused}");
+        assert_eq!(e.settings(), before);
+        assert_eq!(Engine::new(dir.path()).unwrap().settings(), before, "nothing was saved");
+        // What the data has can be turned on, and other settings change as ever.
+        change(&e, |c| c.presets = vec![Preset::DirectRu]).await.unwrap();
+        change(&e, |c| c.custom_rules.push(Rule { kind: RuleKind::Geoip, value: "RU".into(), target: "DIRECT".into() })).await.unwrap();
+        change(&e, |c| c.mixed_port = 7999).await.unwrap();
+    }
+
+    /// A new source whose download fails stays chosen, and the preset that needs it can't
+    /// be turned on while its data isn't there, so no connect finds itself without it.
+    #[tokio::test]
+    async fn a_preset_waits_for_the_source_that_has_its_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        change(&e, |c| c.geodata = unreachable_source()).await.expect_err("the download is reported");
+        let refused = change(&e, |c| c.presets.push(Preset::ProxyBlockedRu)).await.unwrap_err().to_string();
+        assert!(refused.starts_with("Nothing was changed.") && refused.contains("ru-blocked"), "{refused}");
+        assert!(!e.settings().core.presets.contains(&Preset::ProxyBlockedRu));
+        assert!(e.check_geodata(&e.settings().core).await.is_ok(), "a connect still has what it needs");
+
+        // Chosen together with a source that can't be downloaded: nothing changes.
+        change(&e, |c| c.geodata = GeoSource::Default).await.unwrap();
+        let refused = change(&e, |c| {
+            c.geodata = unreachable_source();
+            c.presets.push(Preset::ProxyBlockedRu);
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("could not be downloaded"), "{refused}");
+        assert_eq!(e.settings().core.geodata, GeoSource::Default);
+    }
+
+    #[test]
+    fn a_save_that_waited_keeps_what_changed_meanwhile() {
+        let before = crate::store::Settings::default();
+        let mut new = before.clone();
+        new.core.geodata = GeoSource::Runetfreedom;
+        new.kill_switch = true;
+        let mut now = before.clone();
+        now.core.mixed_port = 7001;
+        now.system_proxy = !now.system_proxy;
+        let mut expected = now.clone();
+        expected.core.geodata = GeoSource::Runetfreedom;
+        expected.kill_switch = true;
+        assert_eq!(super::rebased(&before, new, now), expected);
+    }
+
+    #[tokio::test]
+    async fn a_source_without_a_list_in_use_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let (base, pages) = site().await;
+        let full = served(&pages, &base, BLOCKED_SITE, BLOCKED_IP);
+        // The preset and the source that has its lists, at once.
+        change(&e, |c| {
+            c.geodata = full.clone();
+            c.presets.push(Preset::ProxyBlockedRu);
+        })
+        .await
+        .unwrap();
+        assert!(installed_site(&e).contains("ru-blocked"));
+
+        // Back to data without them while the preset is on: refused, nothing replaced.
+        let refused = change(&e, |c| c.geodata = GeoSource::Custom { geoip: format!("{base}/other-ip"), geosite: format!("{base}/other-site") });
+        set(&pages, "/other-ip", data(IP));
+        set(&pages, "/other-site", data(SITE));
+        let refused = refused.await.unwrap_err().to_string();
+        assert!(refused.starts_with("Nothing was changed.") && refused.contains("geosite:ru-blocked"), "{refused}");
+        assert_eq!(e.settings().core.geodata, full);
+        assert!(installed_site(&e).contains("ru-blocked"));
+
+        // The same source, which has lost the list: the data from before stays.
+        served(&pages, &base, SITE, IP);
+        let kept = e.refresh_geodata_files(true).await.unwrap_err().to_string();
+        assert!(kept.contains("ru-blocked") && kept.contains("stays in use"), "{kept}");
+        assert!(installed_site(&e).contains("ru-blocked"));
+
+        // With the preset off at the same time, the other source is taken.
+        change(&e, |c| {
+            c.presets.retain(|p| *p != Preset::ProxyBlockedRu);
+            c.geodata = GeoSource::Custom { geoip: format!("{base}/other-ip"), geosite: format!("{base}/other-site") };
+        })
+        .await
+        .unwrap();
+        assert!(!installed_site(&e).contains("ru-blocked"));
     }
 }
 
