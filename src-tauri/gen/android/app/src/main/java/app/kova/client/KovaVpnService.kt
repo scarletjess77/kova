@@ -13,7 +13,12 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.io.Closeable
 
 /**
  * The VPN interface. Android routes the chosen apps' traffic into it; Mihomo, started by
@@ -22,6 +27,8 @@ import androidx.core.app.NotificationCompat
  * servers.
  */
 class KovaVpnService : VpnService() {
+    private class OpenRequest(val args: TunnelArgs, val done: (Int?, String?) -> Unit)
+
     companion object {
         /** The interface is up. Turns false when Kova closes it or Android takes it away. */
         @Volatile
@@ -37,40 +44,37 @@ class KovaVpnService : VpnService() {
             private set
 
         private var instance: KovaVpnService? = null
-        private var pending: ((Int?, String?) -> Unit)? = null
-        private var mtu = 9000
-        private var mode = "all"
-        private var apps: List<String> = emptyList()
-        private var label = ""
-        /** The node in use and the current speeds, from the Rust side while connected. */
-        private var node = ""
-        private var speeds = ""
+        private var pending: OpenRequest? = null
         private const val CHANNEL = "vpn"
         private const val NOTIFICATION_ID = 1
 
         fun open(context: Context, args: TunnelArgs, done: (Int?, String?) -> Unit) {
-            mtu = args.mtu
-            mode = args.mode
-            apps = args.apps.toList()
-            label = args.label
-            // Always through startService, never a direct call on `instance`: after a
-            // disconnect that instance may be on its way out, and its onDestroy would end
-            // the new tunnel. Android finishes the old instance before starting anew.
-            pending?.invoke(null, "Superseded by a newer connection attempt")
-            pending = done
-            context.startService(Intent(context, KovaVpnService::class.java))
+            // Android finishes a stopping instance before starting the service again.
+            pending?.done?.invoke(null, "Superseded by a newer connection attempt")
+            pending = OpenRequest(args, done)
+            try {
+                checkNotNull(context.startService(Intent(context, KovaVpnService::class.java))) { "Could not start the VPN service" }
+            } catch (e: Exception) {
+                pending = null
+                instance?.takeUnless { active }?.shutdown()
+                done(null, e.message ?: e.toString())
+            }
         }
 
         fun close() {
-            active = false
+            val attempt = pending
+            pending = null
             instance?.shutdown()
+            attempt?.done?.invoke(null, "VPN connection cancelled")
         }
 
         /** Show the node in use and the speeds in the notification. */
         fun setDetails(node: String, speeds: String) {
-            this.node = node
-            this.speeds = speeds
-            instance?.takeIf { active }?.refreshNotification()
+            instance?.takeIf { active }?.apply {
+                this.node = node
+                this.speeds = speeds
+                refreshNotification()
+            }
         }
 
         /** Redraw what shows Kova's state outside its window: the tile and the widget. */
@@ -91,6 +95,12 @@ class KovaVpnService : VpnService() {
         }
     }
 
+    private var waiting = false
+    private var label = ""
+    /** The node in use and the current speeds, from the Rust side while connected. */
+    private var node = ""
+    private var speeds = ""
+
     override fun onCreate() {
         super.onCreate()
         instance = this
@@ -101,93 +111,117 @@ class KovaVpnService : VpnService() {
             requestStop()
             return START_NOT_STICKY
         }
-        // Started by Android itself rather than by Kova: Kova is the always-on VPN, and
-        // Android brings it up at boot or when the setting is turned on.
-        val byAndroid = intent?.action == SERVICE_INTERFACE && pending == null && !active
-        showNotification(waiting = byAndroid)
-        pending?.let {
+        val attempt = pending
+        if (intent?.action == SERVICE_INTERFACE) {
+            if (attempt == null && !active) waitForKova(startId)
+        } else if (attempt != null) {
             pending = null
-            establishTunnel(it)
+            establishTunnel(attempt, startId)
+        } else if (!active && !waiting) {
+            // The app cancelled its request before Android delivered the start.
+            shutdown(startId)
         }
-        if (byAndroid && !Actions.send(Actions.CONNECT, keep = true)) {
-            // Kova isn't running. Opening it connects; Android may not allow opening it
-            // from here, so the notification says to.
+        return START_NOT_STICKY
+    }
+
+    private fun waitForKova(startId: Int) {
+        // Android started its always-on VPN. Keep the waiting notification while Kova
+        // opens, since Android may refuse to open the activity from the background.
+        try {
+            promoteToForeground(waiting = true)
+        } catch (e: Exception) {
+            shutdown(startId)
+            Log.w("KovaVpnService", "Could not start the always-on VPN service", e)
+            return
+        }
+        waiting = true
+        if (!Actions.send(Actions.CONNECT, keep = true)) {
             try {
                 startActivity(MainActivity.connectIntent(this).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (_: Exception) {
             }
         }
-        return START_NOT_STICKY
     }
 
-    fun establishTunnel(done: (Int?, String?) -> Unit) {
-        try {
-            val b = Builder()
-                .setSession("Kova")
-                .setMtu(mtu)
-                .addAddress("172.19.0.1", 30)
-                .addRoute("0.0.0.0", 0)
-                .addDnsServer("172.19.0.2")
-            // IPv6 always goes into the VPN, also with IPv6 off in Kova: a VPN that
-            // doesn't take it leaves the phone's IPv6 traffic going around it.
-            b.addAddress("fdfe:dcba:9876::1", 126)
-            b.addRoute("::", 0)
-            // Android takes either a list of apps to include or a list to leave out. Apps
-            // uninstalled since they were chosen are skipped.
-            if (mode == "only") {
-                val included = apps.count { p ->
+    private fun establishTunnel(attempt: OpenRequest, startId: Int) {
+        val fd = openTunnelFd(
+            wasActive = active,
+            establish = { buildTunnel(attempt.args) },
+            promote = {
+                label = attempt.args.label
+                node = ""
+                speeds = ""
+                promoteToForeground(waiting = false)
+            },
+            detach = ParcelFileDescriptor::detachFd,
+        ) { error, stopService ->
+            if (stopService) shutdown(startId)
+            attempt.done(null, error.message ?: error.toString())
+        } ?: return
+
+        waiting = false
+        networkDns = runCatching {
+            getSystemService(ConnectivityManager::class.java)?.let { underlyingDns(it, it.activeNetwork) }.orEmpty()
+        }.getOrDefault(emptyList())
+        active = true
+        stateChanged(this)
+        watchNetwork()
+        // From here the descriptor belongs to the Rust side, which closes it.
+        attempt.done(fd, null)
+    }
+
+    private fun buildTunnel(args: TunnelArgs): ParcelFileDescriptor {
+        val b = Builder()
+            .setSession("Kova")
+            .setMtu(args.mtu)
+            .addAddress("172.19.0.1", 30)
+            .addRoute("0.0.0.0", 0)
+            .addDnsServer("172.19.0.2")
+        // IPv6 always goes into the VPN, also with IPv6 off in Kova: a VPN that
+        // doesn't take it leaves the phone's IPv6 traffic going around it.
+        b.addAddress("fdfe:dcba:9876::1", 126)
+        b.addRoute("::", 0)
+        // Android takes either a list of apps to include or a list to leave out. Apps
+        // uninstalled since they were chosen are skipped.
+        if (args.mode == "only") {
+            val included = args.apps.count { p ->
+                try {
+                    b.addAllowedApplication(p)
+                    true
+                } catch (_: PackageManager.NameNotFoundException) {
+                    false
+                }
+            }
+            check(included != 0) { "None of the apps chosen for the VPN is installed. Choose apps in Settings" }
+        } else {
+            if (args.mode == "except") {
+                for (p in args.apps) {
                     try {
-                        b.addAllowedApplication(p)
-                        true
+                        b.addDisallowedApplication(p)
                     } catch (_: PackageManager.NameNotFoundException) {
-                        false
                     }
                 }
-                if (included == 0) {
-                    done(null, "None of the apps chosen for the VPN is installed. Choose apps in Settings")
-                    return
-                }
-            } else {
-                if (mode == "except") {
-                    for (p in apps) {
-                        try {
-                            b.addDisallowedApplication(p)
-                        } catch (_: PackageManager.NameNotFoundException) {
-                        }
-                    }
-                }
-                b.addDisallowedApplication(packageName)
             }
-            if (Build.VERSION.SDK_INT >= 29) b.setMetered(false)
-            val tunnel = b.establish()
-            if (tunnel == null) {
-                done(null, "Android did not allow the VPN. If another app is set as always-on VPN, turn that off first")
-                return
-            }
-            active = true
-            node = ""
-            speeds = ""
-            networkDns = getSystemService(ConnectivityManager::class.java)?.let { underlyingDns(it, it.activeNetwork) }.orEmpty()
-            showNotification(waiting = false)
-            stateChanged(this)
-            watchNetwork()
-            // From here the descriptor belongs to the Rust side, which closes it.
-            done(tunnel.detachFd(), null)
-        } catch (e: Exception) {
-            done(null, e.message ?: e.toString())
+            b.addDisallowedApplication(packageName)
+        }
+        if (Build.VERSION.SDK_INT >= 29) b.setMetered(false)
+        return checkNotNull(b.establish()) {
+            "Android did not allow the VPN. If another app is set as always-on VPN, turn that off first"
         }
     }
 
     override fun onRevoke() {
-        // Another VPN app took over, or the user turned Kova off in the system settings.
-        active = false
-        shutdown()
+        // Android can revoke the VPN from a Binder thread.
+        Handler(Looper.getMainLooper()).post {
+            if (instance === this) close()
+        }
     }
 
     override fun onDestroy() {
         stopWatchingNetwork()
         if (instance === this) {
             active = false
+            networkDns = emptyList()
             instance = null
         }
         stateChanged(this)
@@ -219,7 +253,7 @@ class KovaVpnService : VpnService() {
      */
     private fun watchNetwork() {
         stopWatchingNetwork()
-        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cm = runCatching { getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 // Usually the real network, as Kova is outside its own VPN. Some Android
@@ -279,10 +313,13 @@ class KovaVpnService : VpnService() {
         }
     }
 
-    private fun shutdown() {
+    private fun shutdown(startId: Int? = null) {
+        active = false
+        waiting = false
+        networkDns = emptyList()
         stopWatchingNetwork()
-        if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE) else @Suppress("DEPRECATION") stopForeground(true)
-        stopSelf()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (startId == null) stopSelf() else stopSelf(startId)
         stateChanged(this)
     }
 
@@ -320,17 +357,38 @@ class KovaVpnService : VpnService() {
         return builder.build()
     }
 
-    private fun showNotification(waiting: Boolean) {
-        val notification = buildNotification(waiting)
-        // A foreground service keeps the VPN running while Kova is in the background.
-        // Should Android refuse, the VPN still works, only with less protection.
+    private fun promoteToForeground(waiting: Boolean) {
         try {
+            val notification = buildNotification(waiting)
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            throw IllegalStateException("Could not start the VPN in the foreground: ${e.message ?: e}", e)
         }
+    }
+}
+
+/** A successful Android establish replaces any previous interface before the FD is detached. */
+internal fun <T : Closeable> openTunnelFd(
+    wasActive: Boolean,
+    establish: () -> T,
+    promote: () -> Unit,
+    detach: (T) -> Int,
+    onFailure: (Exception, Boolean) -> Unit,
+): Int? {
+    var established = false
+    return try {
+        establish().use { tunnel ->
+            established = true
+            // Keep ownership of the descriptor until foreground promotion succeeds.
+            promote()
+            detach(tunnel)
+        }
+    } catch (e: Exception) {
+        onFailure(e, !wasActive || established)
+        null
     }
 }

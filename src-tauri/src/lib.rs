@@ -396,13 +396,19 @@ async fn service_install(engine: Eng<'_>) -> R<()> {
     #[cfg(windows)]
     {
         elevated("--service-install").await?;
-        // Give the service a moment to open its pipe, then let TUN use it.
-        for _ in 0..20 {
-            if kova_engine::service::hello().await.is_some() {
-                break;
+        // Wait for a compatible service to accept this app before reconnecting.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if kova_engine::service::hello().await.is_some_and(|reply| {
+                    reply.protocol == Some(kova_engine::service::PROTOCOL_VERSION)
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
+        })
+        .await
+        .map_err(|_| Error::Other("The Kova service did not become ready after setup".into()))?;
         if engine.status().running && engine.settings().core.tun.enabled {
             engine.restart().await?;
         }
@@ -856,27 +862,35 @@ async fn background(app: AppHandle, engine: Arc<Engine>) {
             }
         }
     });
-    // A chosen node that stops answering is swapped for a working one, and a system proxy
-    // another program took over is pointed out (once each time it happens).
+    // A chosen node that stops answering is swapped for a working one.
     tauri::async_runtime::spawn({
         let (app, engine) = (app.clone(), engine.clone());
         async move {
-            let mut proxy_lost = false;
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 if !engine.status().running {
-                    proxy_lost = false;
                     continue;
                 }
                 let l = i18n::lang(&engine.settings());
                 if let Some((from, to)) = engine.check_node().await {
                     let _ = app.emit("toast", tr(l, "{} stopped answering; switched to {}", &[&from, &to]));
                 }
-                let lost = engine.system_proxy_lost();
-                if lost && !proxy_lost {
+            }
+        }
+    });
+    // Refresh proxy ownership independently of potentially slow node checks.
+    #[cfg(desktop)]
+    tauri::async_runtime::spawn({
+        let (app, engine) = (app.clone(), engine.clone());
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let proxy_engine = engine.clone();
+                let lost = tokio::task::spawn_blocking(move || proxy_engine.refresh_system_proxy()).await.unwrap_or(false);
+                if lost && !engine.status().tun_active {
+                    let l = i18n::lang(&engine.settings());
                     let _ = app.emit("toast", tr(l, "Another program changed the system proxy, so apps no longer go through Kova. Turn System proxy off and on to take it back", &[]));
                 }
-                proxy_lost = lost;
             }
         }
     });

@@ -121,6 +121,8 @@ export interface Status {
   bridged: string[];
   dropped: [string, string][];
   tun_active: boolean;
+  /** Omitted before the first engine snapshot. */
+  system_proxy_active?: boolean;
   warning: string | null;
 }
 

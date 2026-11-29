@@ -57,7 +57,10 @@ class AppState {
     this.flagsChoice = on;
     try { localStorage.setItem('kova.flags', on ? '1' : '0'); } catch { /* storage may be blocked */ }
   }
-  applyingRules = $state(false);
+  private rulesApply = $state.raw<Promise<boolean> | null>(null);
+  get applyingRules(): boolean {
+    return this.rulesApply !== null;
+  }
   profiles = $state<Profile[]>([]);
   dataDir = $state('');
 
@@ -330,6 +333,8 @@ class AppState {
     this.suggestionCount = (await api.smartSuggestions().catch(() => [])).length;
   }
 
+  private statusRevision = 0;
+
   async init() {
     const snap = await api.getState();
     this.status = snap.status;
@@ -353,6 +358,12 @@ class AppState {
     // Kova is waiting already.
     await listen('import-link', () => void this.openImportLink());
     void this.openImportLink();
+
+    // Catch status changes between the initial snapshot and the engine subscription.
+    // An event received during this read already supplies the current status.
+    const revision = this.statusRevision;
+    const status = await api.getState().then((s) => s.status).catch(() => null);
+    if (status && revision === this.statusRevision) this.onEvent({ type: 'status', ...status });
     matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => this.applyTheme());
     window.addEventListener('popstate', this.onPopState);
     // Hidden (tray, background app), the engine stops sending per-second figures.
@@ -378,6 +389,7 @@ class AppState {
   private onEvent(e: EngineEvent) {
     switch (e.type) {
       case 'status': {
+        this.statusRevision++;
         const { type: _, ...s } = e;
         const was = this.status.running;
         const oldError = this.status.error;
@@ -468,14 +480,19 @@ class AppState {
     const job = this.saveQueue.then(async () => {
       const toSend: Settings = JSON.parse(JSON.stringify(this.settings ?? next));
       const saved = await this.run(() => api.saveSettings(toSend), ok);
-      if (mine !== this.saveSeq) return; // a newer save will settle the screen
-      // On failure the engine may still have stored the change (it saves before
-      // restarting the core), so show what it actually holds rather than guessing.
-      this.settings = saved ?? (await api.getState().then((s) => s.settings).catch(() => toSend));
-      this.applyTheme();
+      if (mine === this.saveSeq) {
+        // On failure the engine may still have stored the change (it saves before
+        // restarting the core), so show what it actually holds rather than guessing.
+        const current = saved ?? (await api.getState().then((s) => s.settings).catch(() => toSend));
+        if (mine === this.saveSeq) {
+          this.settings = current;
+          this.applyTheme();
+        }
+      }
+      return saved;
     });
-    this.saveQueue = job.catch(() => {});
-    await job;
+    this.saveQueue = job.then(() => {}, () => {});
+    return job;
   }
 
   /** The settings with the Rules edits that wait for Apply on top: what the Rules tab shows. */
@@ -500,21 +517,29 @@ class AppState {
     this.rulesDraft = null;
   }
 
-  /** Save the waiting Rules edits in one go, restarting the connection once. */
-  async applyRules(notify = true) {
+  /** Save the waiting Rules edits in one go. True once all edits are confirmed saved. */
+  applyRules(notify = true): Promise<boolean> {
+    if (this.rulesApply) return this.rulesApply;
     const draft = this.rulesDraft;
-    if (!draft || this.applyingRules) return;
-    this.applyingRules = true;
-    try {
-      const changes = JSON.parse(JSON.stringify(draft)) as Partial<Core>;
-      await this.saveSettings((x) => Object.assign(x.core, changes), notify ? t('Rules applied') : undefined);
-    } finally {
-      this.applyingRules = false;
-      // What the engine now holds is no longer waiting. What it refused (a rule it can't
-      // use, say) stays, along with anything edited meanwhile, to be fixed and applied again.
-      const saved = this.settings;
-      this.rulesDraft = saved ? coreChanges(saved.core, { ...saved.core, ...draft, ...this.rulesDraft }) : null;
+    if (!draft) return Promise.resolve(true);
+    this.rulesApply = this.saveRules(draft, notify).finally(() => { this.rulesApply = null; });
+    return this.rulesApply;
+  }
+
+  private async saveRules(draft: Partial<Core>, notify: boolean): Promise<boolean> {
+    const changes = JSON.parse(JSON.stringify(draft)) as Partial<Core>;
+    const saved = await this.saveSettings((x) => Object.assign(x.core, changes));
+    const pending = { ...changes, ...this.rulesDraft };
+    // A failed save can still change the engine's in-memory settings. Keep the
+    // draft until a successful save confirms the values.
+    this.rulesDraft = saved ? coreChanges(saved.core, { ...saved.core, ...pending }) : pending;
+    if (!saved) return false;
+    if (this.rulesDraft) {
+      this.notify(t('Changes are not applied yet.'));
+      return false;
     }
+    if (notify) this.notify(t('Rules applied'));
+    return true;
   }
 
   /** Apply the theme and language settings to the page. */
@@ -566,11 +591,7 @@ class AppState {
     this.toggling = true;
     try {
       if (this.status.running) await this.run(() => api.disconnect());
-      else {
-        // Rules waiting for Apply would otherwise be left out of the new connection.
-        await this.applyRules(false);
-        await this.run(() => api.connect());
-      }
+      else if (await this.applyRules(false) && !this.rulesDraft) await this.run(() => api.connect());
     } finally {
       this.toggling = false;
     }

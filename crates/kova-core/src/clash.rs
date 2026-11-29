@@ -187,9 +187,20 @@ pub const REALITY_FINGERPRINT: &str = "chrome";
 /// Render a node as a Mihomo `proxies:` entry.
 pub fn to_clash(n: &Node) -> Value {
     if let Protocol::Other { raw, .. } = &n.protocol {
-        let mut raw = raw.clone();
-        raw["name"] = n.name.clone().into();
-        return raw;
+        // Mihomo reads these keys in any case and with `_` for `-`: written the one way,
+        // so Kova's own settings and checks meet them. Of two spellings Mihomo takes the
+        // exact one.
+        let mut out = Map::new();
+        for (k, v) in raw.as_object().into_iter().flatten() {
+            let key = crate::fold_key(k).replace('_', "-");
+            if key == *k {
+                out.insert(key, v.clone());
+            } else if raw.get(&key).is_none() {
+                out.entry(key).or_insert_with(|| v.clone());
+            }
+        }
+        out.insert("name".into(), n.name.clone().into());
+        return Value::Object(out);
     }
     // Never sent to Mihomo (see `compat`); named so a mistake would show in its error.
     if let Protocol::XrayOutbound { kind, .. } = &n.protocol {

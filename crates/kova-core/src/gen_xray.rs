@@ -33,7 +33,9 @@ fn stream(n: &Node) -> Value {
                 x["host"] = h.clone().into();
             }
             if let Some(e) = extra {
-                x["extra"] = e.clone();
+                let mut extra = e.clone();
+                confine_stream(&mut extra);
+                x["extra"] = extra;
             }
             s.insert("xhttpSettings".into(), x);
         }
@@ -88,15 +90,48 @@ fn stream(n: &Node) -> Value {
     Value::Object(s)
 }
 
+/// Stream options for local files, interfaces, and socket settings that Kova owns.
+const STREAM_KEYS_TO_STRIP: [&str; 7] = ["masterkeylog", "certificatefile", "keyfile", "xdrivesettings", "interface", "mark", "customsockopt"];
+
+/// Confine nested subscription stream settings. Drop file-backed certificate entries
+/// as a unit so the remaining certificate list stays valid.
+fn confine_stream(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.retain(|k, _| !STREAM_KEYS_TO_STRIP.contains(&crate::fold_key(k).as_str()));
+            for (k, v) in m.iter_mut() {
+                match crate::fold_key(k).as_str() {
+                    // Preserve arbitrary HTTP header names.
+                    "headers" => continue,
+                    "certificates" => {
+                        if let Value::Array(certs) = v {
+                            certs.retain(|c| !c.as_object().is_some_and(|c| c.keys().any(|k| ["certificatefile", "keyfile"].contains(&crate::fold_key(k).as_str()))));
+                        }
+                    }
+                    _ => {}
+                }
+                confine_stream(v);
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(confine_stream),
+        _ => {}
+    }
+}
+
+/// Keep outbound interface selection and proxy chaining under Kova's control.
+fn confine_outbound(o: &mut Value) {
+    let Some(m) = o.as_object_mut() else { return };
+    m.retain(|k, _| !["sendthrough", "proxysettings"].contains(&crate::fold_key(k).as_str()));
+    if let Some(stream) = m.get_mut("streamSettings") {
+        confine_stream(stream);
+    }
+}
+
 /// One Xray outbound for `n`, tagged with the node name. `None` if Xray can't run it.
 pub fn outbound(n: &Node) -> Option<Value> {
     if let Protocol::XrayOutbound { raw, .. } = &n.protocol {
-        // A subscription can send anything here; Xray would refuse a non-object anyway, and
-        // indexing it below would abort the app.
-        if !raw.is_object() {
-            return None;
-        }
-        let mut o = raw.clone();
+        let mut o = crate::xray_json::raw_proxy_outbound(raw).ok()?;
+        confine_outbound(&mut o);
         o["tag"] = n.name.clone().into();
         return Some(o);
     }

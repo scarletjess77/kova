@@ -54,6 +54,8 @@ pub struct Status {
     pub dropped: Vec<(String, String)>,
     /// TUN was requested and is actually running.
     pub tun_active: bool,
+    /// The running listener still owns the system proxy.
+    pub system_proxy_active: bool,
     /// Something the user should know that didn't stop the connection.
     pub warning: Option<String>,
 }
@@ -534,12 +536,12 @@ impl Engine {
     }
 
     fn set_status(&self, f: impl FnOnce(&mut Status)) {
-        let s = {
-            let mut s = self.status.write().unwrap();
-            f(&mut s);
-            s.clone()
-        };
-        self.emit(Event::Status(s));
+        let mut s = self.status.write().unwrap();
+        f(&mut s);
+        if !s.running {
+            s.system_proxy_active = false;
+        }
+        self.emit(Event::Status(s.clone()));
     }
 
     pub fn status(&self) -> Status {
@@ -583,9 +585,12 @@ impl Engine {
             self.refresh_geodata_files(false).await?;
         }
         // Turning the kill switch (or the system proxy) off lets go of a hold.
-        if (!new.kill_switch || !new.system_proxy) && self.holding.swap(false, std::sync::atomic::Ordering::Relaxed) && !self.status().running {
-            let _ = self.release_proxy();
-            self.set_status(|s| s.error = None);
+        if (!new.kill_switch || !new.system_proxy) && self.holding.load(std::sync::atomic::Ordering::Relaxed) {
+            let _run = self.run.lock().await;
+            if self.holding.swap(false, std::sync::atomic::Ordering::Relaxed) && !self.status().running {
+                let _ = self.release_proxy();
+                self.set_status(|s| s.error = None);
+            }
         }
         // A changed server for mobile data takes over at once while on mobile data.
         if old.mobile_server != new.mobile_server && self.on_mobile.load(std::sync::atomic::Ordering::Relaxed) {
@@ -613,6 +618,7 @@ impl Engine {
         if core_changed {
             self.restart().await?;
         } else if old.system_proxy != new.system_proxy || old.proxy_bypass != new.proxy_bypass {
+            let _run = self.run.lock().await;
             self.apply_system_proxy()?;
         }
         Ok(())
@@ -634,15 +640,44 @@ impl Engine {
         Ok(favorites)
     }
 
-    /// Whether another program took the system proxy away from Kova: connected with the
-    /// system proxy on, yet it no longer points at Kova. Kova doesn't take it back by
-    /// itself, which could fight another app; turning the system proxy off and on does.
-    pub fn system_proxy_lost(&self) -> bool {
-        if cfg!(target_os = "android") || self.holding.load(std::sync::atomic::Ordering::Relaxed) {
+    /// Refresh capture status after a desktop proxy change, and report a newly lost proxy.
+    pub fn refresh_system_proxy(&self) -> bool {
+        if cfg!(target_os = "android") {
             return false;
         }
-        let s = self.settings();
-        s.system_proxy && self.status().running && !sysproxy::is_ours(&format!("127.0.0.1:{}", s.core.mixed_port))
+        // Serialize the observation with setting and releasing the proxy. A connect or
+        // disconnect in progress will publish its own status.
+        let Ok(run) = self.run.try_lock() else { return false };
+        let status = self.status();
+        if run.is_none() || !status.running {
+            return false;
+        }
+        self.observe_system_proxy(status.mixed_port)
+    }
+
+    fn observe_system_proxy(&self, port: u16) -> bool {
+        let owned = self.proxy_owned(port);
+        let lost = self.set_system_proxy_active(owned.as_ref().is_ok_and(|&active| active));
+        lost && owned.is_ok()
+    }
+
+    fn proxy_owned(&self, port: u16) -> Result<bool> {
+        if cfg!(target_os = "android") {
+            return Ok(false);
+        }
+        sysproxy::is_ours(&self.paths.proxy_marker(), &format!("127.0.0.1:{port}"))
+    }
+
+    /// Publish changes only; the desktop polls even while the window is hidden.
+    fn set_system_proxy_active(&self, active: bool) -> bool {
+        let mut status = self.status.write().unwrap();
+        let active = status.running && active;
+        let was_active = status.system_proxy_active;
+        if active != was_active {
+            status.system_proxy_active = active;
+            self.emit(Event::Status(status.clone()));
+        }
+        was_active && !active
     }
 
     fn apply_system_proxy(&self) -> Result<()> {
@@ -650,26 +685,28 @@ impl Engine {
         if cfg!(target_os = "android") {
             return Ok(());
         }
-        let s = self.settings();
-        let marker = self.paths.proxy_marker();
-        if s.system_proxy && self.status().running {
-            sysproxy::enable(&marker, &format!("127.0.0.1:{}", s.core.mixed_port), &s.proxy_bypass)
-        } else {
-            self.release_proxy()
+        let settings = self.settings();
+        let status = self.status();
+        if !settings.system_proxy || !status.running {
+            return self.release_proxy();
         }
+        let port = status.mixed_port;
+        let result = sysproxy::enable(&self.paths.proxy_marker(), &format!("127.0.0.1:{port}"), &settings.proxy_bypass);
+        let owned = result.as_ref().copied().unwrap_or_else(|_| self.proxy_owned(port).unwrap_or(false));
+        self.set_system_proxy_active(owned);
+        result.map(|_| ())
     }
 
-    /// Give the system proxy back; see [`sysproxy::release`].
+    /// Give back the proxy recorded in the recovery marker.
     fn release_proxy(&self) -> Result<()> {
         if cfg!(target_os = "android") {
             return Ok(());
         }
-        // Tests make engines that never set the proxy: leave the developer's alone.
-        #[cfg(test)]
-        if !self.paths.proxy_marker().exists() {
-            return Ok(());
-        }
-        sysproxy::release(&self.paths.proxy_marker(), &format!("127.0.0.1:{}", self.settings().core.mixed_port))
+        let result = sysproxy::disable(&self.paths.proxy_marker());
+        let status = self.status();
+        let owned = result.is_err() && status.running && self.proxy_owned(status.mixed_port).unwrap_or(false);
+        self.set_system_proxy_active(owned);
+        result
     }
 
     // ------------------------------------------------------------------ profiles
@@ -1392,7 +1429,6 @@ impl Engine {
                 Ok(())
             }
             Err(e) => {
-                drop(run);
                 // A failed restart must not leave the OS proxy pointing at a dead port,
                 // unless the kill switch holds it there on purpose.
                 if !self.holding.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1424,6 +1460,7 @@ impl Engine {
         self.cancel_start();
         // The lock stays held through the shutdown, so a connect can't overlap it.
         let mut run = self.run.lock().await;
+        self.holding.store(false, std::sync::atomic::Ordering::Relaxed);
         let taken = run.take();
         self.set_status(|s| s.busy = true);
         let proxy = self.release_proxy();
@@ -2213,24 +2250,21 @@ impl Engine {
                     (None, None) => None,
                 };
                 if let Some(msg) = died {
-                    let mut guard = engine.run.lock().await;
-                    // Disconnected or reconnected meanwhile: not this connection's to clean up.
-                    if guard.as_ref().map(|r| r.id) != Some(id) {
-                        return;
-                    }
-                    let r = guard.take();
-                    drop(guard);
-                    let kill_switch = engine.settings().kill_switch;
-                    if kill_switch {
-                        engine.holding.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    // Only a system proxy can be held; in TUN-only mode the kill switch
-                    // just reconnects.
-                    let holds_proxy = kill_switch && engine.settings().system_proxy;
-                    // Clean up in a task of its own: shutdown() aborts every task in
-                    // `r.tasks`, including this watchdog, which would cancel the cleanup.
+                    // Shutdown aborts the watchdog along with the other tasks for this run.
                     tokio::spawn(async move {
-                        if !holds_proxy {
+                        let mut guard = engine.run.lock().await;
+                        // A disconnect or reconnect can win the lock and take this run first.
+                        if guard.as_ref().map(|r| r.id) != Some(id) {
+                            return;
+                        }
+                        let r = guard.take();
+                        let settings = engine.settings();
+                        let kill_switch = settings.kill_switch;
+                        engine.holding.store(kill_switch, std::sync::atomic::Ordering::Relaxed);
+                        let hold_requested = kill_switch && settings.system_proxy;
+                        let port = engine.status().mixed_port;
+                        let held_port = (hold_requested && engine.proxy_owned(port).unwrap_or(false)).then_some(port);
+                        if !hold_requested {
                             let _ = engine.release_proxy();
                         }
                         if let Some(r) = r {
@@ -2246,8 +2280,9 @@ impl Engine {
                             s.error = Some(msg);
                         });
                         engine.emit(Event::Traffic { up: 0, down: 0, up_total: 0, down_total: 0 });
+                        drop(guard);
                         if kill_switch {
-                            engine.reconnect_after_drop(holds_proxy).await;
+                            engine.reconnect_after_drop(held_port).await;
                         }
                     });
                     return;
@@ -2258,8 +2293,9 @@ impl Engine {
 
     /// The kill switch: try to bring the connection back a few times while apps stay
     /// offline. Stops as soon as the user disconnects (which lifts the hold).
-    async fn reconnect_after_drop(&self, holds_proxy: bool) {
+    async fn reconnect_after_drop(&self, held_port: Option<u16>) {
         use std::sync::atomic::Ordering::Relaxed;
+        let mut kept_proxy = held_port.is_some();
         for wait in [2, 5, 10] {
             tokio::time::sleep(Duration::from_secs(wait)).await;
             // The count first: a disconnect after this makes the start give up.
@@ -2267,9 +2303,10 @@ impl Engine {
             if !self.holding.load(Relaxed) || self.status().running {
                 return;
             }
+            kept_proxy &= held_port.is_some_and(|port| self.proxy_owned(port).unwrap_or(false));
             // A start cancelled by a disconnect also returns Ok, with nothing running.
             if self.start_at(epoch).await.is_ok() && self.status().running {
-                let text = if holds_proxy {
+                let text = if kept_proxy {
                     "The connection dropped and is back; the kill switch kept apps offline meanwhile"
                 } else {
                     "The connection dropped and is back"
@@ -2281,10 +2318,10 @@ impl Engine {
         if !self.holding.load(Relaxed) {
             return;
         }
-        if holds_proxy {
+        if held_port.is_some_and(|port| self.proxy_owned(port).unwrap_or(false)) {
             self.set_status(|s| s.error = Some("The connection dropped. The kill switch keeps apps offline until you connect again or disconnect".into()));
         } else {
-            // Nothing to hold (TUN only): let go, and say what happened.
+            // There is no verified proxy hold left.
             self.holding.store(false, Relaxed);
             self.set_status(|s| s.error = Some("The connection dropped and couldn't be restored. Connect again".into()));
         }
@@ -3154,6 +3191,20 @@ rules:
         }
     }
 
+    #[test]
+    fn losing_the_system_proxy_publishes_a_status_with_the_core_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        e.set_status(|s| s.running = true);
+        let mut events = e.subscribe();
+        assert!(!e.set_system_proxy_active(true));
+        assert!(matches!(events.try_recv().unwrap(), super::Event::Status(s) if s.system_proxy_active));
+        assert!(e.observe_system_proxy(7890));
+        assert!(matches!(events.try_recv().unwrap(), super::Event::Status(s) if s.running && !s.tun_active && !s.system_proxy_active));
+        assert!(!e.observe_system_proxy(7890));
+        assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+    }
+
     /// Disconnect does not wait for a connect that is stuck: the connect gives up quietly.
     #[tokio::test]
     async fn a_disconnect_cancels_a_connect_in_progress() {
@@ -3195,6 +3246,7 @@ rules:
         assert!(!st.busy && !st.running && st.error.is_none(), "{st:?}");
         // From the current count on, a start really starts (and fails: no profile).
         assert!(e.start().await.is_err());
+        assert!(!e.status().system_proxy_active);
     }
 }
 

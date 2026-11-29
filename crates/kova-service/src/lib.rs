@@ -23,6 +23,8 @@
 mod gate;
 #[cfg(windows)]
 mod imp;
+#[cfg(windows)]
+mod protected_path;
 
 #[cfg(windows)]
 pub use imp::*;
@@ -59,6 +61,7 @@ pub const EXIT_NO_ADMIN: i32 = 10;
 pub const EXIT_COPY: i32 = 11;
 pub const EXIT_REGISTER: i32 = 12;
 pub const EXIT_START: i32 = 13;
+pub const EXIT_UNSAFE_PATH: i32 = 14;
 pub const EXIT_REMOVE: i32 = 20;
 
 /// What a `--service-install` / `--service-uninstall` exit code means, for the app.
@@ -68,6 +71,7 @@ pub fn describe_exit(code: i32) -> String {
         EXIT_COPY => "Could not copy the service into Program Files".into(),
         EXIT_REGISTER => "Could not register the Windows service".into(),
         EXIT_START => "The service was installed but did not start".into(),
+        EXIT_UNSAFE_PATH => "Kova service setup requires a protected installation on a local drive. Use Program Files or a folder writable only by administrators.".into(),
         EXIT_REMOVE => "Could not remove the Windows service".into(),
         other => format!("The service setup failed (code {other})"),
     }

@@ -89,6 +89,28 @@ impl Response {
     }
 }
 
+/// Read and write access for pipe clients, with FILE_APPEND_DATA omitted so
+/// client handles cannot create pipe instances.
+#[cfg(windows)]
+pub const PIPE_CLIENT_ACCESS: u32 = 0x0012_019B;
+
+/// Open a client handle with the same access mask as the service grants.
+#[cfg(windows)]
+pub fn open_pipe(name: &str) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::IntoRawHandle;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    let file = std::fs::OpenOptions::new()
+        .access_mode(PIPE_CLIENT_ACCESS)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OVERLAPPED)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(name)?;
+    // SAFETY: the pipe is opened for overlapped I/O and ownership moves to Tokio.
+    unsafe { tokio::net::windows::named_pipe::NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+}
+
 /// Send one request. `timeout` covers the whole exchange.
 pub async fn call(req: &Request, timeout: Duration) -> Result<Response, Error> {
     let fut = async {
@@ -101,11 +123,10 @@ pub async fn call(req: &Request, timeout: Duration) -> Result<Response, Error> {
 
 #[cfg(windows)]
 async fn connect() -> Result<tokio::net::windows::named_pipe::NamedPipeClient, Error> {
-    use tokio::net::windows::named_pipe::ClientOptions;
     const ERROR_PIPE_BUSY: i32 = 231;
     let name = pipe_name();
     for _ in 0..40 {
-        match ClientOptions::new().open(&name) {
+        match open_pipe(&name) {
             // The pipe of a service run elsewhere (tests, the console mode) is whoever's.
             Ok(c) if name != PIPE_NAME || made_by_system(&c) => return Ok(c),
             Ok(_) => return Err(Error::Core("something other than the Kova service holds its pipe, so Kova didn't send it the connection".into())),
@@ -216,7 +237,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn the_installed_services_pipe_belongs_to_system() {
-        let c = tokio::net::windows::named_pipe::ClientOptions::new().open(super::PIPE_NAME).expect("the Kova service runs");
+        let c = super::open_pipe(super::PIPE_NAME).expect("the Kova service runs");
         assert!(super::made_by_system(&c));
     }
 
@@ -225,7 +246,7 @@ mod tests {
     async fn a_pipe_made_by_a_user_does_not() {
         let name = format!(r"\\.\pipe\kova-test-{}", std::process::id());
         let _server = tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
-        let c = tokio::net::windows::named_pipe::ClientOptions::new().open(&name).unwrap();
+        let c = super::open_pipe(&name).unwrap();
         assert!(!super::made_by_system(&c) || crate::process::is_elevated());
     }
 }

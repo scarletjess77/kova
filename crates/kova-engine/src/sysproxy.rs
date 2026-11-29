@@ -68,6 +68,104 @@ pub(crate) mod native {
         output.lines().map(str::trim).filter(|l| !l.is_empty() && !l.contains(' ')).map(String::from).collect()
     }
 
+    pub fn bypass_domains(bypass: &str) -> impl Iterator<Item = &str> {
+        bypass.split(';').filter(|b| !b.is_empty() && *b != "<local>")
+    }
+
+    pub fn gnome_bypass(bypass: &str) -> String {
+        let domains: Vec<_> = bypass_domains(bypass).map(|b| format!("'{b}'")).collect();
+        format!("[{}]", domains.join(", "))
+    }
+
+    pub fn mac_matches(entry: &[String], server: &str, bypass: Option<&str>) -> bool {
+        match entry {
+            [os, _, kind, domains @ ..] if os == "mac" && kind == "bypass" => {
+                bypass.is_some_and(|bypass| domains.iter().map(String::as_str).eq(bypass_domains(bypass)))
+            }
+            [os, _, kind, on, addr, p] if os == "mac" && MAC.iter().any(|m| m.0 == kind) => {
+                on == "Yes" && server.rsplit_once(':').is_some_and(|(host, port)| addr == host && p == port)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn linux_value(entry: &[String], server: &str, bypass: Option<&str>) -> Option<String> {
+        let (host, port) = server.rsplit_once(':')?;
+        match entry {
+            [os, _, key, _] if os == "gnome" => match key.as_str() {
+                "mode" => Some("'manual'".into()),
+                "host" => Some(format!("'{host}'")),
+                "port" => Some(port.into()),
+                "ignore-hosts" => bypass.map(gnome_bypass),
+                _ => None,
+            },
+            [os, key, _] if os == "kde" => match key.as_str() {
+                "ProxyType" => Some("1".into()),
+                "httpProxy" | "httpsProxy" | "socksProxy" => Some(format!("http://{host} {port}")),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn linux_matches(entry: &[String], expected: &str) -> bool {
+        entry.last().is_some_and(|value| value.strip_prefix("@as ").unwrap_or(value) == expected.strip_prefix("@as ").unwrap_or(expected))
+    }
+
+    pub fn linux_target(saved: &[Vec<String>], server: &str, bypass: &str) -> Vec<Vec<String>> {
+        saved.iter().filter_map(|entry| {
+            let value = linux_value(entry, server, Some(bypass))?;
+            let mut entry = entry.clone();
+            *entry.last_mut()? = value;
+            Some(entry)
+        }).collect()
+    }
+
+    /// Compare the native settings Kova writes for each proxy and network service.
+    pub fn matches(saved: &[Vec<String>], server: &str, bypass: &str) -> bool {
+        saved.iter().all(|entry| {
+            if entry.first().is_some_and(|os| os == "mac") {
+                mac_matches(entry, server, Some(bypass))
+            } else {
+                linux_value(entry, server, Some(bypass)).is_none_or(|value| linux_matches(entry, &value))
+            }
+        })
+    }
+
+    pub fn mac_read_args(entry: &[String]) -> Option<[&str; 2]> {
+        let [os, service, kind, ..] = entry else { return None };
+        if os != "mac" {
+            return None;
+        }
+        let command = if kind == "bypass" {
+            "-getproxybypassdomains"
+        } else {
+            MAC.iter().find(|row| row.0 == kind)?.1
+        };
+        Some([command, service])
+    }
+
+    /// The entries a Mac apply will write, for just the services that were saved.
+    pub fn mac_target(saved: &[Vec<String>], server: &str, bypass: &str) -> Vec<Vec<String>> {
+        let Some((host, port)) = server.rsplit_once(':') else { return Vec::new() };
+        saved
+            .iter()
+            .filter_map(|entry| {
+                let [os, service, kind, ..] = entry.as_slice() else { return None };
+                if os != "mac" {
+                    return None;
+                }
+                let mut target = vec![os.clone(), service.clone(), kind.clone()];
+                if kind == "bypass" {
+                    target.extend(bypass_domains(bypass).map(String::from));
+                } else {
+                    target.extend(["Yes".into(), host.into(), port.into()]);
+                }
+                Some(target)
+            })
+            .collect()
+    }
+
     /// The networksetup commands that put a Mac's saved settings back.
     pub fn mac_restore(saved: &[Vec<String>]) -> Vec<Vec<String>> {
         let mut out = Vec::new();
@@ -118,81 +216,382 @@ pub(crate) mod native {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct Claim {
+    #[serde(rename = "ours")]
+    server: String,
+    // Older markers only recorded the address.
+    #[serde(default)]
+    bypass: Option<String>,
+}
+
+impl Claim {
+    fn matches(&self, now: &ProxyState) -> bool {
+        if !now.enabled || now.server != self.server {
+            return false;
+        }
+        let Some(bypass) = self.bypass.as_deref() else { return true };
+        if now.saved.is_empty() {
+            now.bypass == bypass
+        } else {
+            native::matches(&now.saved, &self.server, bypass)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WindowsValue {
+    Server,
+    Bypass,
+    Enabled,
+}
+
+// Set the endpoint and bypass before enabling. Recovery recognizes this same write order.
+const WINDOWS_VALUES: [WindowsValue; 3] = [WindowsValue::Server, WindowsValue::Bypass, WindowsValue::Enabled];
+
+impl WindowsValue {
+    fn copy(self, to: &mut ProxyState, from: &ProxyState) {
+        match self {
+            Self::Server => to.server.clone_from(&from.server),
+            Self::Bypass => to.bypass.clone_from(&from.bypass),
+            Self::Enabled => to.enabled = from.enabled,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WindowsWrite {
+    from: ProxyState,
+    to: ProxyState,
+}
+
+impl WindowsWrite {
+    fn contains(&self, now: &ProxyState) -> bool {
+        let mut step = self.from.clone();
+        &step == now || WINDOWS_VALUES.into_iter().any(|value| {
+            value.copy(&mut step, &self.to);
+            &step == now
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Marker {
     previous: ProxyState,
-    ours: String,
+    #[serde(flatten)]
+    claim: Claim,
+    // Keep the old claim recoverable if Kova exits during a reconfiguration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacing: Option<Claim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_write: Option<WindowsWrite>,
+    // Record each Linux write before issuing it so recovery skips untouched keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linux_attempted: Option<Vec<Vec<String>>>,
+    // An address write turns a Mac route on before a separate command turns it off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mac_restoring: Vec<Vec<String>>,
 }
 
-pub fn enable(marker: &Path, host_port: &str, bypass: &str) -> Result<(), Error> {
-    // Keep the original "previous" if we are re-applying over our own setting.
-    let previous = match std::fs::read(marker).ok().and_then(|b| serde_json::from_slice::<Marker>(&b).ok()) {
-        Some(m) => m.previous,
-        None => imp::get()?,
-    };
-    let previous = not_ours(previous, host_port);
-    let m = Marker { previous, ours: host_port.to_string() };
-    crate::store::write_atomic(marker, &serde_json::to_vec(&m).expect("json"))?;
-    #[cfg(windows)]
-    imp::arm_restore(marker);
-    imp::set(&ProxyState { enabled: true, server: host_port.to_string(), bypass: bypass.to_string(), saved: Vec::new() })
-}
-
-pub fn disable(marker: &Path) -> Result<(), Error> {
-    let Some(m) = std::fs::read(marker).ok().and_then(|b| serde_json::from_slice::<Marker>(&b).ok()) else {
-        return Ok(());
-    };
-    // Only undo our own change; if the user pointed the proxy elsewhere meanwhile, leave it.
-    let now = imp::get()?;
-    if now.enabled && now.server == m.ours {
-        imp::set(&not_ours(m.previous, &m.ours))?;
+impl Marker {
+    fn matching_claim(&self, now: &ProxyState) -> Option<&Claim> {
+        if self.claim.matches(now) {
+            Some(&self.claim)
+        } else {
+            self.replacing.as_ref().filter(|claim| claim.matches(now))
+        }
     }
-    let _ = std::fs::remove_file(marker);
+
+    fn restore_entries(&self, now: &ProxyState, mac: bool) -> (Vec<Vec<String>>, bool) {
+        let mut entries = Vec::new();
+        let mut missing = false;
+        for entry in &self.previous.saved {
+            let managed = if mac {
+                native::mac_read_args(entry).is_some()
+            } else {
+                native::linux_value(entry, &self.claim.server, Some("")).is_some()
+            };
+            if !managed {
+                continue;
+            }
+            let Some(current) = now.saved.iter().find(|current| same_setting(current, entry)) else {
+                missing = true;
+                continue;
+            };
+            let matches = |claim: &Claim| {
+                if mac {
+                    native::mac_matches(current, &claim.server, claim.bypass.as_deref())
+                } else {
+                    native::linux_value(entry, &claim.server, claim.bypass.as_deref()).is_some_and(|value| native::linux_matches(current, &value))
+                }
+            };
+            let attempted = self.linux_attempted.as_ref().is_none_or(|entries| entries.iter().any(|attempted| same_setting(attempted, entry)));
+            if current != entry && ((attempted && matches(&self.claim)) || self.replacing.as_ref().is_some_and(matches) || self.mac_restoring.contains(current)) {
+                entries.push(entry.clone());
+            }
+        }
+        if !mac {
+            // Manual mode is shared by all the routes on a desktop. If a route's
+            // current values are unknown or external, leave that desktop's mode alone.
+            let mut keep_mode = Vec::new();
+            for entry in &self.previous.saved {
+                let [desktop, .., key, _] = entry.as_slice() else { continue };
+                if !matches!(key.as_str(), "host" | "port" | "httpProxy" | "httpsProxy" | "socksProxy") {
+                    continue;
+                }
+                let current = now.saved.iter().find(|current| same_setting(current, entry));
+                if current != Some(entry) && !entries.contains(entry) {
+                    keep_mode.push(desktop);
+                }
+            }
+            entries.retain(|entry| match entry.as_slice() {
+                [desktop, .., key, _] if matches!(key.as_str(), "mode" | "ProxyType") => !keep_mode.contains(&desktop),
+                _ => true,
+            });
+        }
+        (entries, missing)
+    }
+
+    fn read(path: &Path) -> Result<Option<Self>, Error> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn write(&self, path: &Path) -> Result<(), Error> {
+        crate::store::write_atomic(path, &serde_json::to_vec(self).expect("json"))?;
+        Ok(())
+    }
+}
+
+pub fn enable(marker: &Path, host_port: &str, bypass: &str) -> Result<bool, Error> {
+    let claim = Claim { server: host_port.into(), bypass: Some(bypass.into()) };
+    enable_with(marker, claim, cfg!(windows), read_backend, imp::set, arm, forget)
+}
+
+fn enable_with(
+    marker: &Path,
+    claim: Claim,
+    windows: bool,
+    mut get: impl FnMut(&[Vec<String>]) -> Result<ProxyState, Error>,
+    mut set: impl FnMut(&ProxyState) -> Result<(), Error>,
+    arm: impl FnOnce(&Path),
+    mut forget: impl FnMut(&Path) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    let mut now = get(&[])?;
+    let mut old = Marker::read(marker)?;
+    // Resolve native settings from an earlier apply before taking a new baseline,
+    // including Mac services that have since been disabled.
+    if old.as_ref().is_some_and(|m| {
+        m.windows_write.is_some() || (!m.previous.saved.is_empty() && (m.matching_claim(&now).is_none()
+            || m.previous.saved.iter().any(|entry| !now.saved.iter().any(|current| same_setting(current, entry)))))
+    }) {
+        restore(marker, windows, &mut get, &mut set, &mut forget)?;
+        now = get(&[])?;
+        old = None;
+    }
+    let mac = has_mac_snapshot(&now);
+    let owned = old.as_ref().and_then(|m| m.matching_claim(&now));
+    if claim.matches(&now) {
+        // The settings were already there. Only a matching marker proves we set them.
+        return Ok(owned.is_some());
+    }
+    let bypass = claim.bypass.as_deref().unwrap_or_default();
+    let target = ProxyState {
+        enabled: true,
+        server: claim.server.clone(),
+        bypass: bypass.into(),
+        saved: if mac { native::mac_target(&now.saved, &claim.server, bypass) } else { native::linux_target(&now.saved, &claim.server, bypass) },
+    };
+    let native_write = !target.saved.is_empty();
+    let windows_write = windows.then(|| WindowsWrite { from: now.clone(), to: target.clone() });
+    let replacing = owned.cloned();
+    let previous = old.filter(|_| replacing.is_some()).map_or(now, |m| m.previous);
+    let mut m = Marker {
+        previous,
+        claim,
+        replacing,
+        windows_write,
+        linux_attempted: (!windows && !mac && native_write).then(Vec::new),
+        mac_restoring: Vec::new(),
+    };
+    m.write(marker)?;
+    arm(marker);
+
+    let applied = if m.linux_attempted.is_some() {
+        // Persist the intent for each key before issuing its separate OS command.
+        target.saved.iter().cloned().try_for_each(|entry| {
+            m.linux_attempted.as_mut().expect("Linux write journal").push(entry.clone());
+            m.write(marker)?;
+            set(&ProxyState { saved: vec![entry], ..Default::default() })
+        })
+    } else {
+        set(&target)
+    };
+    if let Err(e) = applied {
+        // Keep the journal if rollback fails; the next cleanup can resume it.
+        if windows || native_write {
+            restore(marker, windows, &mut get, &mut set, &mut forget)?;
+        }
+        return Err(e);
+    }
+
+    let now = get(&[])?;
+    if m.claim.matches(&now) {
+        let replaced = m.replacing.take().is_some();
+        let finished_write = m.windows_write.take().is_some();
+        if replaced || finished_write {
+            m.write(marker)?;
+        }
+        return Ok(true);
+    }
+    if windows || native_write {
+        restore(marker, windows, &mut get, &mut set, &mut forget)?;
+        return Ok(false);
+    }
+    let owned = m.matching_claim(&now);
+    if owned.is_none() {
+        forget(marker)?;
+    }
+    Ok(owned.is_some_and(|claim| claim.server == target.server))
+}
+
+fn arm(_marker: &Path) {
+    #[cfg(windows)]
+    imp::arm_restore(_marker);
+}
+
+fn remove_marker(marker: &Path) -> Result<(), Error> {
+    match std::fs::remove_file(marker) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn forget(marker: &Path) -> Result<(), Error> {
+    remove_marker(marker)?;
     #[cfg(windows)]
     imp::disarm_restore();
     Ok(())
 }
 
-/// Give the proxy back on disconnect, like [`disable`], and also when the marker is gone
-/// but the proxy still points at Kova (`host_port`): then it is turned off, as nothing
-/// would answer there and the computer would have no internet.
-pub fn release(marker: &Path, host_port: &str) -> Result<(), Error> {
-    disable(marker)?;
-    let now = imp::get()?;
-    if now.enabled && now.server == host_port {
-        imp::set(&ProxyState { enabled: false, saved: Vec::new(), ..now })?;
+fn same_setting(a: &[String], b: &[String]) -> bool {
+    match (a, b) {
+        ([os, key, _], [other_os, other_key, _]) if os == "kde" => os == other_os && key == other_key,
+        ([os, group, key, ..], [other_os, other_group, other_key, ..]) => os == other_os && group == other_group && key == other_key,
+        _ => false,
     }
-    Ok(())
 }
 
-/// The state to give back, never Kova's own address: one saved while the proxy already
-/// pointed at Kova (a marker lost, two Kovas at once) would leave it pointing at a port
-/// nothing serves after disconnecting. That is turned off instead.
-fn not_ours(previous: ProxyState, ours: &str) -> ProxyState {
-    if previous.enabled && previous.server == ours { ProxyState { enabled: false, saved: Vec::new(), ..previous } } else { previous }
+fn read_backend(_saved: &[Vec<String>]) -> Result<ProxyState, Error> {
+    #[cfg(unix)]
+    if !_saved.is_empty() {
+        return imp::get_saved(_saved);
+    }
+    imp::get()
+}
+
+fn has_mac_snapshot(state: &ProxyState) -> bool {
+    state.saved.iter().any(|entry| entry.first().is_some_and(|os| os == "mac"))
+}
+
+fn restore(
+    marker: &Path,
+    windows: bool,
+    mut get: impl FnMut(&[Vec<String>]) -> Result<ProxyState, Error>,
+    mut set: impl FnMut(&ProxyState) -> Result<(), Error>,
+    mut forget: impl FnMut(&Path) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    let Some(mut m) = Marker::read(marker)? else { return Ok(false) };
+    let now = get(&m.previous.saved)?;
+    let restored = if windows {
+        let owned = m.windows_write.as_ref().map_or_else(|| m.matching_claim(&now).is_some(), |write| write.contains(&now));
+        if owned && now != m.previous {
+            m.windows_write = Some(WindowsWrite { from: now, to: m.previous.clone() });
+            m.write(marker)?;
+            set(&m.previous)?;
+            if get(&[])? != m.previous {
+                return Err(Error::Other("could not verify restoration of the Windows proxy".into()));
+            }
+            true
+        } else {
+            false
+        }
+    } else if has_mac_snapshot(&m.previous) || has_mac_snapshot(&now) {
+        let (target, missing) = m.restore_entries(&now, true);
+        let restored = !target.is_empty();
+        for entry in target {
+            // A crash after writing the address but before disabling this route must
+            // still let us finish that route on the next cleanup.
+            if matches!(entry.as_slice(), [_, _, _, on, host, _] if on == "No" && !host.is_empty()) {
+                let mut intermediate = entry.clone();
+                intermediate[3] = "Yes".into();
+                if !m.mac_restoring.contains(&intermediate) {
+                    m.mac_restoring.push(intermediate);
+                    m.write(marker)?;
+                }
+            }
+            let pending = m.mac_restoring.len();
+            m.mac_restoring.retain(|entry_in_progress| entry_in_progress.get(..3) != entry.get(..3));
+            set(&ProxyState { saved: vec![entry], ..Default::default() })?;
+            if m.mac_restoring.len() != pending {
+                m.write(marker)?;
+            }
+        }
+        if missing {
+            m.previous.saved.retain(|entry| !now.saved.iter().any(|current| same_setting(current, entry)));
+            m.write(marker)?;
+            return Err(Error::Other("could not read all saved macOS proxy settings".into()));
+        }
+        restored
+    } else if !m.previous.saved.is_empty() || !now.saved.is_empty() {
+        let (saved, missing) = m.restore_entries(&now, false);
+        let restored = !saved.is_empty();
+        if restored {
+            set(&ProxyState { saved, ..Default::default() })?;
+        }
+        if missing {
+            return Err(Error::Other("could not read all saved Linux proxy settings".into()));
+        }
+        restored
+    } else {
+        let owned = m.matching_claim(&now).is_some();
+        if owned {
+            set(&m.previous)?;
+        }
+        owned
+    };
+    forget(marker)?;
+    Ok(restored)
+}
+
+/// Give back the proxy recorded by this Kova instance.
+pub fn disable(marker: &Path) -> Result<(), Error> {
+    recover(marker).map(|_| ())
 }
 
 /// Whether the Kova that set the proxy is still serving it: something answers on its
 /// port. A restore at sign-in then leaves it alone.
 pub fn still_served(marker: &Path) -> bool {
-    let Some(m) = std::fs::read(marker).ok().and_then(|b| serde_json::from_slice::<Marker>(&b).ok()) else { return false };
-    let Ok(addr) = m.ours.parse::<std::net::SocketAddr>() else { return false };
+    let Ok(Some(m)) = Marker::read(marker) else { return false };
+    let Ok(now) = imp::get() else { return false };
+    let Some(claim) = m.matching_claim(&now) else { return false };
+    let Ok(addr) = claim.server.parse::<std::net::SocketAddr>() else { return false };
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(400)).is_ok()
 }
 
-/// Whether the system proxy is still the one Kova set (`host_port`). Another program
-/// may have changed it while Kova runs.
-pub fn is_ours(host_port: &str) -> bool {
-    imp::get().is_ok_and(|now| now.enabled && now.server == host_port)
+/// Whether a claim for this listener still matches the system proxy.
+pub fn is_ours(marker: &Path, host_port: &str) -> Result<bool, Error> {
+    let Some(m) = Marker::read(marker)? else { return Ok(false) };
+    Ok(m.matching_claim(&imp::get()?).is_some_and(|claim| claim.server == host_port))
 }
 
 /// Call at startup: undo a proxy left behind by a crash.
 pub fn recover(marker: &Path) -> Result<bool, Error> {
-    if !marker.exists() {
-        return Ok(false);
-    }
-    disable(marker)?;
-    Ok(true)
+    restore(marker, cfg!(windows), read_backend, imp::set, forget)
 }
 
 pub fn current() -> Result<ProxyState, Error> {
@@ -201,10 +600,11 @@ pub fn current() -> Result<ProxyState, Error> {
 
 #[cfg(windows)]
 mod imp {
-    use super::ProxyState;
+    use super::{ProxyState, WINDOWS_VALUES, WindowsValue};
     use crate::Error;
     use winreg::RegKey;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    use winreg::types::FromRegValue;
 
     const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     const RUN_ONCE: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
@@ -228,21 +628,32 @@ mod imp {
         }
     }
 
+    fn value<T: FromRegValue + Default>(key: &RegKey, name: &str) -> std::io::Result<T> {
+        match key.get_value(name) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+            result => result,
+        }
+    }
+
     pub fn get() -> Result<ProxyState, Error> {
         let k = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(KEY, KEY_READ)?;
         Ok(ProxyState {
-            enabled: k.get_value::<u32, _>("ProxyEnable").unwrap_or(0) == 1,
-            server: k.get_value("ProxyServer").unwrap_or_default(),
-            bypass: k.get_value("ProxyOverride").unwrap_or_default(),
+            enabled: value::<u32>(&k, "ProxyEnable")? == 1,
+            server: value(&k, "ProxyServer")?,
+            bypass: value(&k, "ProxyOverride")?,
             saved: Vec::new(),
         })
     }
 
     pub fn set(s: &ProxyState) -> Result<(), Error> {
         let k = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(KEY, KEY_READ | KEY_WRITE)?;
-        k.set_value("ProxyEnable", &(s.enabled as u32))?;
-        k.set_value("ProxyServer", &s.server)?;
-        k.set_value("ProxyOverride", &s.bypass)?;
+        for value in WINDOWS_VALUES {
+            match value {
+                WindowsValue::Server => k.set_value("ProxyServer", &s.server)?,
+                WindowsValue::Bypass => k.set_value("ProxyOverride", &s.bypass)?,
+                WindowsValue::Enabled => k.set_value("ProxyEnable", &(s.enabled as u32))?,
+            }
+        }
         // Tell running WinINet clients (Edge, Chrome, most apps) to re-read the settings.
         unsafe {
             use windows_sys::Win32::Networking::WinInet::{INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW};
@@ -259,64 +670,66 @@ mod imp {
     use crate::Error;
     use std::process::Command;
 
-    fn services() -> Vec<String> {
-        let out = Command::new("networksetup").arg("-listallnetworkservices").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-        out.lines().skip(1).filter(|l| !l.starts_with('*')).map(String::from).collect()
-    }
-
-    fn run(args: &[&str]) {
-        let _ = Command::new("networksetup").args(args).status();
-    }
-
-    fn read(args: &[&str]) -> String {
-        Command::new("networksetup").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
-    }
-
-    /// The first service's web proxy (what `disable` compares with Kova's), and every
-    /// service's settings to restore them one by one.
-    pub fn get() -> Result<ProxyState, Error> {
-        let services = services();
-        let mut saved = Vec::new();
-        for svc in &services {
-            for (kind, get, _, _) in native::MAC {
-                let (on, host, port) = native::mac_proxy(&read(&[get, svc]));
-                saved.push(vec!["mac".into(), svc.clone(), kind.to_string(), if on { "Yes" } else { "No" }.into(), host, port]);
-            }
-            let mut bypass = vec!["mac".to_string(), svc.clone(), "bypass".into()];
-            bypass.extend(native::mac_bypass(&read(&["-getproxybypassdomains", svc])));
-            saved.push(bypass);
+    fn read(args: &[&str]) -> Result<String, Error> {
+        let out = Command::new("networksetup").args(args).output()?;
+        if !out.status.success() {
+            return Err(Error::Other(format!("networksetup {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim())));
         }
-        let Some(svc) = services.first() else { return Ok(ProxyState::default()) };
-        let (enabled, host, port) = native::mac_proxy(&read(&["-getwebproxy", svc]));
-        Ok(ProxyState { enabled, server: format!("{host}:{port}"), bypass: String::new(), saved })
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn services() -> Result<Vec<String>, Error> {
+        let out = read(&["-listallnetworkservices"])?;
+        Ok(out.lines().skip(1).filter(|l| !l.starts_with('*')).map(String::from).collect())
+    }
+
+    fn read_entry(entry: &[String]) -> Result<Vec<String>, Error> {
+        let Some(args) = native::mac_read_args(entry) else { return Err(Error::Other("invalid macOS proxy setting".into())) };
+        let output = read(&args)?;
+        let mut entry = entry[..3].to_vec();
+        if entry[2] == "bypass" {
+            entry.extend(native::mac_bypass(&output));
+        } else {
+            let (on, host, port) = native::mac_proxy(&output);
+            if port.is_empty() || !output.lines().any(|line| line.starts_with("Enabled:")) {
+                return Err(Error::Other(format!("could not read the {} proxy for {}", entry[2], entry[1])));
+            }
+            entry.extend([if on { "Yes" } else { "No" }.into(), host, port]);
+        }
+        Ok(entry)
+    }
+
+    /// Snapshot enabled network services when applying the proxy.
+    pub fn get() -> Result<ProxyState, Error> {
+        let mut state = ProxyState::default();
+        for svc in services()? {
+            for kind in native::MAC.iter().map(|row| row.0).chain(["bypass"]) {
+                let entry = read_entry(&["mac".into(), svc.clone(), kind.into()])?;
+                if state.saved.is_empty() {
+                    state.enabled = entry[3] == "Yes";
+                    state.server = format!("{}:{}", entry[4], entry[5]);
+                }
+                state.saved.push(entry);
+            }
+        }
+        Ok(state)
+    }
+
+    /// Query the saved names directly so disabling a network service does not hide its
+    /// proxy settings. Missing entries remain unresolved in the recovery marker.
+    pub fn get_saved(saved: &[Vec<String>]) -> Result<ProxyState, Error> {
+        let saved = saved.iter().filter_map(|entry| read_entry(entry).ok()).collect();
+        Ok(ProxyState { saved, ..Default::default() })
     }
 
     pub fn set(s: &ProxyState) -> Result<(), Error> {
-        if !s.saved.is_empty() {
-            for cmd in native::mac_restore(&s.saved) {
-                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
-                run(&args);
-            }
-            return Ok(());
-        }
-        let (host, port) = s.server.rsplit_once(':').unwrap_or((&s.server, "0"));
-        let bypass: Vec<&str> = s.bypass.split(';').filter(|b| !b.is_empty() && *b != "<local>").collect();
-        for svc in services() {
-            if s.enabled {
-                run(&["-setwebproxy", &svc, host, port]);
-                run(&["-setsecurewebproxy", &svc, host, port]);
-                run(&["-setsocksfirewallproxy", &svc, host, port]);
-                let mut args = vec!["-setproxybypassdomains", svc.as_str()];
-                args.extend(bypass.iter().copied());
-                run(&args);
-            } else {
-                run(&["-setwebproxystate", &svc, "off"]);
-                run(&["-setsecurewebproxystate", &svc, "off"]);
-                run(&["-setsocksfirewallproxystate", &svc, "off"]);
-            }
+        for cmd in native::mac_restore(&s.saved) {
+            let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            read(&args)?;
         }
         Ok(())
     }
+
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -332,10 +745,6 @@ mod imp {
         Command::new("gsettings").args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     }
 
-    fn gs(args: &[&str]) -> Option<String> {
-        gs_raw(args).map(|v| v.trim_matches('\'').to_string())
-    }
-
     fn kde_read(key: &str) -> Option<String> {
         ["kreadconfig6", "kreadconfig5"].iter().find_map(|tool| {
             Command::new(tool)
@@ -347,41 +756,54 @@ mod imp {
         })
     }
 
-    /// KDE's setting, as `set` writes it: `ProxyType` 1 and `httpProxy` "http://host port".
-    fn kde() -> Option<ProxyState> {
-        let kind = kde_read("ProxyType")?;
-        let http = kde_read("httpProxy").unwrap_or_default();
-        let (host, port) = http.trim_start_matches("http://").split_once(' ').unwrap_or((http.as_str(), ""));
-        Some(ProxyState { enabled: kind == "1", server: format!("{host}:{}", port.trim()), ..Default::default() })
+    fn read_entry(entry: &[String]) -> Option<Vec<String>> {
+        let value = match entry {
+            [os, schema, key, _] if os == "gnome" => gs_raw(&["get", schema, key])?,
+            [os, key, _] if os == "kde" => kde_read(key)?,
+            _ => return None,
+        };
+        let mut entry = entry.to_vec();
+        *entry.last_mut()? = value;
+        Some(entry)
     }
 
-    /// Both desktops' settings as they are, to put back exactly: an automatic or script
-    /// setup included, which `enabled` alone would turn into "none".
-    fn snapshot() -> Vec<Vec<String>> {
-        let mut saved = Vec::new();
-        for (schema, key) in native::GNOME {
-            if let Some(v) = gs_raw(&["get", schema, key]) {
-                saved.push(vec!["gnome".into(), schema.to_string(), key.to_string(), v]);
-            }
-        }
-        if kde_read("ProxyType").is_some() {
-            for key in native::KDE {
-                saved.push(vec!["kde".into(), key.to_string(), kde_read(key).unwrap_or_default()]);
-            }
-        }
-        saved
+    pub fn get_saved(saved: &[Vec<String>]) -> Result<ProxyState, Error> {
+        let saved = saved.iter().filter_map(|entry| read_entry(entry)).collect();
+        Ok(ProxyState { saved, ..Default::default() })
     }
 
     pub fn get() -> Result<ProxyState, Error> {
-        let saved = snapshot();
-        // Without GNOME's settings (a plain KDE desktop) the state is KDE's; reading
-        // nothing there would look like "off", and disconnecting would never undo Kova's.
-        let Some(mode) = gs(&["get", "org.gnome.system.proxy", "mode"]) else {
-            return Ok(ProxyState { saved, ..kde().unwrap_or_default() });
+        let gnome: Vec<_> = native::GNOME.iter().map(|(schema, key)| vec!["gnome".into(), (*schema).into(), (*key).into(), String::new()]).collect();
+        let kde: Vec<_> = native::KDE.iter().map(|key| vec!["kde".into(), (*key).into(), String::new()]).collect();
+        let mut saved = Vec::new();
+        for desktop in [gnome, kde] {
+            let settings: Vec<_> = desktop.iter().filter_map(|entry| read_entry(entry)).collect();
+            if !settings.is_empty() && settings.len() != desktop.len() {
+                return Err(Error::Other(format!("could not read all {} proxy settings", desktop[0][0])));
+            }
+            saved.extend(settings);
+        }
+
+        let gnome = |schema: &str, key: &str| saved.iter().find_map(|entry| match entry.as_slice() {
+            [os, group, name, value] if os == "gnome" && group == schema && name == key => Some(value.trim_matches('\'')),
+            _ => None,
+        });
+        let kde = |key: &str| saved.iter().find_map(|entry| match entry.as_slice() {
+            [os, name, value] if os == "kde" && name == key => Some(value.as_str()),
+            _ => None,
+        });
+        let (enabled, server) = if let Some(mode) = gnome("org.gnome.system.proxy", "mode") {
+            let host = gnome("org.gnome.system.proxy.http", "host").unwrap_or_default();
+            let port = gnome("org.gnome.system.proxy.http", "port").unwrap_or_default();
+            (mode == "manual", format!("{host}:{port}"))
+        } else if let Some(kind) = kde("ProxyType") {
+            let http = kde("httpProxy").unwrap_or_default().trim_start_matches("http://");
+            let (host, port) = http.split_once(' ').unwrap_or((http, ""));
+            (kind == "1", format!("{host}:{}", port.trim()))
+        } else {
+            (false, String::new())
         };
-        let host = gs(&["get", "org.gnome.system.proxy.http", "host"]).unwrap_or_default();
-        let port = gs(&["get", "org.gnome.system.proxy.http", "port"]).unwrap_or_default();
-        Ok(ProxyState { enabled: mode == "manual", server: format!("{host}:{port}"), bypass: String::new(), saved })
+        Ok(ProxyState { enabled, server, saved, ..Default::default() })
     }
 
     fn kde_write(key: &str, value: &str) -> bool {
@@ -391,51 +813,29 @@ mod imp {
     }
 
     pub fn set(s: &ProxyState) -> Result<(), Error> {
-        if !s.saved.is_empty() {
-            for cmd in native::gnome_restore(&s.saved) {
-                let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
-                gs_raw(&args);
-            }
-            for (key, value) in native::kde_restore(&s.saved) {
-                kde_write(&key, &value);
-            }
-            return Ok(());
-        }
-        let (host, port) = s.server.rsplit_once(':').unwrap_or((&s.server, "0"));
-        if s.enabled {
-            for scheme in ["http", "https", "socks"] {
-                let schema = format!("org.gnome.system.proxy.{scheme}");
-                gs(&["set", &schema, "host", host]);
-                gs(&["set", &schema, "port", port]);
-            }
-            let ignore: Vec<String> = s.bypass.split(';').filter(|b| !b.is_empty() && *b != "<local>").map(|b| format!("'{b}'")).collect();
-            gs(&["set", "org.gnome.system.proxy", "ignore-hosts", &format!("[{}]", ignore.join(", "))]);
-            gs(&["set", "org.gnome.system.proxy", "mode", "manual"]);
-        } else {
-            gs(&["set", "org.gnome.system.proxy", "mode", "none"]);
-        }
-        for tool in ["kwriteconfig6", "kwriteconfig5"] {
-            let ok = Command::new(tool)
-                .args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", if s.enabled { "1" } else { "0" }])
-                .status()
-                .is_ok_and(|st| st.success());
-            if ok {
-                if s.enabled {
-                    for key in ["httpProxy", "httpsProxy", "socksProxy"] {
-                        let _ = Command::new(tool).args(["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, &format!("http://{host} {port}")]).status();
-                    }
-                }
-                break;
+        let mut failed = None;
+        for cmd in native::gnome_restore(&s.saved) {
+            let args: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            if gs_raw(&args).is_none() {
+                failed = Some(format!("could not write the GNOME proxy setting {} {}", args[1], args[2]));
             }
         }
-        Ok(())
+        for (key, value) in native::kde_restore(&s.saved) {
+            if !kde_write(&key, &value) {
+                failed = Some(format!("could not write the KDE proxy setting {key}"));
+            }
+        }
+        failed.map_or(Ok(()), |message| Err(Error::Other(message)))
     }
+
 }
 
 #[cfg(test)]
 mod tests {
     use super::native::*;
     use super::*;
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
@@ -495,22 +895,352 @@ mod tests {
         assert_eq!(KDE.last(), Some(&"ProxyType"));
     }
 
+    const ADDRESS: &str = "127.0.0.1:7890";
+
+    fn proxy(bypass: &str) -> ProxyState {
+        ProxyState { enabled: true, server: ADDRESS.into(), bypass: bypass.into(), saved: Vec::new() }
+    }
+
+    fn marker_for(previous: ProxyState, bypass: &str) -> Marker {
+        Marker {
+            previous,
+            claim: Claim { server: ADDRESS.into(), bypass: Some(bypass.into()) },
+            replacing: None,
+            windows_write: None,
+            linux_attempted: None,
+            mac_restoring: Vec::new(),
+        }
+    }
+
     #[test]
-    fn kovas_own_address_is_never_given_back() {
-        let ours = "127.0.0.1:7890";
-        let saved = ProxyState { enabled: true, server: ours.into(), bypass: "localhost".into(), saved: Vec::new() };
-        let back = not_ours(saved, ours);
-        assert!(!back.enabled);
-        assert_eq!(back.bypass, "localhost");
-        let other = ProxyState { enabled: true, server: "10.0.0.1:3128".into(), ..Default::default() };
-        assert_eq!(not_ours(other.clone(), ours), other);
+    fn no_valid_claim_means_no_proxy_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        for file in [None, Some(b"invalid marker")] {
+            if let Some(bytes) = file {
+                std::fs::write(&marker, bytes).unwrap();
+            }
+            assert!(!restore(&marker, false, |_| panic!("read proxy"), |_| panic!("set proxy"), |_| panic!("remove marker")).unwrap());
+        }
+    }
+
+    #[test]
+    fn restore_preserves_a_previous_proxy_at_the_same_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        let previous = proxy("previous bypass");
+        marker_for(previous.clone(), "kova bypass").write(&marker).unwrap();
+        let os = RefCell::new(FakeWindows::new(proxy("kova bypass")));
+        assert!(recover_windows(&marker, &os).unwrap());
+        assert_eq!(os.borrow().state, previous);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn another_proxys_settings_at_the_same_address_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        marker_for(ProxyState::default(), "kova bypass").write(&marker).unwrap();
+        assert!(!restore(&marker, true, |_| Ok(proxy("external bypass")), |_| panic!("set proxy"), remove_marker).unwrap());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn an_interrupted_reconfiguration_can_restore_the_previous_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        let mut m = marker_for(ProxyState::default(), "new bypass");
+        m.replacing = Some(Claim { server: ADDRESS.into(), bypass: Some("old bypass".into()) });
+        m.write(&marker).unwrap();
+        assert!(restore(&marker, false, |_| Ok(proxy("old bypass")), |state| { assert_eq!(state, &ProxyState::default()); Ok(()) }, remove_marker).unwrap());
+    }
+
+    struct FakeWindows {
+        state: ProxyState,
+        reads: usize,
+        fail_read: Option<usize>,
+        fail_writes: VecDeque<usize>,
+        writes: usize,
+    }
+
+    impl FakeWindows {
+        fn new(state: ProxyState) -> Self {
+            Self { state, reads: 0, fail_read: None, fail_writes: VecDeque::new(), writes: 0 }
+        }
+
+        fn get(&mut self) -> Result<ProxyState, Error> {
+            self.reads += 1;
+            if self.fail_read == Some(self.reads) {
+                return Err(Error::Other("interrupted read".into()));
+            }
+            Ok(self.state.clone())
+        }
+
+        fn set(&mut self, target: &ProxyState) -> Result<(), Error> {
+            self.writes += 1;
+            let fail_after = self.fail_writes.pop_front();
+            for (written, value) in WINDOWS_VALUES.into_iter().enumerate() {
+                if fail_after == Some(written) {
+                    return Err(Error::Other("interrupted write".into()));
+                }
+                value.copy(&mut self.state, target);
+            }
+            Ok(())
+        }
+    }
+
+    fn enable_windows(marker: &Path, os: &RefCell<FakeWindows>) -> Result<bool, Error> {
+        let claim = Claim { server: ADDRESS.into(), bypass: Some("kova bypass".into()) };
+        enable_with(marker, claim, true, |_| os.borrow_mut().get(), |state| os.borrow_mut().set(state), |_| {}, remove_marker)
+    }
+
+    fn recover_windows(marker: &Path, os: &RefCell<FakeWindows>) -> Result<bool, Error> {
+        restore(marker, true, |_| os.borrow_mut().get(), |state| os.borrow_mut().set(state), remove_marker)
+    }
+
+    fn prior_windows_proxy() -> ProxyState {
+        ProxyState { enabled: false, server: "corp.example:3128".into(), bypass: "old bypass".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn windows_failed_apply_rolls_back_each_partial_write() {
+        for prefix in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("proxy.json");
+            let previous = prior_windows_proxy();
+            let os = RefCell::new(FakeWindows::new(previous.clone()));
+            os.borrow_mut().fail_writes.push_back(prefix);
+            assert!(enable_windows(&marker, &os).is_err());
+            assert_eq!(os.borrow().state, previous);
+            assert_eq!(os.borrow().writes, 2);
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn windows_recovery_resumes_an_interrupted_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        let previous = prior_windows_proxy();
+        let os = RefCell::new(FakeWindows::new(previous.clone()));
+        os.borrow_mut().fail_writes.extend([2, 1]);
+        assert!(enable_windows(&marker, &os).is_err());
+        assert_eq!(os.borrow().state, ProxyState { bypass: "kova bypass".into(), ..previous.clone() });
+        assert!(marker.exists());
+        assert!(recover_windows(&marker, &os).unwrap());
+        assert_eq!(os.borrow().state, previous);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn windows_recovery_retries_after_a_failed_read() {
+        for read in [2, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("proxy.json");
+            let previous = prior_windows_proxy();
+            let os = RefCell::new(FakeWindows::new(previous.clone()));
+            {
+                let mut os = os.borrow_mut();
+                os.fail_writes.push_back(2);
+                os.fail_read = Some(read);
+            }
+            assert!(enable_windows(&marker, &os).is_err());
+            assert!(marker.exists());
+            assert_eq!(recover_windows(&marker, &os).unwrap(), read == 2);
+            assert_eq!(os.borrow().state, previous);
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn windows_pending_write_does_not_claim_an_external_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        let previous = prior_windows_proxy();
+        let mut m = marker_for(previous.clone(), "kova bypass");
+        m.windows_write = Some(WindowsWrite { from: previous.clone(), to: proxy("kova bypass") });
+        m.write(&marker).unwrap();
+        let external = ProxyState { server: ADDRESS.into(), bypass: "external bypass".into(), ..previous };
+        let os = RefCell::new(FakeWindows::new(external.clone()));
+        assert!(!recover_windows(&marker, &os).unwrap());
+        assert_eq!(os.borrow().state, external);
+        assert_eq!(os.borrow().writes, 0);
+    }
+
+    #[test]
+    fn mac_recovery_restores_individual_routes_and_preserves_external_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        let old_web = v(&["mac", "Wi-Fi", "web", "No", "", "0"]);
+        let old_secure = v(&["mac", "Wi-Fi", "secure", "Yes", "corp.example", "3128"]);
+        let old_socks = v(&["mac", "Wi-Fi", "socks", "No", "", "0"]);
+        let old_bypass = v(&["mac", "Wi-Fi", "bypass", "corp.example"]);
+        let old_ethernet_web = v(&["mac", "USB LAN", "web", "No", "", "0"]);
+        let previous = ProxyState {
+            saved: vec![old_web, old_secure.clone(), old_socks.clone(), old_bypass, old_ethernet_web.clone()],
+            ..Default::default()
+        };
+        marker_for(previous, "localhost").write(&marker).unwrap();
+        let web = v(&["mac", "Wi-Fi", "web", "Yes", "external.example", "8080"]);
+        let bypass = v(&["mac", "Wi-Fi", "bypass", "external.example"]);
+        let new_service = v(&["mac", "Ethernet", "web", "Yes", "127.0.0.1", "7890"]);
+        let now = ProxyState {
+            enabled: true,
+            server: "external.example:8080".into(),
+            saved: vec![
+                web.clone(),
+                v(&["mac", "Wi-Fi", "secure", "Yes", "127.0.0.1", "7890"]),
+                v(&["mac", "Wi-Fi", "socks", "Yes", "127.0.0.1", "7890"]),
+                bypass.clone(),
+                v(&["mac", "USB LAN", "web", "Yes", "127.0.0.1", "7890"]),
+                new_service.clone(),
+            ],
+            ..Default::default()
+        };
+        let os = RefCell::new(now);
+        assert!(restore(&marker, false, |_| Ok(os.borrow().clone()), |target| {
+            let mut os = os.borrow_mut();
+            for entry in &target.saved {
+                let current = os.saved.iter_mut().find(|current| current.get(..3) == entry.get(..3)).unwrap();
+                current.clone_from(entry);
+            }
+            Ok(())
+        }, remove_marker).unwrap());
+        assert_eq!(os.into_inner().saved, [web, old_secure, old_socks, bypass, old_ethernet_web, new_service]);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn mac_recovery_resumes_after_restoring_a_disabled_routes_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        let previous = v(&["mac", "Wi-Fi", "secure", "No", "corp.example", "3128"]);
+        marker_for(ProxyState { saved: vec![previous.clone()], ..Default::default() }, "localhost").write(&marker).unwrap();
+        let os = RefCell::new(ProxyState {
+            saved: vec![v(&["mac", "Wi-Fi", "secure", "Yes", "127.0.0.1", "7890"])],
+            ..Default::default()
+        });
+        assert!(restore(&marker, false, |_| Ok(os.borrow().clone()), |target| {
+            let mut os = os.borrow_mut();
+            os.saved.clone_from(&target.saved);
+            os.saved[0][3] = "Yes".into();
+            Err(Error::Other("interrupted before disabling the route".into()))
+        }, remove_marker).is_err());
+        assert!(marker.exists());
+        assert!(restore(&marker, false, |_| Ok(os.borrow().clone()), |target| {
+            os.borrow_mut().saved.clone_from(&target.saved);
+            Ok(())
+        }, remove_marker).unwrap());
+        assert_eq!(os.into_inner().saved, [previous]);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn linux_partial_apply_can_resume_without_overwriting_external_settings() {
+        for (previous, external, mode) in [
+            (
+                vec![
+                    v(&["gnome", "org.gnome.system.proxy.http", "host", "'corp.example'"]),
+                    v(&["gnome", "org.gnome.system.proxy.https", "port", "3128"]),
+                    v(&["gnome", "org.gnome.system.proxy", "mode", "'auto'"]),
+                ],
+                v(&["gnome", "org.gnome.system.proxy.https", "port", "8080"]),
+                v(&["gnome", "org.gnome.system.proxy", "mode", "'manual'"]),
+            ),
+            (
+                vec![
+                    v(&["kde", "httpProxy", "http://corp.example 3128"]),
+                    v(&["kde", "httpsProxy", "http://corp.example 3128"]),
+                    v(&["kde", "ProxyType", "2"]),
+                ],
+                v(&["kde", "httpsProxy", "http://external.example 8080"]),
+                v(&["kde", "ProxyType", "1"]),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("proxy.json");
+            let os = RefCell::new(ProxyState { saved: previous.clone(), ..Default::default() });
+            let claim = Claim { server: ADDRESS.into(), bypass: Some("localhost".into()) };
+            assert!(enable_with(&marker, claim, false, |requested| {
+                let mut state = os.borrow().clone();
+                if !requested.is_empty() {
+                    // The first key is temporarily unreadable during rollback.
+                    state.saved.remove(0);
+                }
+                Ok(state)
+            }, |target| {
+                let entry = &target.saved[0];
+                let mut os = os.borrow_mut();
+                if same_setting(entry, &previous[0]) {
+                    os.saved[0].clone_from(entry);
+                    return Ok(());
+                }
+                assert!(same_setting(entry, &previous[1]));
+                os.saved[1].clone_from(&external);
+                os.saved[2].clone_from(&mode);
+                Err(Error::Other("interrupted write".into()))
+            }, |_| {}, remove_marker).is_err());
+            assert!(marker.exists());
+            assert_eq!(Marker::read(&marker).unwrap().unwrap().linux_attempted.unwrap().len(), 2);
+
+            assert!(restore(&marker, false, |_| Ok(os.borrow().clone()), |target| {
+                assert_eq!(target.saved, [previous[0].clone()]);
+                os.borrow_mut().saved[0].clone_from(&target.saved[0]);
+                Ok(())
+            }, remove_marker).unwrap());
+            assert_eq!(os.into_inner().saved, [previous[0].clone(), external, mode]);
+            assert!(!marker.exists());
+        }
+    }
+
+    #[test]
+    fn mac_recovery_queries_disabled_services_and_keeps_unreadable_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("proxy.json");
+        let disabled_web = v(&["mac", "USB LAN", "web", "No", "", "0"]);
+        let unreadable_socks = v(&["mac", "Wi-Fi", "socks", "No", "", "0"]);
+        let previous = ProxyState { saved: vec![disabled_web.clone(), unreadable_socks.clone()], ..Default::default() };
+        marker_for(previous, "localhost").write(&marker).unwrap();
+
+        assert!(restore(&marker, false, |requested| {
+            assert_eq!(requested, [disabled_web.clone(), unreadable_socks.clone()]);
+            assert_eq!(mac_read_args(&requested[0]), Some(["-getwebproxy", "USB LAN"]));
+            // USB LAN is absent from the active services but readable by its saved name.
+            Ok(ProxyState { saved: vec![v(&["mac", "USB LAN", "web", "Yes", "127.0.0.1", "7890"])], ..Default::default() })
+        }, |target| {
+            assert_eq!(mac_restore(&target.saved), [v(&["-setwebproxystate", "USB LAN", "off"])]);
+            Ok(())
+        }, remove_marker).is_err());
+        assert!(marker.exists());
+
+        assert!(restore(&marker, false, |requested| {
+            assert_eq!(requested, std::slice::from_ref(&unreadable_socks));
+            Ok(ProxyState { saved: vec![v(&["mac", "Wi-Fi", "socks", "Yes", "127.0.0.1", "7890"])], ..Default::default() })
+        }, |target| {
+            assert_eq!(mac_restore(&target.saved), [v(&["-setsocksfirewallproxystate", "Wi-Fi", "off"])]);
+            Ok(())
+        }, remove_marker).unwrap());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_changed_native_proxy_route_breaks_the_claim() {
+        for (before, after) in [
+            (v(&["mac", "Wi-Fi", "secure", "Yes", "127.0.0.1", "7890"]), v(&["mac", "Wi-Fi", "secure", "No", "127.0.0.1", "7890"])),
+            (v(&["gnome", "org.gnome.system.proxy.socks", "port", "7890"]), v(&["gnome", "org.gnome.system.proxy.socks", "port", "8080"])),
+            (v(&["kde", "httpsProxy", "http://127.0.0.1 7890"]), v(&["kde", "httpsProxy", "http://127.0.0.1 8080"])),
+        ] {
+            assert!(matches(&[before], ADDRESS, ""));
+            assert!(!matches(&[after], ADDRESS, ""));
+        }
     }
 
     #[test]
     fn markers_from_before_keep_working() {
         // A marker written by an earlier Kova has no saved settings.
-        let old: ProxyState = serde_json::from_str(r#"{"enabled":false,"server":":","bypass":""}"#).unwrap();
-        assert!(old.saved.is_empty());
+        let old: Marker = serde_json::from_str(r#"{"previous":{"enabled":false,"server":":","bypass":""},"ours":"127.0.0.1:7890"}"#).unwrap();
+        assert!(old.previous.saved.is_empty());
+        assert!(old.matching_claim(&proxy("unspecified bypass")).is_some());
         let text = serde_json::to_string(&ProxyState::default()).unwrap();
         assert!(!text.contains("saved"), "nothing extra where there is nothing saved: {text}");
     }

@@ -1,15 +1,15 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use kova_core::CoreKind;
+use kova_core::{CoreKind, gen_mihomo};
 use kova_engine::process::CoreProcess;
-use kova_engine::service::{PIPE_NAME, PROTOCOL_VERSION, Request, Response};
+use kova_engine::service::{PIPE_CLIENT_ACCESS, PIPE_NAME, PROTOCOL_VERSION, Request, Response};
 use kova_engine::{cores, geodata};
 
-use crate::{EXIT_COPY, EXIT_NO_ADMIN, EXIT_REGISTER, EXIT_REMOVE, EXIT_START, Failure, gate};
+use crate::{EXIT_COPY, EXIT_NO_ADMIN, EXIT_REGISTER, EXIT_REMOVE, EXIT_START, EXIT_UNSAFE_PATH, Failure, gate, protected_path};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::Mutex;
@@ -101,6 +101,23 @@ struct Service {
     logs: Arc<StdMutex<Logs>>,
 }
 
+/// Validate every attachment before the service creates or updates a run.
+fn prepare_provider_files(files: &[(String, String)]) -> Result<Vec<(&str, String)>, String> {
+    let mut seen = HashSet::new();
+    files.iter()
+        .map(|(name, text)| {
+            if !gen_mihomo::is_provider_file(name) {
+                return Err(format!("the Kova service does not keep a file called {name}"));
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(format!("the Kova service received {name} twice"));
+            }
+            let text = gen_mihomo::sanitize_provider_for_service(text).map_err(|e| format!("invalid provider {name}: {e}"))?;
+            Ok((name.as_str(), text))
+        })
+        .collect()
+}
+
 impl Service {
     fn cores_dir(&self) -> PathBuf {
         self.home.join("cores")
@@ -187,12 +204,8 @@ impl Service {
     }
 
     async fn start(&self, config: &str, source: &kova_core::options::GeoSource, owner_pid: u32, files: &[(String, String)], seen: u64) -> Result<(), String> {
-        // Only the providers' lists, under the names Kova gives them: nothing the app
-        // sends may be written anywhere else with the service's rights.
-        if let Some((name, _)) = files.iter().find(|(name, _)| !kova_core::gen_mihomo::is_provider_file(name)) {
-            return Err(format!("the Kova service does not keep a file called {name}"));
-        }
-        let config = kova_core::gen_mihomo::sanitize_for_service(config).map_err(|e| e.to_string())?;
+        let files = prepare_provider_files(files)?;
+        let config = gen_mihomo::sanitize_for_service(config).map_err(|e| e.to_string())?;
         // Mihomo's controller gets a port and a secret of the service's own; Kova's are
         // answered by the gate, which passes on only what Kova needs (see `gate`).
         let inner_secret = kova_engine::service::random_secret();
@@ -200,7 +213,7 @@ impl Service {
         // a moment ago, and Windows may hand that very one out here.
         let free = || std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| Ok((l.local_addr()?.port(), l))).map_err(|e| format!("no free port for Mihomo's controller: {e}"));
         let ((first, held), (second, also_held)) = (free()?, free()?);
-        let moved = |port| kova_core::gen_mihomo::move_controller(&config, port, &inner_secret).map_err(|e| e.to_string());
+        let moved = |port| gen_mihomo::move_controller(&config, port, &inner_secret).map_err(|e| e.to_string());
         let (inner_port, (config, asked)) = match moved(first)? {
             (_, asked) if asked.port == first => (second, moved(second)?),
             done => (first, done),
@@ -240,7 +253,11 @@ impl Service {
         drop(geo);
         // This run's lists only: one left from another profile is never read again.
         let providers = run.join("providers");
-        let _ = std::fs::remove_dir_all(&providers);
+        match std::fs::remove_dir_all(&providers) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not clear the provider files: {e}")),
+        }
         if !files.is_empty() {
             std::fs::create_dir_all(&providers).map_err(|e| e.to_string())?;
         }
@@ -372,8 +389,14 @@ fn push_log(logs: &StdMutex<Logs>, line: &str) {
 }
 
 /// A pipe instance only SYSTEM, administrators and interactively logged-on users may open.
-fn create_pipe(name: &str, first: bool) -> std::io::Result<NamedPipeServer> {
-    let sddl: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)\0".encode_utf16().collect();
+fn create_pipe(name: &str, first: bool, installed: bool) -> std::io::Result<NamedPipeServer> {
+    let client = if installed { format!("{PIPE_CLIENT_ACCESS:#x}") } else { "GRGW".into() };
+    let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{client};;;IU)");
+    create_pipe_with(name, first, &sddl)
+}
+
+fn create_pipe_with(name: &str, first: bool, sddl: &str) -> std::io::Result<NamedPipeServer> {
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } == 0 {
         return Err(std::io::Error::last_os_error());
@@ -386,28 +409,28 @@ fn create_pipe(name: &str, first: bool) -> std::io::Result<NamedPipeServer> {
     pipe
 }
 
-/// The programs that may use the service: the Kova that installed it. Kept in the
-/// service's folder, which only administrators can change.
+/// The installed service accepts only a verified enrollment. The original text
+/// list remains available to private console instances.
+const ENROLLMENT: &str = "clients-v2.txt";
 const CLIENTS: &str = "clients.txt";
 
-/// Whether the program at the other end of `pipe` may use the service. The pipe's
-/// security lets in any signed-in user; this narrows it to Kova itself, so another
-/// program can't have Mihomo run with system rights. The installed service refuses
-/// everyone when the list is missing or unreadable: installing always writes it, so
-/// its absence means something is wrong, not that anyone may come in. Only a service
-/// run from a console in a folder of its own (development and tests, without system
-/// rights) lets in anyone the pipe does.
-fn allowed_client(home: &Path, pipe: &NamedPipeServer) -> bool {
-    let list = std::fs::read_to_string(home.join(CLIENTS)).ok();
-    allowed(list.as_deref(), client_image(pipe).as_deref(), home == service_home())
+fn enrolled_client(home: &Path, image: &Path) -> bool {
+    let enrollment = home.join(ENROLLMENT);
+    if protected_path::file(&enrollment).is_err() {
+        return false;
+    }
+    std::fs::read_to_string(enrollment).is_ok_and(|allowed| {
+        protected_path::file(image).is_ok_and(|identity| identity == allowed)
+    })
 }
 
-/// [`allowed_client`]'s decision: `list` is the list's text if there is one, `image`
-/// the caller's program, `installed` whether this is the installed service.
-fn allowed(list: Option<&str>, image: Option<&str>, installed: bool) -> bool {
-    let Some(list) = list else { return !installed };
-    let Some(image) = image else { return false };
-    list.lines().map(str::trim).any(|l| !l.is_empty() && same_path(l, image))
+fn allowed_client(home: &Path, pid: Option<u32>) -> bool {
+    let image = pid.and_then(client_image);
+    if home == service_home() {
+        return image.is_some_and(|image| enrolled_client(home, Path::new(&image)));
+    }
+    let Ok(list) = std::fs::read_to_string(home.join(CLIENTS)) else { return true };
+    image.is_some_and(|image| list.lines().map(str::trim).any(|line| !line.is_empty() && same_path(line, &image.to_string_lossy())))
 }
 
 fn same_path(a: &str, b: &str) -> bool {
@@ -415,16 +438,18 @@ fn same_path(a: &str, b: &str) -> bool {
     plain(a) == plain(b)
 }
 
-/// The full path of the program at the other end of `pipe`.
-fn client_image(pipe: &NamedPipeServer) -> Option<String> {
+fn client_pid(pipe: &NamedPipeServer) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
-    use windows_sys::Win32::System::Threading::{PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
     let mut pid = 0u32;
     // SAFETY: a live pipe handle and a u32 to write to.
-    if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) } == 0 {
-        return None;
-    }
+    (unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) } != 0).then_some(pid)
+}
+
+/// The full path of the program at the other end of the pipe.
+fn client_image(pid: u32) -> Option<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Threading::{PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
     // SAFETY: plain calls on a process handle closed below; the buffer outlives them.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -435,13 +460,20 @@ fn client_image(pipe: &NamedPipeServer) -> Option<String> {
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0;
         CloseHandle(h);
-        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+        ok.then(|| OsString::from_wide(&buf[..len as usize]))
     }
 }
 
 async fn serve_connection(mut conn: NamedPipeServer, svc: Arc<Service>) {
-    if !allowed_client(&svc.home, &conn) {
-        let mut out = serde_json::to_string(&Response::err("Only Kova may use the Kova service")).expect("json");
+    let pid = client_pid(&conn);
+    let installed = svc.home == service_home();
+    if !allowed_client(&svc.home, pid) {
+        let message = if installed {
+            "The Kova service requires a verified Kova installation. Repair it in Settings, TUN mode."
+        } else {
+            "Only Kova may use the Kova service"
+        };
+        let mut out = serde_json::to_string(&Response::err(message)).expect("json");
         out.push('\n');
         let _ = conn.write_all(out.as_bytes()).await;
         svc.log("refused a program that is not Kova");
@@ -455,6 +487,10 @@ async fn serve_connection(mut conn: NamedPipeServer, svc: Arc<Service>) {
     let resp = match read {
         Err(_) | Ok(Ok(0)) | Ok(Err(_)) => return,
         Ok(Ok(_)) => match serde_json::from_str::<Request>(&line) {
+            Ok(Request::Start { owner_pid, .. }) if installed && pid != Some(owner_pid) => {
+                svc.log("refused a start that named another process as its owner");
+                Response::err("The Kova service only watches the app that asks it to start")
+            }
             Ok(req) => {
                 started = matches!(req, Request::Start { .. });
                 svc.handle(req).await
@@ -476,6 +512,7 @@ async fn serve_connection(mut conn: NamedPipeServer, svc: Arc<Service>) {
 /// Serve requests on `pipe` until `shutdown` resolves, then stop Mihomo.
 pub async fn serve(pipe: String, home: PathBuf, shutdown: impl std::future::Future<Output = ()>) -> std::io::Result<()> {
     let pipe = pipe.as_str();
+    let installed = home == service_home();
     std::fs::create_dir_all(&home)?;
     let svc = Arc::new(Service {
         home,
@@ -505,12 +542,12 @@ pub async fn serve(pipe: String, home: PathBuf, shutdown: impl std::future::Futu
 
     // Failing to create the very first instance means we can't serve at all. After that,
     // a single bad connection or a transient error must never stop the service.
-    let mut server = create_pipe(pipe, true)?;
+    let mut server = create_pipe(pipe, true, installed)?;
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             r = server.connect() => {
-                let next = next_instance(pipe).await;
+                let next = next_instance(pipe, installed).await;
                 let conn = std::mem::replace(&mut server, next);
                 match r {
                     Ok(()) => {
@@ -528,9 +565,9 @@ pub async fn serve(pipe: String, home: PathBuf, shutdown: impl std::future::Futu
 }
 
 /// A new pipe instance, retrying until Windows hands one out.
-async fn next_instance(pipe: &str) -> NamedPipeServer {
+async fn next_instance(pipe: &str, installed: bool) -> NamedPipeServer {
     loop {
-        match create_pipe(pipe, false) {
+        match create_pipe(pipe, false, installed) {
             Ok(p) => return p,
             Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
         }
@@ -601,13 +638,31 @@ fn wait_stopped(svc: &windows_service::service::Service) {
     }
 }
 
+fn unsafe_path(e: std::io::Error) -> Failure {
+    Failure(EXIT_UNSAFE_PATH, e.to_string())
+}
+
+fn current_installation() -> Result<(PathBuf, String), Failure> {
+    let exe = std::env::current_exe().map_err(unsafe_path)?;
+    let identity = protected_path::installation(&exe).map_err(unsafe_path)?;
+    Ok((exe, identity))
+}
+
 /// Copy this executable into the protected service folder, register the service and
 /// start it. Needs administrator rights; safe to run again to update.
 pub fn install() -> Result<(), Failure> {
+    let (me, enrollment) = current_installation()?;
     let home = service_home();
+    let parent = home.parent().ok_or_else(|| Failure(EXIT_UNSAFE_PATH, "missing service folder parent".into()))?;
+    protected_path::directory(parent).map_err(unsafe_path)?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)
         .map_err(|e| Failure(EXIT_NO_ADMIN, format!("administrator rights are needed ({e})")))?;
-    std::fs::create_dir_all(&home).map_err(|e| Failure(EXIT_COPY, format!("could not create {}: {e}", home.display())))?;
+    match std::fs::create_dir(&home) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(Failure(EXIT_COPY, format!("could not create {}: {e}", home.display()))),
+    }
+    protected_path::tree(&home).map_err(unsafe_path)?;
     let target = home.join("kova-service.exe");
     let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::CHANGE_CONFIG;
     let existing = manager.open_service(SERVICE_NAME, access).ok();
@@ -616,7 +671,12 @@ pub fn install() -> Result<(), Failure> {
         wait_stopped(svc);
     }
 
-    let me = std::env::current_exe().map_err(|e| Failure(EXIT_COPY, e.to_string()))?;
+    // Revoke legacy enrollments even if an older service executable is restored.
+    match std::fs::remove_file(home.join(CLIENTS)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Failure(EXIT_COPY, format!("could not clear the previous enrollment: {e}"))),
+    }
     if !same_file(&me, &target) {
         let mut copied = Err(String::new());
         for _ in 0..20 {
@@ -628,8 +688,10 @@ pub fn install() -> Result<(), Failure> {
         }
         copied.map_err(|e| Failure(EXIT_COPY, e))?;
     }
-    // Only the Kova that installs the service may use it (see `allowed_client`).
-    std::fs::write(home.join(CLIENTS), me.display().to_string()).map_err(|e| Failure(EXIT_COPY, format!("could not write {}: {e}", home.join(CLIENTS).display())))?;
+    protected_path::file(&target).map_err(unsafe_path)?;
+    let allowlist = home.join(ENROLLMENT);
+    std::fs::write(&allowlist, enrollment).map_err(|e| Failure(EXIT_COPY, format!("could not write {}: {e}", allowlist.display())))?;
+    protected_path::file(&allowlist).map_err(unsafe_path)?;
     // Mihomo and the routing data that came with the installer, so TUN works without
     // GitHub, which is blocked in some countries. Only from Kova's own folder under
     // Program Files, which ordinary programs can't change.
@@ -687,8 +749,10 @@ const FIREWALL_RULE: &str = "Kova TUN service";
 /// works without it.
 fn firewall(allow: bool) {
     use std::os::windows::process::CommandExt;
+    let Ok(system) = system_directory() else { return };
     let netsh = |args: &[String]| {
-        let mut c = std::process::Command::new("netsh");
+        let mut c = std::process::Command::new(system.join("netsh.exe"));
+        c.current_dir(&system);
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         for a in args {
             c.raw_arg(a);
@@ -710,21 +774,35 @@ fn firewall(allow: bool) {
 
 /// Stop and remove the service and its folder. Needs administrator rights.
 pub fn uninstall() -> Result<(), Failure> {
+    use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+
+    current_installation()?;
+    let home = service_home();
+    let parent = home.parent().ok_or_else(|| Failure(EXIT_UNSAFE_PATH, "missing service folder parent".into()))?;
+    protected_path::directory(parent).map_err(unsafe_path)?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(|e| Failure(EXIT_NO_ADMIN, e.to_string()))?;
-    if let Ok(svc) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE) {
-        let _ = svc.stop();
-        wait_stopped(&svc);
-        svc.delete().map_err(|e| Failure(EXIT_REMOVE, format!("could not remove the service: {e}")))?;
+    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE) {
+        Ok(svc) => {
+            let _ = svc.stop();
+            wait_stopped(&svc);
+            svc.delete().map_err(|e| Failure(EXIT_REMOVE, format!("could not remove the service: {e}")))?;
+        }
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => {}
+        Err(e) => return Err(Failure(EXIT_REMOVE, format!("could not open the service: {e}"))),
     }
     firewall(false);
-    let home = service_home();
-    for _ in 0..20 {
-        if std::fs::remove_dir_all(&home).is_ok() || !home.exists() {
-            break;
+    let mut attempts = 20;
+    loop {
+        match std::fs::remove_dir_all(&home) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if attempts == 1 => return Err(Failure(EXIT_REMOVE, format!("could not remove {}: {e}", home.display()))),
+            Err(_) => {
+                attempts -= 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
         }
-        std::thread::sleep(Duration::from_millis(250));
     }
-    Ok(())
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -741,6 +819,22 @@ pub fn query() -> Option<bool> {
     Some(svc.query_status().ok()?.current_state == ServiceState::Running)
 }
 
+fn system_directory() -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0; 261];
+    // SAFETY: the buffer is writable for the specified number of UTF-16 units.
+    let count = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if count == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if count >= buf.len() {
+        return Err(std::io::Error::other("the Windows system directory path is too long"));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&buf[..count])))
+}
+
 /// Run this executable with `arg` as administrator (shows the UAC prompt) and wait for
 /// it. `Ok(exit code)`, or an error if the user declined.
 pub fn run_elevated(arg: &str) -> Result<i32, String> {
@@ -751,7 +845,11 @@ pub fn run_elevated(arg: &str) -> Result<i32, String> {
         use std::os::windows::ffi::OsStrExt;
         s.encode_wide().chain(std::iter::once(0)).collect()
     };
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !matches!(arg, "--service-install" | "--service-uninstall") {
+        return Err("Unsupported Kova service setup command".into());
+    }
+    let (exe, _) = current_installation().map_err(|Failure(code, _)| crate::describe_exit(code))?;
+    let directory = wide(system_directory().map_err(|e| e.to_string())?.as_os_str());
     let (verb, file, params) = (wide(OsStr::new("runas")), wide(exe.as_os_str()), wide(OsStr::new(arg)));
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -759,6 +857,7 @@ pub fn run_elevated(arg: &str) -> Result<i32, String> {
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
+    info.lpDirectory = directory.as_ptr();
     info.nShow = SW_HIDE;
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
         let e = std::io::Error::last_os_error();
@@ -780,7 +879,7 @@ mod tests {
 
     /// A pipe with this test as the client, and the service's view of it.
     async fn connected(name: &str) -> (NamedPipeServer, tokio::net::windows::named_pipe::NamedPipeClient) {
-        let server = create_pipe(name, true).unwrap();
+        let server = create_pipe(name, true, false).unwrap();
         let client = ClientOptions::new().open(name).unwrap();
         server.connect().await.unwrap();
         (server, client)
@@ -835,25 +934,50 @@ mod tests {
         let name = format!(r"\\.\pipe\kova-client-test-{}", std::process::id());
         let (server, _client) = connected(&name).await;
         let me = std::env::current_exe().unwrap();
-        assert!(allowed_client(home.path(), &server), "a console run in its own folder, without a list");
+        let pid = client_pid(&server);
+        assert_eq!(pid, Some(std::process::id()));
+        assert!(allowed_client(home.path(), pid), "a console run in its own folder, without a list");
 
         std::fs::write(home.path().join(CLIENTS), format!("{}\n", me.display().to_string().to_uppercase())).unwrap();
-        assert!(allowed_client(home.path(), &server), "the listed program, whatever the case of its path");
+        assert!(allowed_client(home.path(), pid), "the listed program, whatever the case of its path");
 
         std::fs::write(home.path().join(CLIENTS), r"C:\Program Files\Kova\kova.exe").unwrap();
-        assert!(!allowed_client(home.path(), &server), "any other program is refused");
+        assert!(!allowed_client(home.path(), pid), "any other program is refused");
     }
 
-    /// The installed service lets nobody in without its list of programs.
     #[test]
-    fn the_installed_service_refuses_everyone_without_its_list() {
-        let kova = r"C:\Program Files\Kova\kova.exe";
-        assert!(!allowed(None, Some(kova), true), "no list: refused");
-        assert!(allowed(None, Some(kova), false), "a console run elsewhere: as the pipe allows");
-        assert!(!allowed(Some(""), Some(kova), true), "an empty list names nobody");
-        assert!(allowed(Some(kova), Some(kova), true));
-        assert!(!allowed(Some(kova), None, true), "a caller that can't be identified");
-        assert!(!allowed(Some(kova), Some(r"C:\Users\me\evil.exe"), true));
+    fn service_prepares_each_provider_once() {
+        let name = gen_mihomo::provider_file("Example");
+        let list = "proxies: [{name: Example, type: socks5, server: example.org, port: 1080}]";
+        let files = [(name.clone(), list.into())];
+        let prepared = prepare_provider_files(&files).unwrap();
+        assert_eq!(prepared[0].0, name);
+        assert!(gen_mihomo::provider_has_servers(&prepared[0].1));
+        assert!(prepare_provider_files(&[files[0].clone(), files[0].clone()]).is_err());
+    }
+
+    #[test]
+    fn the_installed_service_requires_a_verified_enrollment() {
+        let home = tempfile::tempdir().unwrap();
+        let image = std::env::current_exe().unwrap();
+        std::fs::write(home.path().join(CLIENTS), image.to_string_lossy().as_bytes()).unwrap();
+        assert!(!enrolled_client(home.path(), &image));
+    }
+
+    #[tokio::test]
+    async fn the_restricted_pipe_supports_client_io() {
+        let name = format!(r"\\.\pipe\kova-limited-client-{}", std::process::id());
+        let sddl = format!("D:P(A;;GA;;;SY)(A;;{PIPE_CLIENT_ACCESS:#x};;;WD)");
+        let mut server = create_pipe_with(&name, true, &sddl).unwrap();
+        let mut client = kova_engine::service::open_pipe(&name).unwrap();
+        server.connect().await.unwrap();
+        client.write_all(b"hello").await.unwrap();
+        let mut message = [0; 5];
+        server.read_exact(&mut message).await.unwrap();
+        assert_eq!(&message, b"hello");
+        server.write_all(b"world").await.unwrap();
+        client.read_exact(&mut message).await.unwrap();
+        assert_eq!(&message, b"world");
     }
 
     /// Mihomo's folder and what is already in it end up open to SYSTEM and administrators

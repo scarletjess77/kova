@@ -1,6 +1,7 @@
 //! Mihomo config generation.
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 
 use serde_json::{Value, json};
 use serde_yaml_ng::{Mapping, Value as Yaml};
@@ -289,23 +290,36 @@ const STRIP: &[&str] = &[
     "port", "socks-port", "redir-port", "tproxy-port", "external-controller-tls", "external-controller-unix",
     "external-controller-pipe", "external-controller-cors", "external-doh-server", "external-ui", "external-ui-url", "external-ui-name",
     "authentication", "skip-auth-prefixes",
+    // More ports of the core's own, which would listen on any address, and the Linux
+    // firewall rules.
+    "ss-config", "vmess-config", "tuic-server", "iptables",
+    // The network adapter and firewall mark of Mihomo's own connections: the system's choice.
+    "interface-name", "routing-mark",
 ];
 
 /// The profile's own extra ports (`listeners`, `tunnels`, the DNS server) listen where Kova's port does: on
 /// this computer only, unless LAN sharing is on. A listener with no `listen` would take
 /// every address, and one with `users: []` would skip the login where Kova's ports ask
 /// for one (with LAN sharing on, and always on Android, where every app can reach them):
-/// it falls back to Kova's login. With LAN sharing on, listeners keep their address;
-/// tunnels can't take a login, so they stay on this computer.
+/// it falls back to Kova's login. Blank credentials also fall back to Kova's login.
+/// With LAN sharing on, listeners keep their address. Tunnels stay on this computer.
 fn confine_inbounds(doc: &mut Mapping, allow_lan: bool) {
+    confine_listeners(doc);
     if let Some(Yaml::Sequence(listeners)) = doc.get_mut("listeners") {
         for l in listeners.iter_mut() {
             let Yaml::Mapping(m) = l else { continue };
             if !allow_lan {
-                m.insert(Yaml::String("listen".into()), Yaml::String("127.0.0.1".into()));
+                confine_listener_address(m);
             }
-            if m.get("users").and_then(Yaml::as_sequence).is_some_and(Vec::is_empty) {
-                m.remove("users");
+            if let Some(Yaml::Sequence(users)) = m.get_mut("users") {
+                let blank = |v: &Yaml| v.is_null() || v.as_str() == Some("");
+                users.retain(|user| match user.as_mapping() {
+                    Some(user) => ["username", "password"].iter().any(|&key| user.get(key).is_some_and(|value| !blank(value))),
+                    None => !blank(user),
+                });
+                if users.is_empty() {
+                    m.remove("users");
+                }
             }
         }
     }
@@ -316,24 +330,67 @@ fn confine_inbounds(doc: &mut Mapping, allow_lan: bool) {
             && let Some(address) = dns.get("listen").and_then(Yaml::as_str).map(loopback) {
                 dns.insert(Yaml::String("listen".into()), Yaml::String(address));
             }
-    if let Some(Yaml::Sequence(tunnels)) = doc.get_mut("tunnels") {
-        for t in tunnels.iter_mut() {
-            match t {
-                // "tcp/udp,0.0.0.0:6553,1.1.1.1:53,Proxy"
-                Yaml::String(s) => {
-                    let mut parts: Vec<String> = s.split(',').map(String::from).collect();
-                    if let Some(address) = parts.get_mut(1) {
-                        *address = loopback(address.trim());
-                    }
-                    *s = parts.join(",");
-                }
-                Yaml::Mapping(m) => {
-                    if let Some(address) = m.get("address").and_then(Yaml::as_str).map(loopback) {
-                        m.insert(Yaml::String("address".into()), Yaml::String(address));
-                    }
-                }
-                _ => {}
+}
+
+fn confine_listener_address(listener: &mut Mapping) {
+    let local = listener.get("listen").and_then(Yaml::as_str)
+        .and_then(|host| host.parse::<IpAddr>().ok()).is_some_and(|ip| ip.is_loopback());
+    if !local {
+        listener.insert("listen".into(), "127.0.0.1".into());
+    }
+}
+
+fn loopback_tunnel_address(address: &str) -> Option<String> {
+    let address = address.trim();
+    if address.parse::<SocketAddr>().is_ok_and(|address| address.ip().is_loopback()) {
+        return Some(address.to_owned());
+    }
+    let port = address.rsplit_once(':').map_or(address, |(_, port)| port).parse::<u16>().ok()?;
+    Some(format!("127.0.0.1:{port}"))
+}
+
+/// Confine the two top-level tunnel forms. Leave any explicit local bind address in place.
+fn confine_tunnels(doc: &mut Mapping) {
+    let Some(Yaml::Sequence(tunnels)) = doc.get_mut("tunnels") else { return };
+    tunnels.retain_mut(|tunnel| {
+        match tunnel {
+            Yaml::String(spec) => {
+                let mut parts: Vec<_> = spec.splitn(4, ',').collect();
+                let Some(address) = parts.get(1).and_then(|address| loopback_tunnel_address(address)) else { return false };
+                parts[1] = &address;
+                *spec = parts.join(",");
             }
+            Yaml::Mapping(tunnel) => {
+                let Some(address) = tunnel.get("address").and_then(Yaml::as_str).and_then(loopback_tunnel_address) else { return false };
+                tunnel.insert("address".into(), address.into());
+            }
+            _ => return false,
+        }
+        true
+    });
+}
+
+/// Whether `url` is a web address. The scheme counts in any case.
+fn is_web_address(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+}
+
+/// Keep TUN under Kova's settings and restrict listener masquerading to web addresses.
+fn confine_listeners(doc: &mut Mapping) {
+    confine_tunnels(doc);
+    let Some(Yaml::Sequence(listeners)) = doc.get_mut("listeners") else { return };
+    let is_type = |listener: &Yaml, kind: &str| {
+        listener.get("type").and_then(Yaml::as_str).is_some_and(|value| value.eq_ignore_ascii_case(kind))
+    };
+    listeners.retain(|listener| !is_type(listener, "tun"));
+    for l in listeners.iter_mut() {
+        let tunnel = is_type(l, "tunnel");
+        let Yaml::Mapping(m) = l else { continue };
+        if tunnel {
+            confine_listener_address(m);
+        }
+        if m.get("masquerade").is_some_and(|v| !v.as_str().is_some_and(is_web_address)) {
+            m.remove("masquerade");
         }
     }
 }
@@ -344,31 +401,42 @@ const PROTECTED_FILES: [&str; 7] = ["geoip.dat", "geosite.dat", "country.mmdb", 
 
 /// Whether a provider `path` ends in one of the [`PROTECTED_FILES`] (or in no file name at
 /// all), whatever the case, separators, `..` or trailing dots and spaces Windows ignores.
+/// On Windows, also reserve alternate data stream and short-name spellings.
 fn is_protected_path(path: &str) -> bool {
     let last = path.rsplit(['/', '\\']).next().unwrap_or_default().trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    last.is_empty() || PROTECTED_FILES.contains(&last.as_str())
+    last.is_empty() || last.contains([':', '~']) || PROTECTED_FILES.contains(&last.as_str())
 }
 
 /// A profile's providers must not be able to write over Kova's files. An `http` provider
 /// loses its `path`, so Mihomo names the download itself (a hash of the address); any
 /// provider whose path names the routing data or the config loses it too.
 ///
-/// Mihomo matches a provider's keys without regard to case, so `Path:` and `TYPE:` count
-/// here too; a provider with no type, an odd one, or two that disagree is taken as `http`.
-fn confine_provider_paths(doc: &mut Mapping) {
-    let is_key = |k: &Yaml, name: &str| k.as_str().is_some_and(|k| k.eq_ignore_ascii_case(name));
+/// A provider with no type or an unknown type is treated as `http` for path handling.
+fn confine_provider_paths(doc: &mut Mapping, keep_smart_paths: bool) {
     for section in ["rule-providers", "proxy-providers"] {
         let Some(Yaml::Mapping(providers)) = doc.get_mut(section) else { continue };
-        for (_, p) in providers.iter_mut() {
+        for (name, p) in providers.iter_mut() {
             let Yaml::Mapping(p) = p else { continue };
-            let types: Vec<&Yaml> = p.iter().filter(|(k, _)| is_key(k, "type")).map(|(_, v)| v).collect();
-            let http = types.is_empty() || types.iter().any(|t| !t.as_str().is_some_and(|t| t.eq_ignore_ascii_case("file") || t.eq_ignore_ascii_case("inline")));
-            let bad = p.iter().any(|(k, v)| is_key(k, "path") && v.as_str().is_some_and(is_protected_path));
-            if http || bad {
-                p.retain(|k, _| !is_key(k, "path"));
+            let kind = p.get("type").and_then(Yaml::as_str);
+            let path = p.get("path").and_then(Yaml::as_str);
+            let smart_path = keep_smart_paths && section == "rule-providers" && kind == Some("http")
+                && name.as_str().is_some_and(|name| is_smart_provider_path(name, path, p.get("url").and_then(Yaml::as_str)));
+            let http = !matches!(kind, Some("file" | "inline"));
+            if !smart_path && (http || path.is_some_and(is_protected_path)) {
+                p.remove("path");
             }
         }
     }
+}
+
+/// Kova's learned lists use a reserved local file and a loopback list server.
+fn is_smart_provider_path(name: &str, path: Option<&str>, url: Option<&str>) -> bool {
+    if !crate::smart::PROVIDERS.contains(&name) || path != Some(format!("./{name}.txt").as_str()) {
+        return false;
+    }
+    url.and_then(|url| url.strip_prefix("http://127.0.0.1:"))
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(port, list)| port.parse::<u16>().is_ok_and(|port| port != 0) && list.ends_with(&format!("/{name}.txt")))
 }
 
 /// Whether a `<<` merge key is left anywhere in `v`.
@@ -395,17 +463,85 @@ fn resolve_merges(doc: &mut Yaml) -> Result<(), GenError> {
     Err(GenError::Yaml("the profile nests merge keys (<<) too deeply".into()))
 }
 
+/// Whether a key or a value anywhere in `v` has a YAML tag of its own (`!name`).
+fn has_tag(v: &Yaml) -> bool {
+    match v {
+        Yaml::Tagged(_) => true,
+        Yaml::Mapping(m) => m.iter().any(|(k, v)| has_tag(k) || has_tag(v)),
+        Yaml::Sequence(s) => s.iter().any(has_tag),
+        _ => false,
+    }
+}
+
+/// Write every key of the mapping `v` as [`crate::fold_key`] does, and with `_` as `-`
+/// where `dashes`. Two keys that come out the same are refused.
+fn respell(v: &mut Yaml, dashes: bool) -> Result<(), GenError> {
+    let Yaml::Mapping(m) = v else { return Ok(()) };
+    let mut out = Mapping::new();
+    for (mut key, value) in std::mem::take(m) {
+        if let Yaml::String(k) = &mut key {
+            *k = crate::fold_key(k);
+            if dashes {
+                *k = k.replace('_', "-");
+            }
+        }
+        let name = key.as_str().unwrap_or_default().to_string();
+        if out.insert(key, value).is_some() {
+            return Err(GenError::Yaml(format!("the profile gives `{name}` twice, spelled differently")));
+        }
+    }
+    *m = out;
+    Ok(())
+}
+
+/// Canonicalize settings in sections Mihomo decodes case-insensitively. Server and
+/// listener keys also accept underscores in place of hyphens.
+fn spell_keys(doc: &mut Yaml) -> Result<(), GenError> {
+    for (section, dashes) in [("proxies", true), ("listeners", true), ("proxy-groups", false)] {
+        let Some(Yaml::Sequence(entries)) = doc.get_mut(section) else { continue };
+        for entry in entries {
+            respell(entry, dashes)?;
+            // A listener's logins.
+            if section == "listeners"
+                && let Some(Yaml::Sequence(users)) = entry.get_mut("users")
+            {
+                users.iter_mut().try_for_each(|u| respell(u, true))?;
+            }
+        }
+    }
+    for section in ["proxy-providers", "rule-providers"] {
+        let Some(Yaml::Mapping(providers)) = doc.get_mut(section) else { continue };
+        for (_, p) in providers.iter_mut() {
+            respell(p, false)?;
+            if let Some(o) = p.get_mut("override") {
+                respell(o, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve merges and canonicalize settings before validating the document.
+/// Custom YAML tags are rejected because they can change how a value is interpreted.
+fn read_yaml(raw: &str) -> Result<Yaml, GenError> {
+    let mut doc: Yaml = serde_yaml_ng::from_str(raw).map_err(|e| GenError::Yaml(e.to_string()))?;
+    if has_tag(&doc) {
+        return Err(GenError::Yaml("the profile uses YAML tags (!name), which Kova does not allow".into()));
+    }
+    resolve_merges(&mut doc)?;
+    spell_keys(&mut doc)?;
+    Ok(doc)
+}
+
 /// Take an imported Clash config and apply app-controlled settings on top.
 pub fn merge_clash(raw: &str, opts: &RuntimeOptions) -> Result<String, GenError> {
-    let mut parsed: Yaml = serde_yaml_ng::from_str(raw).map_err(|e| GenError::Yaml(e.to_string()))?;
-    resolve_merges(&mut parsed)?;
-    let Yaml::Mapping(mut doc) = parsed else { return Err(GenError::Yaml("the profile is not a mapping".into())) };
+    let Yaml::Mapping(mut doc) = read_yaml(raw)? else { return Err(GenError::Yaml("the profile is not a mapping".into())) };
     for k in STRIP {
         doc.remove(*k);
     }
     confine_inbounds(&mut doc, opts.allow_lan);
     // Before Kova adds its own providers, which keep the paths they are given.
-    confine_provider_paths(&mut doc);
+    confine_provider_paths(&mut doc, false);
     let set = |doc: &mut Mapping, k: &str, v: Value| {
         doc.insert(Yaml::String(k.into()), serde_yaml_ng::to_value(v).expect("json to yaml"));
     };
@@ -659,21 +795,25 @@ fn without_geodata(doc: &mut Mapping) {
     doc.insert(Yaml::String("geo-auto-update".into()), Yaml::Bool(false));
 }
 
-/// Keys a config run with system rights must not have: they serve files from disk or
-/// open extra control channels.
+/// Settings excluded from privileged configs, including extra controller channels,
+/// file serving, and unmanaged listeners or network settings.
 const SERVICE_STRIP: &[&str] = &[
     "external-ui", "external-ui-url", "external-ui-name", "external-controller-tls", "external-controller-unix",
     "external-controller-pipe", "external-controller-cors", "external-doh-server",
+    "ss-config", "vmess-config", "tuic-server", "iptables", "interface-name", "routing-mark",
 ];
 
-/// Prepare a config for the privileged service. The controller must listen on loopback
-/// and require a secret; anything that could expose the filesystem is removed. Provider
-/// paths are confined to the home directory by Mihomo itself.
+/// Prepare a config for the privileged service. Require a loopback controller with a
+/// secret, remove unmanaged settings, and keep provider paths away from managed files.
 pub fn sanitize_for_service(raw: &str) -> Result<String, GenError> {
-    let mut doc: Mapping = serde_yaml_ng::from_str(raw).map_err(|e| GenError::Yaml(e.to_string()))?;
+    let Yaml::Mapping(mut doc) = read_yaml(raw)? else { return Err(GenError::Yaml("the profile is not a mapping".into())) };
     for k in SERVICE_STRIP {
         doc.remove(*k);
     }
+    confine_listeners(&mut doc);
+    confine_provider_paths(&mut doc, true);
+    // Mihomo's own update would write over the files the service keeps.
+    doc.insert("geo-auto-update".into(), false.into());
     // Mihomo may keep its own clock by NTP, but setting the system's needs the rights only
     // the service has: no config gets to change the time for every account.
     if let Some(Yaml::Mapping(ntp)) = doc.get_mut("ntp") {
@@ -683,12 +823,17 @@ pub fn sanitize_for_service(raw: &str) -> Result<String, GenError> {
     if secret.len() < 16 {
         return Err(GenError::Yaml("the controller secret is missing or too short".into()));
     }
-    let controller = doc.get("external-controller").and_then(|s| s.as_str()).unwrap_or_default();
-    let loopback = controller.strip_prefix("127.0.0.1:").and_then(|p| p.parse::<u16>().ok()).is_some();
-    if !loopback {
-        return Err(GenError::Yaml("the controller must listen on 127.0.0.1".into()));
-    }
+    controller_port(&doc)?;
     serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
+}
+
+fn controller_port(doc: &Mapping) -> Result<u16, GenError> {
+    doc.get("external-controller")
+        .and_then(Yaml::as_str)
+        .and_then(|c| c.strip_prefix("127.0.0.1:"))
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or_else(|| GenError::Yaml("the controller must listen on 127.0.0.1 with a nonzero port".into()))
 }
 
 /// Where a config asked for its controller, and with which secret.
@@ -705,9 +850,8 @@ pub struct Controller {
 /// can read it.
 pub fn move_controller(sanitized: &str, port: u16, secret: &str) -> Result<(String, Controller), GenError> {
     let mut doc: Mapping = serde_yaml_ng::from_str(sanitized).map_err(|e| GenError::Yaml(e.to_string()))?;
-    let asked_port = doc.get("external-controller").and_then(Yaml::as_str).and_then(|c| c.strip_prefix("127.0.0.1:")).and_then(|p| p.parse::<u16>().ok());
     let asked = Controller {
-        port: asked_port.ok_or_else(|| GenError::Yaml("the controller must listen on 127.0.0.1".into()))?,
+        port: controller_port(&doc)?,
         secret: doc.get("secret").and_then(Yaml::as_str).unwrap_or_default().to_string(),
     };
     doc.insert(Yaml::String("external-controller".into()), Yaml::String(format!("127.0.0.1:{port}")));
@@ -718,22 +862,21 @@ pub fn move_controller(sanitized: &str, port: u16, secret: &str) -> Result<(Stri
 
 /// The `http` proxy providers of a Clash profile as (name, url).
 pub fn http_providers(raw: &str) -> Vec<(String, String)> {
-    let Ok(mut doc) = serde_yaml_ng::from_str::<Yaml>(raw) else { return Vec::new() };
-    let _ = doc.apply_merge();
+    let Ok(doc) = read_yaml(raw) else { return Vec::new() };
     let Some(Yaml::Mapping(providers)) = doc.get("proxy-providers") else { return Vec::new() };
     providers
         .iter()
         .filter_map(|(k, v)| {
             let url = v.get("url")?.as_str()?;
             let http = v.get("type").and_then(Yaml::as_str).is_none_or(|t| t == "http");
-            (http && url.starts_with("http")).then(|| (k.as_str().unwrap_or_default().to_string(), url.to_string()))
+            (http && is_web_address(url)).then(|| (k.as_str().unwrap_or_default().to_string(), url.to_string()))
         })
         .collect()
 }
 
 /// The `global-ua` a profile asks Mihomo to download its providers with.
 pub fn global_ua(raw: &str) -> Option<String> {
-    serde_yaml_ng::from_str::<Yaml>(raw).ok()?.get("global-ua")?.as_str().map(str::to_string)
+    read_yaml(raw).ok()?.get("global-ua")?.as_str().map(str::to_string)
 }
 
 /// Where Kova keeps a provider's downloaded servers, relative to Mihomo's home directory.
@@ -751,9 +894,27 @@ pub fn is_provider_file(path: &str) -> bool {
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
 }
 
-/// Whether a provider's download holds servers Mihomo can read (a YAML list of `proxies`).
+/// Whether a provider's download holds a nonempty list of server mappings.
 pub fn provider_has_servers(text: &str) -> bool {
-    serde_yaml_ng::from_str::<Yaml>(text).ok().and_then(|d| d.get("proxies").and_then(Yaml::as_sequence).map(|p| !p.is_empty())).unwrap_or(false)
+    provider_servers(text).is_ok()
+}
+
+fn provider_servers(raw: &str) -> Result<Vec<Yaml>, GenError> {
+    let mut doc = read_yaml(raw)?;
+    let Some(proxies) = doc.get_mut("proxies").and_then(Yaml::as_sequence_mut) else {
+        return Err(GenError::Yaml("the provider has no list of servers".into()));
+    };
+    if proxies.is_empty() || !proxies.iter().all(Yaml::is_mapping) {
+        return Err(GenError::Yaml("the provider must contain a nonempty list of server mappings".into()));
+    }
+    Ok(std::mem::take(proxies))
+}
+
+/// Validate a managed provider list before writing it into the service's home.
+pub fn sanitize_provider_for_service(raw: &str) -> Result<String, GenError> {
+    let mut provider = Mapping::new();
+    provider.insert("proxies".into(), Yaml::Sequence(provider_servers(raw)?));
+    serde_yaml_ng::to_string(&provider).map_err(|e| GenError::Yaml(e.to_string()))
 }
 
 /// Make the http providers named in `names` read the file Kova downloaded (`provider_file`)
@@ -770,8 +931,7 @@ pub fn localize_providers(raw: &str, names: &[String]) -> Result<String, GenErro
 /// `filter`, `exclude-filter`, `exclude-type` and `override` go, and a group that uses
 /// only refused providers gets `REJECT` as a server of its own.
 pub fn localize_providers_closed(raw: &str, names: &[String], refused: &[String]) -> Result<String, GenError> {
-    let mut doc: Yaml = serde_yaml_ng::from_str(raw).map_err(|e| GenError::Yaml(e.to_string()))?;
-    resolve_merges(&mut doc)?;
+    let mut doc = read_yaml(raw)?;
     if let Some(Yaml::Mapping(providers)) = doc.get_mut("proxy-providers") {
         for (k, v) in providers.iter_mut() {
             let (Some(name), Yaml::Mapping(m)) = (k.as_str(), v) else { continue };
@@ -782,7 +942,9 @@ pub fn localize_providers_closed(raw: &str, names: &[String], refused: &[String]
                 m.remove(key);
             }
             if refused.iter().any(|n| n == name) {
-                m.retain(|k, _| !k.as_str().is_some_and(|k| ["filter", "exclude-filter", "exclude-type", "override"].iter().any(|f| k.eq_ignore_ascii_case(f))));
+                for key in ["filter", "exclude-filter", "exclude-type", "override"] {
+                    m.remove(key);
+                }
             }
             m.insert(Yaml::String("type".into()), Yaml::String("file".into()));
             m.insert(Yaml::String("path".into()), Yaml::String(format!("./{}", provider_file(name))));
@@ -895,7 +1057,10 @@ fn names_in(doc: &Mapping) -> HashSet<String> {
 
 /// [`main_group`] for a raw Clash config; `GLOBAL` if it can't be read.
 pub fn main_group_of(raw: &str) -> String {
-    serde_yaml_ng::from_str::<Mapping>(raw).map(|d| main_group(&d)).unwrap_or_else(|_| "GLOBAL".into())
+    match read_yaml(raw) {
+        Ok(Yaml::Mapping(d)) => main_group(&d),
+        _ => "GLOBAL".into(),
+    }
 }
 
 /// The group that plays the role of our `Proxy`: one named so, else the first `select`.
@@ -1499,6 +1664,29 @@ rules:
     }
 
     #[test]
+    fn tunnel_settings_keep_explicit_loopbacks_through_import_and_service() {
+        let raw = "secret: 0123456789abcdef0123
+external-controller: 127.0.0.1:61000
+allow-lan: true
+listeners:
+  - {name: dns-forward, type: tunnel, listen: '::1', port: 5353, network: [udp], target: '127.0.0.1:53'}
+  - {name: local-forward, type: tunnel, port: 8081, network: [tcp], target: '127.0.0.1:8080'}
+tunnels:
+  - 'tcp,[::1]:9000,127.0.0.1:8080'
+  - {network: [tcp], address: '127.0.0.2:9001', target: '127.0.0.1:8080'}
+";
+        let o = RuntimeOptions { allow_lan: true, secret: "0123456789abcdef0123".into(), ..opts() };
+        let configs = [sanitize_for_service(raw).unwrap(), merge_clash(raw, &o).unwrap()];
+        for config in configs {
+            let doc: Value = serde_yaml_ng::from_str(&config).unwrap();
+            assert_eq!(doc["listeners"][0]["listen"], "::1");
+            assert_eq!(doc["listeners"][1]["listen"], "127.0.0.1");
+            assert_eq!(doc["tunnels"][0], "tcp,[::1]:9000,127.0.0.1:8080");
+            assert_eq!(doc["tunnels"][1]["address"], "127.0.0.2:9001");
+        }
+    }
+
+    #[test]
     fn mihomo_never_updates_the_routing_data_itself() {
         let nodes = vec![parse_link("trojan://pw@b.example:443#TR").unwrap()];
         let p = plan(&nodes, CorePreference::Auto);
@@ -1569,7 +1757,12 @@ rules:
             ("two types", format!("{head}proxy-providers:\n  r1: {{type: file, Type: http, url: 'https://e.example/s', path: ./x.yaml}}\n")),
         ];
         for (what, raw) in cases {
-            let out = merge_clash(&raw, &opts()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let generated = merge_clash(&raw, &opts());
+            if what == "two types" {
+                assert!(matches!(generated, Err(GenError::Yaml(ref error)) if error.contains("twice")));
+                continue;
+            }
+            let out = generated.unwrap_or_else(|e| panic!("{what}: {e}"));
             let doc: Yaml = serde_yaml_ng::from_str(&out).unwrap();
             for section in ["rule-providers", "proxy-providers"] {
                 for (name, p) in doc.get(section).and_then(Yaml::as_mapping).into_iter().flatten() {
@@ -1686,6 +1879,41 @@ rules:
         assert!(sanitize_for_service("external-controller: 127.0.0.1:1\n").is_err(), "no secret");
         assert!(sanitize_for_service("secret: 0123456789abcdef0123\nexternal-controller: 0.0.0.0:9090\n").is_err(), "not loopback");
         assert!(sanitize_for_service("secret: 0123456789abcdef0123\n").is_err(), "no controller");
+    }
+
+    #[test]
+    fn the_service_accepts_generated_tun_and_smart_routing() {
+        let mut o = RuntimeOptions { secret: "0123456789abcdef0123".into(), ..opts() };
+        o.tun.enabled = true;
+        o.apply_rules_to_clash_profiles = true;
+        o.smart = Some(SmartRuntime {
+            lists_url: "http://127.0.0.1:5000/token/".into(),
+            direct_port: 5001,
+            proxy_port: 5002,
+            password: "test-password".into(),
+            scope: Default::default(),
+        });
+        let raw = "proxies: [{name: A, type: socks5, server: example.org, port: 1080}]\n";
+        let generated = merge_clash(raw, &o).unwrap();
+        let safe = sanitize_for_service(&generated).unwrap();
+        assert_eq!(sanitize_for_service(&safe).unwrap(), safe);
+
+        let doc: Value = serde_yaml_ng::from_str(&safe).unwrap();
+        assert_eq!(doc["tun"]["enable"], true);
+        assert_eq!(doc["listeners"][0]["listen"], "127.0.0.1");
+        for name in crate::smart::PROVIDERS {
+            assert_eq!(doc["rule-providers"][name]["path"], format!("./{name}.txt"));
+        }
+    }
+
+    #[test]
+    fn a_managed_provider_keeps_its_server_fields() {
+        let text = "proxies: [{Name: Example, TYPE: socks5, server: example.org, port: 1080}]\n";
+        let yaml = sanitize_provider_for_service(text).unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&yaml).unwrap();
+        assert_eq!(doc["proxies"], json!([{ "name": "Example", "type": "socks5", "server": "example.org", "port": 1080 }]));
+        assert!(!provider_has_servers("proxies: []"));
+        assert!(!provider_has_servers("proxies: [example.org]"));
     }
 
     #[test]

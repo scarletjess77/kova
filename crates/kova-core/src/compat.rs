@@ -39,12 +39,10 @@ pub enum CorePreference {
 
 /// `None` if `core` can run `node`, otherwise a short reason for the UI.
 pub fn unsupported(core: CoreKind, node: &Node) -> Option<&'static str> {
-    // Xray can't build an outbound from anything but an object, and no other core can
-    // run one: the node would otherwise show up pointing at a port nothing listens on.
     if let Protocol::XrayOutbound { raw, .. } = &node.protocol
-        && !raw.is_object()
+        && let Err(reason) = crate::xray_json::raw_proxy_outbound(raw)
     {
-        return Some("its Xray configuration is not a JSON object");
+        return Some(reason);
     }
     match core {
         CoreKind::Shoes => (!crate::gen_shoes::supports(node)).then_some("Shoes runs NaiveProxy servers only"),

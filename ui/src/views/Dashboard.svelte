@@ -40,10 +40,7 @@
       app.proxies.groups.find((g) => g.name === 'Proxy') ??
       app.proxies.groups.find((g) => g.type === 'Selector' && g.name !== 'GLOBAL'),
   );
-  // Running is not the same as protected: without the system proxy or a working TUN,
-  // only apps pointed at the port by hand go through Kova.
-  // On a phone only the VPN captures traffic; there is no system proxy.
-  let capturing = $derived(!!settings && (s.tun_active || (!app.mobile && settings.system_proxy)));
+  let capturing = $derived(s.tun_active || s.system_proxy_active);
   let chain = $derived.by(() => {
     const out: string[] = [];
     let name = mainGroup?.name;

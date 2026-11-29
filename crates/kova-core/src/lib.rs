@@ -21,3 +21,14 @@ pub mod subscription;
 pub use compat::{CoreKind, CorePreference, Plan};
 pub use model::Node;
 pub use options::RuntimeOptions;
+
+/// Fold the characters core decoders equate with ASCII letters in config keys.
+fn fold_key(key: &str) -> String {
+    key.chars()
+        .map(|c| match c {
+            '\u{17f}' => 's',
+            '\u{212a}' => 'k',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
