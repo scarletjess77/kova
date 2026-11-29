@@ -1,0 +1,131 @@
+---
+source: crates/kova-core/tests/snapshots.rs
+expression: "gen_xray::sidecar(&bridged, &everything_on())"
+---
+{
+  "log": {
+    "loglevel": "info",
+    "access": ""
+  },
+  "inbounds": [
+    {
+      "tag": "in-0",
+      "listen": "127.0.0.1",
+      "port": 17001,
+      "protocol": "socks",
+      "settings": {
+        "udp": true,
+        "auth": "password",
+        "accounts": [
+          {
+            "user": "kova",
+            "pass": "snapshot-local-password"
+          }
+        ]
+      }
+    },
+    {
+      "tag": "in-anti-dpi",
+      "listen": "127.0.0.1",
+      "port": 17100,
+      "protocol": "socks",
+      "settings": {
+        "udp": true,
+        "auth": "password",
+        "accounts": [
+          {
+            "user": "kova",
+            "pass": "snapshot-local-password"
+          }
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "FI XHTTP",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "e.example",
+            "port": 443,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "/x",
+          "mode": "auto"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "e.example"
+        },
+        "sockopt": {
+          "dialerProxy": "anti-dpi"
+        }
+      }
+    },
+    {
+      "tag": "anti-dpi",
+      "protocol": "freedom",
+      "settings": {},
+      "streamSettings": {
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "length": "100-200",
+                "delay": "10-20"
+              }
+            }
+          ],
+          "udp": [
+            {
+              "type": "noise",
+              "settings": {
+                "noise": [
+                  {
+                    "rand": "10-20",
+                    "delay": "10-16"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole"
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "inboundTag": [
+          "in-0"
+        ],
+        "outboundTag": "FI XHTTP"
+      },
+      {
+        "inboundTag": [
+          "in-anti-dpi"
+        ],
+        "outboundTag": "anti-dpi"
+      }
+    ]
+  }
+}

@@ -9,11 +9,16 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
@@ -32,7 +37,11 @@ jobs:
         run: node scripts/build-docs.mjs --check
       # Warnings fail the build here, so they are fixed as they appear.
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # Each test in a process of its own; .config/nextest.toml names the few tried again.
+      - run: cargo install cargo-nextest --locked --version 0.9.152
+      - run: cargo nextest run --workspace --profile ci
+      # nextest doesn't run documentation examples.
+      - run: cargo test --workspace --doc
 
   unix:
     strategy:
@@ -42,6 +51,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
@@ -61,6 +72,8 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - run: npm ci
       - run: npm run build
-      - run: cargo test -p kova-core -p kova-engine -p kova-service
+      - run: cargo install cargo-nextest --locked --version 0.9.152
+      - run: cargo nextest run -p kova-core -p kova-engine -p kova-service --profile ci
+      - run: cargo test -p kova-core -p kova-engine -p kova-service --doc
       # The desktop shell itself, as the release builds it.
       - run: cargo check -p kova --release

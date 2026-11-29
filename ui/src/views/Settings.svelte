@@ -11,6 +11,7 @@
   import BackupModal from '../components/BackupModal.svelte';
   import Donate from '../components/Donate.svelte';
   import FoldCard from '../components/FoldCard.svelte';
+  import Shortcuts from '../components/Shortcuts.svelte';
   import Icon from '../components/Icon.svelte';
   import ThemePicker from '../components/ThemePicker.svelte';
   import ThemeFileModal from '../components/ThemeFileModal.svelte';
@@ -509,6 +510,7 @@
             </select></div>
         </div>
         {#if !app.mobile}
+          <Shortcuts />
           <div class="row-sw data"><div><div class="t">{t('Data folder')}</div><div class="d mono selectable">{app.dataDir}</div></div>
             <button class="btn" onclick={() => app.run(() => openPath(app.dataDir))}><Icon name="folder" />{t('Open')}</button></div>
           <div class="row-sw"><div><div class="t">{t('Quit Kova')}</div><div class="d">{t('Disconnects and restores your system proxy')}</div></div>

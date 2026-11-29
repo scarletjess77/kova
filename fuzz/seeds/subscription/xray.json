@@ -1,0 +1,1 @@
+[{"remarks":"R","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"vnext":[{"address":"a.example","port":443,"users":[{"id":"u"}]}]},"streamSettings":{"network":"ws","security":"tls","sockopt":{"dialerProxy":"x"}}},{"protocol":"masque","settings":{"address":"b.example","port":443}}]}]

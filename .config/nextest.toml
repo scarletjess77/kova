@@ -1,0 +1,14 @@
+# Settings for cargo-nextest, which CI runs the tests with. `cargo test` still works and
+# reads none of this.
+
+# Tried again only where a failure can come from the machine and not from the code. Every
+# other test must pass the first time: a retry would hide a real race.
+[[profile.default.overrides]]
+# These start real programs, one of them a copy it has just written: Linux can answer
+# "Text file busy" while another process still has that file open.
+filter = 'package(kova-engine) and test(/^process::tests::/)'
+retries = 2
+
+[profile.ci]
+# One run shows every failure, not just the first.
+fail-fast = false

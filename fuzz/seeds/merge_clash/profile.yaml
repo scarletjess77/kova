@@ -1,0 +1,9 @@
+x-a: &a {external-ui: ui, listeners: [{name: l, type: mixed, port: 7000, listen: 0.0.0.0, users: []}]}
+<<: *a
+port: 7000
+tunnels: ["tcp,0.0.0.0:6553,a.example:80,DIRECT"]
+dns: {enable: true, listen: "0.0.0.0:53"}
+proxy-providers: {p: {type: http, url: "https://a.example/p", path: ./GeoSite.dat}}
+ntp: {enable: true, write-to-system: true}
+proxy-groups: [{name: S, type: select, use: [p]}]
+rules: ["MATCH,S"]

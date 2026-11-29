@@ -1,0 +1,1 @@
+{"outbounds":[{"type":"vless","tag":"V","server":"a.example","server_port":443,"uuid":"u","tls":{"enabled":true,"reality":{"enabled":true,"public_key":"k"}}}]}

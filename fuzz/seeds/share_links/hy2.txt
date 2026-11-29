@@ -1,0 +1,1 @@
+hysteria2://pw@a.example:443,20000-30000?obfs=salamander&obfs-password=x#N

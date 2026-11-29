@@ -6,10 +6,74 @@ use kova_core::options::Mode;
 use kova_engine::store::{Profile, Settings};
 use kova_engine::{Engine, Status};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::plugin::TauriPlugin;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{App, AppHandle, Emitter, Manager, Wry};
+use tauri::{App, AppHandle, Emitter, Manager, WebviewWindow, Wry};
+use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 use crate::i18n::{self, tr};
+
+/// What is remembered of the main window: where it was, how big, and whether maximized.
+/// Not whether it was visible: that is for `setup` to decide, so a start in the tray stays
+/// in the tray.
+const REMEMBERED: StateFlags = StateFlags::SIZE.union(StateFlags::POSITION).union(StateFlags::MAXIMIZED);
+
+pub fn window_state() -> TauriPlugin<Wry> {
+    tauri_plugin_window_state::Builder::new().with_state_flags(REMEMBERED).build()
+}
+
+/// Write the window's place down now. The plugin does it as Kova exits, which an update's
+/// installer doesn't let happen.
+pub fn save_window_state(app: &AppHandle) {
+    if let Err(e) = app.save_window_state(REMEMBERED) {
+        tracing::warn!("could not save the window's place: {e}");
+    }
+}
+
+/// Whether enough of the title bar of a window at `x`, `y`, `width` wide, is on one of the
+/// monitors (`left, top, width, height`) to drag the window by. All in physical pixels.
+fn reachable((x, y, width): (i32, i32, u32), monitors: &[(i32, i32, u32, u32)]) -> bool {
+    let edge = |from: i32, length: u32| from.saturating_add_unsigned(length);
+    monitors.iter().any(|&(left, top, wide, high)| {
+        let across = edge(x, width).min(edge(left, wide)).saturating_sub(x.max(left));
+        // A few pixels above the top and the title bar can still be taken hold of.
+        across >= 100 && y >= top.saturating_sub(16) && y < edge(top, high).saturating_sub(32)
+    })
+}
+
+/// Where a window of `size` (`frame` of it the border and title bar) goes in the middle of
+/// the room at `x`, `y`, `wide` by `high`: its place, and its size inside the frame, no
+/// bigger than fits.
+fn centred((x, y, wide, high): (i32, i32, u32, u32), size: (u32, u32), frame: (u32, u32)) -> ((i32, i32), (u32, u32)) {
+    let (width, height) = (size.0.min(wide), size.1.min(high));
+    let place = (x.saturating_add_unsigned((wide - width) / 2), y.saturating_add_unsigned((high - height) / 2));
+    (place, (width.saturating_sub(frame.0), height.saturating_sub(frame.1)))
+}
+
+/// The remembered place may be on a monitor that is gone or has changed, which leaves the
+/// window's own title bar (the only thing to drag it by) out of reach: then it goes to the
+/// middle of the primary monitor, no bigger than fits there.
+fn keep_on_screen(w: &WebviewWindow) {
+    if w.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let (Ok(at), Ok(size), Ok(monitors)) = (w.outer_position(), w.outer_size(), w.available_monitors()) else { return };
+    let monitors: Vec<_> = monitors.iter().map(|m| (m.position().x, m.position().y, m.size().width, m.size().height)).collect();
+    if monitors.is_empty() || reachable((at.x, at.y, size.width), &monitors) {
+        return;
+    }
+    let (Ok(Some(m)), Ok(inner)) = (w.primary_monitor(), w.inner_size()) else {
+        let _ = w.center();
+        return;
+    };
+    let area = m.work_area();
+    let frame = (size.width.saturating_sub(inner.width), size.height.saturating_sub(inner.height));
+    let (place, fits) = centred((area.position.x, area.position.y, area.size.width, area.size.height), (size.width, size.height), frame);
+    // Moved there first: a monitor of another scale resizes a window that arrives.
+    let _ = w.set_position(tauri::PhysicalPosition::new(place.0, place.1));
+    let _ = w.set_size(tauri::PhysicalSize::new(fits.0, fits.1));
+    let _ = w.set_position(tauri::PhysicalPosition::new(place.0, place.1));
+}
 
 /// Create the tray icon and show the window unless Kova starts in the tray.
 pub fn setup(app: &App, engine: &Arc<Engine>) -> tauri::Result<()> {
@@ -27,6 +91,9 @@ pub fn setup(app: &App, engine: &Arc<Engine>) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    if let Some(w) = app.get_webview_window("main") {
+        keep_on_screen(&w);
+    }
     let minimized = std::env::args().any(|a| a == "--minimized") || engine.settings().start_minimized;
     if minimized {
         crate::note_window_shown(false);
@@ -115,6 +182,18 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
+/// Hide the window to the tray when it is in front, otherwise bring it there.
+pub fn toggle_main(app: &AppHandle) {
+    let in_front = app.get_webview_window("main").is_some_and(|w| {
+        w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) && w.is_focused().unwrap_or(false)
+    });
+    if in_front {
+        window_action(app, "hide");
+    } else {
+        show_main(app);
+    }
+}
+
 pub fn window_action(app: &AppHandle, action: &str) {
     let Some(w) = app.get_webview_window("main") else { return };
     let _ = match action {
@@ -177,4 +256,34 @@ fn on_menu(app: &AppHandle, id: &str) {
         let _ = app.emit("settings-changed", engine.settings());
         refresh_tray(&app);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{centred, reachable};
+
+    #[test]
+    fn a_window_brought_back_fits_the_monitor_it_goes_to() {
+        let room = (-1920, 40, 1920, 1040);
+        assert_eq!(centred(room, (1020, 740), (20, 40)), ((-1470, 190), (1000, 700)));
+        assert_eq!(centred(room, (3000, 2000), (20, 40)), ((-1920, 40), (1900, 1000)));
+    }
+
+    #[test]
+    fn a_window_out_of_reach_is_noticed() {
+        // A laptop screen, with a second one that was to its right.
+        let both = [(0, 0, 1920, 1080), (1920, 0, 2560, 1440)];
+        let one = &both[..1];
+        assert!(reachable((100, 100, 1200), one));
+        assert!(reachable((2000, 100, 1200), &both));
+        assert!(!reachable((2000, 100, 1200), one), "its monitor is gone");
+        assert!(reachable((-1000, 0, 1200), one), "200 pixels of the title bar still show");
+        assert!(!reachable((-1150, 0, 1200), one), "too little of it shows");
+        assert!(!reachable((100, -300, 1200), one), "the title bar is above the screen");
+        assert!(reachable((100, -8, 1200), one));
+        assert!(!reachable((100, 1070, 1200), one), "below the screen");
+        // A monitor left of the primary one has negative places.
+        assert!(reachable((-1800, 50, 1200), &[(-1920, 0, 1920, 1080)]));
+        assert!(!reachable((i32::MAX - 10, i32::MIN, u32::MAX), one));
+    }
 }

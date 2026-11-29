@@ -1,0 +1,10 @@
+# zizmor findings accepted on purpose.
+rules:
+  artipacked:
+    ignore:
+      # The version check runs `git fetch` for the tags with the checkout's credentials.
+      - release.yml
+  cache-poisoning:
+    ignore:
+      # Release builds reuse caches on purpose; only runs on main save them (`save-if`).
+      - release.yml

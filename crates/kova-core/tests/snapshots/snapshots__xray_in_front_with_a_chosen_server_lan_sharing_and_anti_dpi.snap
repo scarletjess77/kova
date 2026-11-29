@@ -1,0 +1,388 @@
+---
+source: crates/kova-core/tests/snapshots.rs
+expression: "gen_xray::full(&nodes(), &Selection::Node(\"DE WebSocket\".into()),\n&everything_on())"
+---
+{
+  "log": {
+    "loglevel": "info",
+    "access": ""
+  },
+  "dns": {
+    "servers": [
+      "https://1.1.1.1/dns-query",
+      "https://dns.google/dns-query",
+      {
+        "address": "https://common.dot.dns.yandex.net/dns-query",
+        "domains": [
+          "geosite:category-ru"
+        ],
+        "skipFallback": true
+      }
+    ],
+    "queryStrategy": "UseIP"
+  },
+  "inbounds": [
+    {
+      "tag": "http-in",
+      "listen": "127.0.0.1",
+      "port": 7890,
+      "protocol": "http",
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 7891,
+      "protocol": "socks",
+      "settings": {
+        "udp": true,
+        "auth": "noauth"
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "http-lan",
+      "listen": "0.0.0.0",
+      "port": 7892,
+      "protocol": "http",
+      "settings": {
+        "accounts": [
+          {
+            "user": "kova",
+            "pass": "snapshot-local-password"
+          }
+        ]
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    },
+    {
+      "tag": "socks-lan",
+      "listen": "0.0.0.0",
+      "port": 7893,
+      "protocol": "socks",
+      "settings": {
+        "udp": true,
+        "auth": "password",
+        "accounts": [
+          {
+            "user": "kova",
+            "pass": "snapshot-local-password"
+          }
+        ]
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "routeOnly": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "node:NL Reality",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "a.example",
+            "port": 443,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "reality",
+        "realitySettings": {
+          "serverName": "front.example",
+          "fingerprint": "firefox",
+          "publicKey": "PUBLICKEY",
+          "shortId": "ab12",
+          "spiderX": ""
+        },
+        "sockopt": {
+          "dialerProxy": "anti-dpi"
+        }
+      }
+    },
+    {
+      "tag": "node:DE WebSocket",
+      "protocol": "trojan",
+      "settings": {
+        "servers": [
+          {
+            "address": "b.example",
+            "port": 443,
+            "password": "password"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "ws",
+        "wsSettings": {
+          "path": "/ws",
+          "host": "cdn.example"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "b.example"
+        },
+        "sockopt": {
+          "dialerProxy": "anti-dpi"
+        }
+      }
+    },
+    {
+      "tag": "node:US Shadowsocks",
+      "protocol": "shadowsocks",
+      "settings": {
+        "servers": [
+          {
+            "address": "c.example",
+            "port": 8388,
+            "method": "aes-256-gcm",
+            "password": "password",
+            "uot": true
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "none",
+        "sockopt": {
+          "dialerProxy": "anti-dpi"
+        }
+      }
+    },
+    {
+      "tag": "node:FI XHTTP",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "e.example",
+            "port": 443,
+            "users": [
+              {
+                "id": "b831381d-6324-4d53-ad4f-8cda48b30811",
+                "encryption": "none",
+                "flow": ""
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "path": "/x",
+          "mode": "auto"
+        },
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "e.example"
+        },
+        "sockopt": {
+          "dialerProxy": "anti-dpi"
+        }
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom",
+      "settings": {
+        "domainStrategy": "UseIP"
+      }
+    },
+    {
+      "tag": "block",
+      "protocol": "blackhole"
+    },
+    {
+      "tag": "anti-dpi",
+      "protocol": "freedom",
+      "settings": {},
+      "streamSettings": {
+        "finalmask": {
+          "tcp": [
+            {
+              "type": "fragment",
+              "settings": {
+                "packets": "tlshello",
+                "length": "100-200",
+                "delay": "10-20"
+              }
+            }
+          ],
+          "udp": [
+            {
+              "type": "noise",
+              "settings": {
+                "noise": [
+                  {
+                    "rand": "10-20",
+                    "delay": "10-16"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {
+        "domain": [
+          "domain:netflix.com"
+        ],
+        "outboundTag": "node:DE WebSocket"
+      },
+      {
+        "process": [
+          "game.exe"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "domain": [
+          "domain:ru"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "domain": [
+          "domain:xn--p1ai"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "domain": [
+          "domain:su"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "domain": [
+          "geosite:category-ru"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "geoip:ru"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "domain": [
+          "geosite:category-ads-all"
+        ],
+        "outboundTag": "block"
+      },
+      {
+        "domain": [
+          "geosite:private"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "10.0.0.0/8"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "172.16.0.0/12"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "192.168.0.0/16"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "ip": [
+          "127.0.0.0/8"
+        ],
+        "outboundTag": "direct"
+      },
+      {
+        "network": "tcp,udp",
+        "outboundTag": "node:DE WebSocket"
+      }
+    ],
+    "balancers": [
+      {
+        "tag": "Auto",
+        "selector": [
+          "node:"
+        ],
+        "strategy": {
+          "type": "leastPing"
+        },
+        "fallbackTag": "node:NL Reality"
+      }
+    ]
+  },
+  "stats": {},
+  "policy": {
+    "system": {
+      "statsInboundUplink": true,
+      "statsInboundDownlink": true,
+      "statsOutboundUplink": true,
+      "statsOutboundDownlink": true
+    }
+  },
+  "metrics": {
+    "tag": "metrics",
+    "listen": "127.0.0.1:9098"
+  },
+  "observatory": {
+    "subjectSelector": [
+      "node:"
+    ],
+    "probeUrl": "https://www.gstatic.com/generate_204",
+    "probeInterval": "5m",
+    "enableConcurrency": true
+  }
+}

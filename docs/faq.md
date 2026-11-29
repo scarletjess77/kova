@@ -50,6 +50,9 @@ No. Switching the server (also the automatic move away from a dead node) ends on
 ### Can a game stay connected when I disconnect?
 Yes, if it goes **Direct**. Turn on **Settings > Network > Keep direct connections alive after disconnecting** and choose a **Time limit**. After you disconnect, connections through a server close at once, and Kova keeps its core only for the direct ones that were open, until they end or the time runs out. **Disconnect now** ends them sooner. It is off by default, needs Mihomo in front and is not on Android.
 
+### Can I connect or open Kova with a keyboard shortcut?
+Yes, on a computer. In **Settings > App > Global shortcuts**, record one for **Connect or disconnect** and one for **Show or hide the window**. None is set until you do. If another program already has a combination, choose another.
+
 ## Subscriptions and profiles
 
 ### Does Kova allow http:// subscriptions?

@@ -1,5 +1,5 @@
 //! The app shell: exposes the engine to the UI as commands and events. The tray and
-//! window live in `desktop`, the Android VPN in `android`.
+//! window live in `desktop`, global shortcuts in `shortcuts`, the Android VPN in `android`.
 
 #[cfg(target_os = "android")]
 mod android;
@@ -10,6 +10,8 @@ mod i18n;
 mod links;
 mod logfile;
 mod receive;
+#[cfg(desktop)]
+mod shortcuts;
 mod updates;
 
 use std::collections::HashMap;
@@ -1091,6 +1093,8 @@ pub fn run() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--minimized"])))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
+        .plugin(desktop::window_state())
+        .plugin(shortcuts::plugin())
         .on_window_event(|w, e| {
             // Closing the window keeps Kova running in the tray, like other proxy clients.
             match e {
@@ -1133,6 +1137,8 @@ pub fn run() {
             app.manage(engine.clone());
             #[cfg(desktop)]
             desktop::setup(app, &engine)?;
+            #[cfg(desktop)]
+            shortcuts::setup(app.handle(), &engine.paths.root);
             app.manage(updates::PendingUpdate::default());
             app.manage(backup::Opened::default());
             links::setup(app);
@@ -1146,6 +1152,12 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             page_visible,
+            #[cfg(desktop)]
+            shortcuts::get_shortcuts,
+            #[cfg(desktop)]
+            shortcuts::set_shortcut,
+            #[cfg(desktop)]
+            shortcuts::pause_shortcuts,
             links::take_import_link,
             system_language,
             platform,

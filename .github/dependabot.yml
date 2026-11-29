@@ -1,5 +1,7 @@
 # Weekly pull requests for outdated dependencies, grouped so there are few of them. The
 # workflow actions are pinned to commits, and this is what keeps those pins current.
+# A new version waits a week first, so a bad release is likely to be noticed before it
+# gets here (security updates are not held back).
 # They go to main, which releases are made from: an update left on another branch
 # never reaches a release.
 version: 2
@@ -8,6 +10,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]
@@ -15,6 +19,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 3
     groups:
       cargo:
@@ -24,6 +30,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 3
     groups:
       npm:

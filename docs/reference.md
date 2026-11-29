@@ -18,6 +18,7 @@ Names in bold are the exact texts in the app. Language is English here; the app 
 - **FAQ** (question-mark icon in the title bar): opens the FAQ page in your browser.
 - **Theme** (moon icon): opens the theme picker (see Settings, App).
 - **Close to tray** (the close button, desktop only): hides the window. Kova keeps running. Use **Quit Kova** to end it.
+- The window opens at the size and place you left it, or maximized (desktop only). A place that is no longer on any screen is not used.
 - **Menu** (Android phone): opens the sidebar.
 
 The bar at the bottom (desktop) shows six items: connection state, **Port**, capture (TUN, System proxy, or "Proxy port only"), routing mode, download speed and upload speed. You can hide each one while editing the layout.
@@ -286,6 +287,7 @@ Shows **Mihomo**, **Xray** and **Shoes** with their installed versions. **Check 
 - **Launch at sign-in** (desktop only, default off).
 - **Start in the tray** (desktop only, default off).
 - **Connect on launch** (default off).
+- **Global shortcuts** (desktop only, none set by default): **Connect or disconnect** and **Show or hide the window**. Press **Record shortcut**, then the keys; Esc cancels, and the cross clears one that is set. A shortcut needs Ctrl, Alt, or the Windows or Command key with another key (F13 to F24 work alone). They work while Kova is in the background or in the tray. **Connect or disconnect** does what the Connect button does, so kept direct connections stay. A combination that another program holds is refused. On Linux with Wayland they may not work while other windows are in front.
 - **Backup**: **Save...** and **Restore...**. See Backup and restore below.
 - **Theme**: **Match system**, **Dark** (default), **Light**, **OLED black**, **Dim**, **Warm paper**, **High contrast**, **Night sky**, **Nord**, **Catppuccin**, **Dracula**, **Gruvbox**, **Solarized**.
 - **Layout**: presets and **Edit layout** (see Dashboard).

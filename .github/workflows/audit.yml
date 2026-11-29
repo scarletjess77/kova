@@ -1,6 +1,8 @@
-# Checks Cargo.lock against the RustSec advisory database. Runs weekly, whenever
-# Cargo.lock changes, and by hand. A new advisory fails this workflow only, not the
-# build and test workflow. Actions are pinned to commits.
+# Checks the dependencies with cargo-deny (see deny.toml): the RustSec advisory database,
+# the licenses and where the crates come from. A known vulnerability fails; unmaintained,
+# unsound and yanked crates are shown as warnings, as `cargo audit` shows them. Runs
+# weekly, whenever the dependencies or deny.toml change, and by hand. A new advisory
+# fails this workflow only, not the build and test workflow. Actions are pinned to commits.
 name: Audit
 
 on:
@@ -8,9 +10,9 @@ on:
     - cron: '17 5 * * 1'
   push:
     branches: [main, master, beta]
-    paths: ['Cargo.lock']
+    paths: ['Cargo.lock', '**/Cargo.toml', 'deny.toml', '.github/workflows/audit.yml']
   pull_request:
-    paths: ['Cargo.lock']
+    paths: ['Cargo.lock', '**/Cargo.toml', 'deny.toml', '.github/workflows/audit.yml']
   workflow_dispatch:
 
 permissions:
@@ -21,9 +23,12 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo install cargo-audit --locked
-      - run: cargo audit
+      - run: cargo install cargo-deny --locked --version 0.22.2
+      # The two flags turn those notices into warnings; deny.toml can't do that.
+      - run: cargo deny check --warn unmaintained --warn unsound

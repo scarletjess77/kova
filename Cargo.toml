@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/kova-core", "crates/kova-engine", "crates/kova-service", "src-tauri"]
+# The fuzz targets need a nightly toolchain and are built by cargo-fuzz on their own.
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.4.1"

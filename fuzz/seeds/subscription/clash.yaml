@@ -1,0 +1,3 @@
+proxies:
+  - {name: A, type: trojan, server: a.example, port: 443, password: x}
+  - {name: B, type: vmess, server: b.example, port: 443, uuid: u, network: ws, ws-opts: {path: /}}

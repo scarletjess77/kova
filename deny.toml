@@ -1,0 +1,55 @@
+# What cargo-deny checks in the dependency tree (the Audit workflow runs it):
+#   cargo deny check --warn unmaintained --warn unsound
+# A known vulnerability, a license not listed here or a crate from anywhere but crates.io
+# fails the check. Unmaintained and unsound notices are shown as warnings by those two
+# flags (the config itself can only turn them on or off).
+
+[graph]
+# No `targets`: everything Cargo.lock holds, whatever system it is built for.
+all-features = false
+
+[advisories]
+unmaintained = "all"
+unsound = "all"
+yanked = "warn"
+unused-ignored-advisory = "warn"
+ignore = [
+    { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is unmaintained; it comes with serde_yaml_ng, which reads profiles. Known and accepted until the YAML reader is replaced: the profile checks depend on how it reads merge keys and tags, so the change needs its own testing." },
+]
+
+[licenses]
+# The licenses of the current dependencies, all compatible with Kova's GPL-3.0-or-later.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "bzip2-1.0.6",
+]
+confidence-threshold = 0.8
+# GPL for Kova's own crates only: a dependency under it should be a decision, not a surprise.
+exceptions = [
+    { crate = "kova", allow = ["GPL-3.0-or-later"] },
+    { crate = "kova-core", allow = ["GPL-3.0-or-later"] },
+    { crate = "kova-engine", allow = ["GPL-3.0-or-later"] },
+    { crate = "kova-service", allow = ["GPL-3.0-or-later"] },
+]
+
+[bans]
+# Tauri's tree has many crates in two versions; nothing here can settle that.
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

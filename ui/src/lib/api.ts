@@ -131,6 +131,11 @@ export interface Status {
   draining: number | null;
 }
 
+export type ShortcutAction = 'connect' | 'window';
+/** The user's global shortcuts as saved (`control+alt+KeyK`), the ones the system did not
+ *  give to Kova, and whether this is a Wayland session, where they are limited. */
+export interface ShortcutView { connect: string | null; window: string | null; failed: ShortcutAction[]; wayland: boolean }
+
 /** A newer Kova release. */
 export interface UpdateInfo { version: string; date: string | null; body: string | null }
 
@@ -247,6 +252,11 @@ export const api = {
   updateGeodata: () => invoke<GeoMarker>('update_geodata'),
   windowAction: (action: 'minimize' | 'maximize' | 'hide') => invoke<void>('window_action', { action }),
   quit: () => invoke<void>('quit'),
+  getShortcuts: () => invoke<ShortcutView>('get_shortcuts'),
+  /** `keys` null clears it. */
+  setShortcut: (action: ShortcutAction, keys: string | null) => invoke<ShortcutView>('set_shortcut', { action, keys }),
+  /** Lets Kova's shortcuts go while a new one is recorded. */
+  pauseShortcuts: (paused: boolean) => invoke<void>('pause_shortcuts', { paused }),
   checkUpdate: () => invoke<UpdateInfo | null>('check_update'),
   installUpdate: () => invoke<void>('install_update'),
   systemLanguage: () => invoke<string>('system_language'),

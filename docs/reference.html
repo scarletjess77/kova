@@ -164,6 +164,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>FAQ</strong> (question-mark icon in the title bar): opens the FAQ page in your browser.</li>
 <li><strong>Theme</strong> (moon icon): opens the theme picker (see Settings, App).</li>
 <li><strong>Close to tray</strong> (the close button, desktop only): hides the window. Kova keeps running. Use <strong>Quit Kova</strong> to end it.</li>
+<li>The window opens at the size and place you left it, or maximized (desktop only). A place that is no longer on any screen is not used.</li>
 <li><strong>Menu</strong> (Android phone): opens the sidebar.</li>
 </ul>
 <p>The bar at the bottom (desktop) shows six items: connection state, <strong>Port</strong>, capture (TUN, System proxy, or &quot;Proxy port only&quot;), routing mode, download speed and upload speed. You can hide each one while editing the layout.</p>
@@ -395,6 +396,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Launch at sign-in</strong> (desktop only, default off).</li>
 <li><strong>Start in the tray</strong> (desktop only, default off).</li>
 <li><strong>Connect on launch</strong> (default off).</li>
+<li><strong>Global shortcuts</strong> (desktop only, none set by default): <strong>Connect or disconnect</strong> and <strong>Show or hide the window</strong>. Press <strong>Record shortcut</strong>, then the keys; Esc cancels, and the cross clears one that is set. A shortcut needs Ctrl, Alt, or the Windows or Command key with another key (F13 to F24 work alone). They work while Kova is in the background or in the tray. <strong>Connect or disconnect</strong> does what the Connect button does, so kept direct connections stay. A combination that another program holds is refused. On Linux with Wayland they may not work while other windows are in front.</li>
 <li><strong>Backup</strong>: <strong>Save...</strong> and <strong>Restore...</strong>. See Backup and restore below.</li>
 <li><strong>Theme</strong>: <strong>Match system</strong>, <strong>Dark</strong> (default), <strong>Light</strong>, <strong>OLED black</strong>, <strong>Dim</strong>, <strong>Warm paper</strong>, <strong>High contrast</strong>, <strong>Night sky</strong>, <strong>Nord</strong>, <strong>Catppuccin</strong>, <strong>Dracula</strong>, <strong>Gruvbox</strong>, <strong>Solarized</strong>.</li>
 <li><strong>Layout</strong>: presets and <strong>Edit layout</strong> (see Dashboard).</li>
@@ -545,6 +547,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Вопросы и ответы</strong> (значок вопросительного знака в заголовке): открывает страницу вопросов и ответов в браузере.</li>
 <li><strong>Тема</strong> (значок луны): открывает выбор темы (см. «Настройки», «Приложение»).</li>
 <li><strong>Свернуть в трей</strong> (кнопка закрытия, только на компьютере): скрывает окно. Kova продолжает работать. Чтобы завершить её, используйте <strong>Выйти из Kova</strong>.</li>
+<li>Окно открывается того же размера и на том же месте, где вы его оставили, или развёрнутым (только на компьютере). Место, которого больше нет ни на одном экране, не используется.</li>
 <li><strong>Меню</strong> (телефон на Android): открывает боковую панель.</li>
 </ul>
 <p>Нижняя строка (на компьютере) показывает шесть элементов: состояние подключения, <strong>Порт</strong>, перехват (TUN, системный прокси или «Только порт прокси»), режим маршрутизации, скорость загрузки и скорость отдачи. Каждый можно скрыть при настройке вида.</p>
@@ -776,6 +779,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Запускать при входе в систему</strong> (только на компьютере, по умолчанию выключено).</li>
 <li><strong>Запускать свёрнутой в трей</strong> (только на компьютере, по умолчанию выключено).</li>
 <li><strong>Подключаться при запуске</strong> (по умолчанию выключено).</li>
+<li><strong>Глобальные сочетания клавиш</strong> (только на компьютере, по умолчанию не назначены): <strong>Подключить или отключить</strong> и <strong>Показать или скрыть окно</strong>. Нажмите <strong>Записать сочетание</strong>, затем клавиши; Esc отменяет, а крестик убирает назначенное. Сочетанию нужен Ctrl, Alt, клавиша Windows или Command вместе с другой клавишей (F13–F24 работают и одни). Они действуют, когда Kova в фоне или в трее. <strong>Подключить или отключить</strong> делает то же, что кнопка подключения, поэтому сохраняемые прямые соединения остаются. Сочетание, занятое другой программой, не принимается. В Linux с Wayland они могут не срабатывать, когда активны другие окна.</li>
 <li><strong>Резервная копия</strong>: <strong>Сохранить…</strong> и <strong>Восстановить…</strong>. См. «Резервная копия и восстановление» ниже.</li>
 <li><strong>Тема</strong>: <strong>Как в системе</strong>, <strong>Тёмная</strong> (по умолчанию), <strong>Светлая</strong>, <strong>Чёрная OLED</strong>, <strong>Приглушённая</strong>, <strong>Тёплая бумага</strong>, <strong>Высокий контраст</strong>, <strong>Ночное небо</strong>, <strong>Nord</strong>, <strong>Catppuccin</strong>, <strong>Dracula</strong>, <strong>Gruvbox</strong>, <strong>Solarized</strong>.</li>
 <li><strong>Вид</strong>: готовые виды и <strong>Настроить вид</strong> (см. «Главная»).</li>
@@ -926,6 +930,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>پرسش‌های متداول</strong> (نماد علامت سؤال در نوار عنوان): صفحهٔ پرسش‌های متداول را در مرورگرتان باز می‌کند.</li>
 <li><strong>پوسته</strong> (نماد ماه): انتخابگر پوسته را باز می‌کند (تنظیمات، برنامه را ببینید).</li>
 <li><strong>بستن به سینی سیستم</strong> (دکمهٔ بستن، فقط رایانه): پنجره را پنهان می‌کند. Kova به کارش ادامه می‌دهد. برای پایان دادن از <strong>خروج از Kova</strong> استفاده کنید.</li>
+<li>پنجره با همان اندازه و در همان جایی که گذاشته بودید، یا بیشینه‌شده، باز می‌شود (فقط رایانه). جایی که دیگر روی هیچ صفحه‌نمایشی نیست به کار نمی‌رود.</li>
 <li><strong>منو</strong> (گوشی اندروید): نوار کناری را باز می‌کند.</li>
 </ul>
 <p>نوار پایین (رایانه) شش مورد را نشان می‌دهد: وضعیت اتصال، <strong>پورت</strong>، گرفتن ترافیک (TUN، پراکسی سیستم یا «فقط پورت پراکسی»)، حالت مسیریابی، سرعت دریافت و سرعت ارسال. هنگام ویرایش چیدمان می‌توانید هر کدام را پنهان کنید.</p>
@@ -1157,6 +1162,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>اجرا هنگام ورود به سیستم</strong> (فقط رایانه، به‌طور پیش‌فرض خاموش).</li>
 <li><strong>شروع در سینی سیستم</strong> (فقط رایانه، به‌طور پیش‌فرض خاموش).</li>
 <li><strong>اتصال هنگام اجرا</strong> (به‌طور پیش‌فرض خاموش).</li>
+<li><strong>میان‌برهای سراسری</strong> (فقط رایانه، به‌طور پیش‌فرض هیچ‌کدام تنظیم نیست): <strong>اتصال یا قطع اتصال</strong> و <strong>نمایش یا پنهان کردن پنجره</strong>. <strong>ثبت میان‌بر</strong> را بزنید و سپس کلیدها را فشار دهید؛ Esc انصراف می‌دهد و ضربدر میان‌بر تنظیم‌شده را پاک می‌کند. میان‌بر باید Ctrl یا Alt یا کلید Windows یا Command را همراه با کلیدی دیگر داشته باشد (F13 تا F24 به‌تنهایی هم کار می‌کنند). وقتی Kova در پس‌زمینه یا سینی سیستم است هم کار می‌کنند. <strong>اتصال یا قطع اتصال</strong> همان کار دکمهٔ اتصال را می‌کند، پس اتصال‌های مستقیمِ نگه‌داشته‌شده می‌مانند. ترکیبی که برنامهٔ دیگری گرفته باشد پذیرفته نمی‌شود. در لینوکس با Wayland ممکن است وقتی پنجره‌های دیگر جلو هستند کار نکنند.</li>
 <li><strong>نسخهٔ پشتیبان</strong>: <strong>ذخیره…</strong> و <strong>بازگردانی…</strong>. «پشتیبان‌گیری و بازگردانی» را در پایین ببینید.</li>
 <li><strong>پوسته</strong>: <strong>مطابق سیستم</strong>، <strong>تیره</strong> (پیش‌فرض)، <strong>روشن</strong>، <strong>مشکی OLED</strong>، <strong>کم‌نور</strong>، <strong>کاغذ گرم</strong>، <strong>کنتراست بالا</strong>، <strong>آسمان شب</strong>، <strong>Nord</strong>، <strong>Catppuccin</strong>، <strong>Dracula</strong>، <strong>Gruvbox</strong>، <strong>Solarized</strong>.</li>
 <li><strong>چیدمان</strong>: چیدمان‌های آماده و <strong>ویرایش چیدمان</strong> (داشبورد را ببینید).</li>
@@ -1307,6 +1313,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>常见问题</strong>（标题栏中的问号图标）：在浏览器中打开常见问题页面。</li>
 <li><strong>主题</strong>（月亮图标）：打开主题选择器（见“设置”中的“应用”）。</li>
 <li><strong>关闭到托盘</strong>（关闭按钮，仅电脑）：隐藏窗口。Kova 继续运行。要结束它请使用 <strong>退出 Kova</strong>。</li>
+<li>窗口按你上次离开时的大小和位置打开，或保持最大化（仅电脑）。如果那个位置已不在任何屏幕上，则不使用它。</li>
 <li><strong>菜单</strong>（Android 手机）：打开侧边栏。</li>
 </ul>
 <p>底部状态栏（电脑）显示六项：连接状态、<strong>端口</strong>、流量接管方式（TUN、系统代理或“仅代理端口”）、路由模式、下载速度和上传速度。编辑布局时可以逐项隐藏。</p>
@@ -1538,6 +1545,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>登录时启动</strong>（仅电脑，默认关闭）。</li>
 <li><strong>启动到托盘</strong>（仅电脑，默认关闭）。</li>
 <li><strong>启动时连接</strong>（默认关闭）。</li>
+<li><strong>全局快捷键</strong>（仅电脑，默认均未设置）：<strong>连接或断开连接</strong> 和 <strong>显示或隐藏窗口</strong>。按 <strong>录制快捷键</strong>，然后按下按键；Esc 取消，叉号清除已设置的快捷键。快捷键需要 Ctrl、Alt、Windows 键或 Command 键与另一个按键组合（F13 到 F24 可单独使用）。Kova 在后台或托盘中时同样有效。<strong>连接或断开连接</strong> 与连接按钮的作用相同，因此保留的直连连接不受影响。被其他程序占用的组合键会被拒绝。在使用 Wayland 的 Linux 上，当其他窗口位于前台时可能无效。</li>
 <li><strong>备份</strong>：<strong>保存…</strong> 和 <strong>恢复…</strong>。见下文“备份和恢复”。</li>
 <li><strong>主题</strong>：<strong>跟随系统</strong>、<strong>深色</strong>（默认）、<strong>浅色</strong>、<strong>OLED 纯黑</strong>、<strong>暗淡</strong>、<strong>暖纸</strong>、<strong>高对比度</strong>、<strong>夜空</strong>、<strong>Nord</strong>、<strong>Catppuccin</strong>、<strong>Dracula</strong>、<strong>Gruvbox</strong>、<strong>Solarized</strong>。</li>
 <li><strong>布局</strong>：预设和 <strong>编辑布局</strong>（见“仪表盘”）。</li>

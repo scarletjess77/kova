@@ -1,0 +1,221 @@
+---
+source: crates/kova-core/tests/snapshots.rs
+expression: mihomo(&everything_on())
+---
+mixed-port: 7890
+allow-lan: true
+bind-address: '*'
+mode: rule
+log-level: info
+ipv6: true
+unified-delay: true
+tcp-concurrent: true
+find-process-mode: always
+external-controller: 127.0.0.1:9097
+secret: snapshot-controller-secret-000000
+geodata-mode: true
+geodata-loader: standard
+geo-auto-update: false
+geo-update-interval: 24
+geox-url:
+  geoip: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat
+  geosite: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
+  mmdb: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb
+  asn: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb
+profile:
+  store-selected: true
+  store-fake-ip: true
+authentication:
+- kova:snapshot-local-password
+skip-auth-prefixes:
+- 127.0.0.0/8
+- ::1/128
+sniffer:
+  enable: true
+  parse-pure-ip: true
+  sniff:
+    HTTP:
+      ports:
+      - 80
+      - 8080-8880
+      override-destination: true
+    TLS:
+      ports:
+      - 443
+      - 8443
+    QUIC:
+      ports:
+      - 443
+      - 8443
+  skip-domain:
+  - Mijia Cloud
+  - +.push.apple.com
+dns:
+  enable: true
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-filter:
+  - '*.lan'
+  - +.local
+  - +.localhost
+  - +.home.arpa
+  - +.msftconnecttest.com
+  - +.msftncsi.com
+  - time.*.com
+  - +.ntp.org
+  - +.pool.ntp.org
+  - +.stun.*.*
+  - +.stun.*.*.*
+  - localhost.ptlogin2.qq.com
+  - +.xboxlive.com
+  - +.nintendo.net
+  - +.playstation.net
+  default-nameserver:
+  - 1.1.1.1
+  - 8.8.8.8
+  - 77.88.8.8
+  nameserver:
+  - https://1.1.1.1/dns-query
+  - https://dns.google/dns-query
+  proxy-server-nameserver:
+  - https://common.dot.dns.yandex.net/dns-query
+  - 77.88.8.8
+  direct-nameserver:
+  - https://common.dot.dns.yandex.net/dns-query
+  - 77.88.8.8
+  fake-ip-range6: fdfe:dcba:9877::/64
+  nameserver-policy:
+    geosite:category-ru:
+    - https://common.dot.dns.yandex.net/dns-query
+    - 77.88.8.8
+tun:
+  enable: true
+  stack: mixed
+  auto-route: true
+  auto-redirect: '<on Linux>'
+  auto-detect-interface: true
+  strict-route: true
+  dns-hijack:
+  - any:53
+  - tcp://any:53
+  mtu: 9000
+proxies:
+- name: NL Reality
+  type: vless
+  server: a.example
+  port: 443
+  udp: true
+  uuid: b831381d-6324-4d53-ad4f-8cda48b30811
+  flow: xtls-rprx-vision
+  packet-encoding: xudp
+  tls: true
+  servername: front.example
+  client-fingerprint: chrome
+  reality-opts:
+    public-key: PUBLICKEY
+    short-id: ab12
+    support-x25519mlkem768: true
+  dialer-proxy: Kova anti-DPI
+- name: DE WebSocket
+  type: trojan
+  server: b.example
+  port: 443
+  udp: true
+  password: password
+  sni: b.example
+  network: ws
+  ws-opts:
+    path: /ws
+    headers:
+      Host: cdn.example
+  dialer-proxy: Kova anti-DPI
+- name: US Shadowsocks
+  type: ss
+  server: c.example
+  port: 8388
+  udp: true
+  cipher: aes-256-gcm
+  password: password
+  dialer-proxy: Kova anti-DPI
+- name: JP Hysteria2
+  type: hysteria2
+  server: d.example
+  port: 443
+  udp: true
+  password: password
+  obfs: salamander
+  obfs-password: obfs
+  sni: d.example
+  dialer-proxy: Kova anti-DPI
+- name: FI XHTTP
+  type: socks5
+  server: 127.0.0.1
+  port: 17001
+  udp: true
+  username: kova
+  password: snapshot-local-password
+- name: Kova anti-DPI
+  type: socks5
+  server: 127.0.0.1
+  port: 17100
+  udp: true
+  username: kova
+  password: snapshot-local-password
+proxy-groups:
+- name: Proxy
+  type: select
+  proxies:
+  - Auto
+  - Fallback
+  - NL Reality
+  - DE WebSocket
+  - US Shadowsocks
+  - JP Hysteria2
+  - FI XHTTP
+- name: Auto
+  type: url-test
+  proxies:
+  - NL Reality
+  - DE WebSocket
+  - US Shadowsocks
+  - JP Hysteria2
+  - FI XHTTP
+  url: https://www.gstatic.com/generate_204
+  interval: 300
+  tolerance: 50
+  lazy: true
+- name: Fallback
+  type: fallback
+  proxies:
+  - NL Reality
+  - DE WebSocket
+  - US Shadowsocks
+  - JP Hysteria2
+  - FI XHTTP
+  url: https://www.gstatic.com/generate_204
+  interval: 300
+  lazy: true
+- name: US · fastest
+  type: url-test
+  proxies:
+  - US Shadowsocks
+  url: https://www.gstatic.com/generate_204
+  interval: 300
+  tolerance: 50
+  lazy: true
+rules:
+- DOMAIN-SUFFIX,netflix.com,US · fastest
+- PROCESS-NAME,game.exe,DIRECT
+- DOMAIN-SUFFIX,ru,DIRECT
+- DOMAIN-SUFFIX,xn--p1ai,DIRECT
+- DOMAIN-SUFFIX,su,DIRECT
+- GEOSITE,category-ru,DIRECT
+- GEOIP,RU,DIRECT
+- GEOSITE,category-ads-all,REJECT
+- GEOSITE,private,DIRECT
+- IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+- IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+- IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+- IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+- MATCH,Proxy

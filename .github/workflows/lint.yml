@@ -1,0 +1,30 @@
+# Checks the workflows themselves with zizmor: unpinned actions, too broad permissions,
+# text from outside put into scripts and the like. Runs when anything in .github changes,
+# weekly (new advisories about actions), and by hand. Findings accepted on purpose are
+# listed, with why, in .github/zizmor.yml. Actions are pinned to commits.
+name: Lint workflows
+
+on:
+  schedule:
+    - cron: '47 5 * * 1'
+  push:
+    branches: [main, master, beta]
+    paths: ['.github/**']
+  pull_request:
+    paths: ['.github/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  zizmor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: pipx run zizmor==1.33.1 .github/
+        env:
+          # For the checks that ask GitHub whether a pinned commit is what it claims.
+          GH_TOKEN: ${{ github.token }}

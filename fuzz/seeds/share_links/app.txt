@@ -1,0 +1,1 @@
+kova://import/https%3A%2F%2Fsub.example%2Fx

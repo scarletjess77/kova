@@ -1,0 +1,48 @@
+# Fuzz targets for what Kova reads from strangers. Run with cargo-fuzz on a nightly
+# toolchain, from the repository root:
+#   cargo +nightly fuzz run subscription fuzz/corpus/subscription fuzz/seeds/subscription
+# Not part of the workspace: libFuzzer builds only this way.
+[package]
+name = "kova-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+kova-core = { path = "../crates/kova-core" }
+libfuzzer-sys = "0.4.13"
+serde_yaml_ng = "0.10.0"
+
+[workspace]
+
+[[bin]]
+name = "subscription"
+path = "fuzz_targets/subscription.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "share_links"
+path = "fuzz_targets/share_links.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "merge_clash"
+path = "fuzz_targets/merge_clash.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sanitize_for_service"
+path = "fuzz_targets/sanitize_for_service.rs"
+test = false
+doc = false
+bench = false

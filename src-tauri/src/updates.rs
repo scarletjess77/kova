@@ -233,6 +233,7 @@ pub async fn install_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R
     if st.running || st.draining.is_some() {
         engine.stop().await?;
     }
+    crate::desktop::save_window_state(&app);
     update.install(bytes).map_err(update_error)?;
     // Windows has already closed Kova to run the installer; elsewhere start the new one.
     app.restart()

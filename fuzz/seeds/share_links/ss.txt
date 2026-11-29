@@ -1,0 +1,1 @@
+ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@a.example:8388?plugin=obfs-local%3Bobfs%3Dtls#N
