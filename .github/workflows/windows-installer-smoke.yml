@@ -1,0 +1,44 @@
+name: Windows 0.4.1 installer smoke
+
+on:
+  push:
+    branches: [qa/v0.4.1-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - run: npm ci
+      - name: Bundle the pinned release cores
+        run: cargo run -q -p kova-engine --example bundle_cores -- src-tauri/resources/cores
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build the unsigned 0.4.1 NSIS candidate
+        shell: pwsh
+        run: |
+          $config = Join-Path $env:RUNNER_TEMP kova-smoke-tauri.json
+          '{"bundle":{"createUpdaterArtifacts":false,"resources":{"resources/cores/":"cores/"}}}' |
+            Set-Content -LiteralPath $config -Encoding utf8
+          npm run tauri -- build --bundles nsis --config $config
+      - name: Run unsigned pre-tag smoke preflight
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          ./scripts/windows-installer-smoke.ps1 `
+            -CandidateInstaller target/release/bundle/nsis/Kova_0.4.1_x64-setup.exe `
+            -CandidateApp target/release/kova.exe `
+            -StagedCores src-tauri/resources/cores
