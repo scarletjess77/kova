@@ -44,6 +44,12 @@ With **Switch away from a dead node** (on by default) Kova moves to the fastest 
 ### How do I choose a server?
 On the **Dashboard**, **Quick switch**, or on **Proxies** click a server in a select group. Star servers you use often (new in 0.3.0) and press **Favorites** to see only those.
 
+### Does switching server drop connections that go direct?
+No. Switching the server (also the automatic move away from a dead node) ends only the connections that go through the proxy, so they continue on the new server. A program that your rules send **Direct**, such as a game, keeps its connection, with TUN or the system proxy. This holds when Mihomo is the core in front; with the Xray core, Kova restarts it for each switch and every connection ends. Changing the routing mode to **Direct** also keeps them, while **Rule** and **Global** end every open connection, because a direct one may have to move to the proxy; on Android every mode change restarts the core and ends every connection. With Mihomo in front on a computer, changing rules (your rules, presets, torrent clients) does not restart the connection, and new connections follow the new rules. Open connections that the new rules would route otherwise are closed, direct ones too: those the final catch-all rule decided, those whose rule was removed or now sends them elsewhere, and those that a rule now placed before theirs takes, or may take and send another way (the ad block, for one). The rest stay, so give a game its own app rule to keep it connected through rule changes. **Switch to a faster server** and the latency test address change no rules, so none of these are closed for them. Connections through servers from a proxy provider are the exception: Mihomo closes them whenever it loads a new config. Other settings, and any rule change on Android or with the Xray core, still restart the connection, which ends every open connection; **Disconnect** ends them too, unless you keep direct connections alive (next question). With TUN on Windows, an older Kova service also makes Kova restart the connection.
+
+### Can a game stay connected when I disconnect?
+Yes, if it goes **Direct**. Turn on **Settings > Network > Keep direct connections alive after disconnecting** and choose a **Time limit**. After you disconnect, connections through a server close at once, and Kova keeps its core only for the direct ones that were open, until they end or the time runs out. **Disconnect now** ends them sooner. It is off by default, needs Mihomo in front and is not on Android.
+
 ## Subscriptions and profiles
 
 ### Does Kova allow http:// subscriptions?
@@ -53,7 +59,7 @@ Yes, both `http://` and `https://` addresses are accepted for the subscription i
 Kova shows the reason. Common ones: "The server refused access (401 or 403). The subscription may have expired"; "Nothing found at that address (404)"; "The server took too long to answer"; "The server sent something that is not a subscription"; "No servers found in it". A subscription larger than 20 MB is refused. Providers choose the format by User-Agent; if you get the wrong format, try another **User-Agent** in the profile (for example `v2rayNG/1.10.0`). A provider may also need **Extra headers**.
 
 ### How often do subscriptions update?
-The profile's **Auto-update** setting: off, or every 1 hour up to every 3 days. New subscriptions use the provider's interval, or 12 hours. **Update now** and **Update all** run it by hand.
+The profile's **Auto-update** setting: off, or every 1 hour up to every 3 days. New subscriptions use the provider's interval, or 12 hours. **Update now** and **Update all** run it by hand. An update changes a running connection only when something the connection uses has changed: servers, rules, groups, other settings in the config, or a provider's server list. Changes to servers, rules and groups are loaded into the running core: connections through a server that was removed or changed are closed, as are those through a group that was removed or may now choose otherwise, direct ones too (Mihomo also closes those through any proxy provider's servers), and when the rules changed, so are the open connections, direct ones too, that the new rules would route otherwise (see **Does switching server drop connections that go direct?**). The other connections stay open. The connection restarts, ending every open connection, when other settings in the config changed, when a server run by the Xray or Shoes helper changed, on Android, with the Xray core in front, or when loading fails. With TUN on a computer, or with more than 64 proxy providers, Kova cannot compare the providers' server lists, so every update of a profile that uses proxy providers reconnects. **Update now** and **Update all** work the same way. After a failed update, automatic updating waits 15 minutes, then twice as long after each further failure, up to 6 hours or the update interval if that is shorter. Pressing **Connect** or editing the profile starts the wait over.
 
 ### Can I use several profiles at once?
 Yes: **Profiles → All profiles → Use all profiles together** merges their servers into one list. Tick which profiles to include.
@@ -89,11 +95,11 @@ A beta feature (**Rules → Smart routing**, off by default) that learns sites t
 
 ## TUN and the Kova service
 
-### Why does the Kova service exist, and why does it start with Windows?
-TUN needs system rights. Instead of running the whole app as administrator, Kova installs a small Windows service that only starts and stops Mihomo. It is set to start automatically so TUN works whenever you connect. You can remove it in **Settings → TUN mode → Remove**.
+### Why does the Kova service exist, and when does it run?
+TUN needs system rights. Instead of running the whole app as administrator, Kova installs a small Windows service that only runs Mihomo. It does not run all the time: Kova starts it when a TUN connection needs it, and it stops itself after about five minutes with no connection and nothing to do. Opening Kova or its Settings does not start it. For this, installing lets users signed in at the computer start the service, but not stop or change it. A service installed by an older Kova starts with Windows and goes on doing so until it is installed again, as updating Kova normally does. You can remove it in **Settings → TUN mode → Remove**.
 
 ### What does "Repair or update" do?
-It re-installs the service. It appears when the service is not running or was installed by another Kova build. Windows asks for administrator approval once.
+It re-installs the service. It appears when the service was installed by another Kova build, or is not running and Kova can’t start it (it is disabled, or an older Kova installed it). Windows asks for administrator approval once.
 
 ### How do I use TUN on Linux and macOS?
 Linux: **Settings → TUN mode → Give rights** (asks for your password once). macOS: TUN needs Kova started with `sudo` for now; the system proxy works without it.

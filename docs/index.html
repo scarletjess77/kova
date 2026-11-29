@@ -676,7 +676,7 @@ p { text-wrap: pretty; }
       <div class="safe"><svg class="i"><use href="#i-refresh"/></svg><b data-t="sf2">Proxy settings restored</b><p data-t="sf2.p">On disconnect, on quit, and on the next launch after a crash.</p></div>
       <div class="safe"><svg class="i"><use href="#i-x"/></svg><b data-t="sf3">No leftover processes</b><p data-t="sf3.p">Cores run inside a Windows Job Object, so they close together with the app.</p></div>
       <div class="safe"><svg class="i"><use href="#i-key"/></svg><b data-t="sf4">Locked local ports</b><p data-t="sf4.p">The core’s controller and Kova’s own ports need a secret made for your install. On Android so does the proxy port, so other apps can’t use it.</p></div>
-      <div class="safe"><svg class="i"><use href="#i-shield"/></svg><b data-t="sf5">TUN without running as admin</b><p data-t="sf5.p">A small Windows service only starts and stops Mihomo. The rest of Kova runs as you.</p></div>
+      <div class="safe"><svg class="i"><use href="#i-shield"/></svg><b data-t="sf5">TUN without running as admin</b><p data-t="sf5.p">A small Windows service only runs Mihomo. The rest of Kova runs as you.</p></div>
       <div class="safe"><svg class="i"><use href="#i-down"/></svg><b data-t="sf6">Signed updates</b><p data-t="sf6.p">Kova checks for updates on launch and installs one only if it is signed with the project’s key.</p></div>
     </div>
   </div>
@@ -745,6 +745,8 @@ p { text-wrap: pretty; }
       <a href="https://github.com/scarletjess77/kova" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/scarletjess77/kova/releases" target="_blank" rel="noopener" data-t="ft.releases">Releases</a>
       <a href="https://github.com/scarletjess77/kova/issues" target="_blank" rel="noopener" data-t="ft.issues">Report a problem</a>
+      <a href="faq.html" data-t="ft.faq">FAQ</a>
+      <a href="reference.html" data-t="ft.reference">Options reference</a>
       <a href="providers.html" data-t="ft.providers">For VPN providers</a>
     </nav>
   </div>
@@ -809,7 +811,7 @@ p { text-wrap: pretty; }
     'sf2': 'Прокси восстанавливается', 'sf2.p': 'При отключении, при выходе и при следующем запуске после сбоя.',
     'sf3': 'Без брошенных процессов', 'sf3.p': 'Ядра работают внутри Windows Job Object и закрываются вместе с приложением.',
     'sf4': 'Закрытые локальные порты', 'sf4.p': 'Управление ядром и собственные порты Kova требуют секрет, созданный для вашей установки. На Android — и порт прокси, чтобы им не пользовались другие приложения.',
-    'sf5': 'TUN без прав администратора', 'sf5.p': 'Небольшая служба Windows только запускает и останавливает Mihomo. Остальная Kova работает от вашего имени.',
+    'sf5': 'TUN без прав администратора', 'sf5.p': 'Небольшая служба Windows занимается только Mihomo. Остальная Kova работает от вашего имени.',
     'sf6': 'Подписанные обновления', 'sf6.p': 'Kova проверяет обновления при запуске и устанавливает их, только если они подписаны ключом проекта.',
     'dl.eyebrow': 'Скачать', 'dl.title': 'Установите Kova',
     'dl.btn': 'Скачать',
@@ -827,7 +829,7 @@ p { text-wrap: pretty; }
     'os.eyebrow': 'Открытый код', 'os.title': 'Бесплатно и без регистрации',
     'os.p': 'Kova — свободная программа под лицензией GPL-3.0. Без рекламы, слежки и учётных записей. Сама по себе она обращается только к GitHub (обновления, ядра и данные маршрутизации), к ipwho.is для карточки точки выхода и к адресу вашей подписки.',
     'os.support': 'Поддержать Kova', 'os.support.p': 'Если Kova вам помогает, можно поддержать разработку в TON.', 'os.tonkeeper': 'Открыть в Tonkeeper',
-    'ft.releases': 'Выпуски', 'ft.issues': 'Сообщить о проблеме', 'ft.providers': 'Для VPN-провайдеров',
+    'ft.releases': 'Выпуски', 'ft.issues': 'Сообщить о проблеме', 'ft.providers': 'Для VPN-провайдеров', 'ft.faq': 'Вопросы и ответы', 'ft.reference': 'Справочник параметров',
   };
   const FA = {
     'nav.cores': 'دو هسته', 'nav.smart': 'مسیریابی هوشمند', 'nav.import': 'وارد کردن', 'nav.safety': 'امنیت', 'nav.guide': 'راهنما', 'nav.download': 'دانلود',
@@ -881,7 +883,7 @@ p { text-wrap: pretty; }
     'sf2': 'بازگرداندن پراکسی', 'sf2.p': 'هنگام قطع اتصال، هنگام خروج و در اجرای بعدی پس از خرابی.',
     'sf3': 'بدون فرایند رهاشده', 'sf3.p': 'هسته‌ها داخل یک Job Object ویندوز اجرا می‌شوند و همراه برنامه بسته می‌شوند.',
     'sf4': 'پورت‌های محلی بسته', 'sf4.p': 'کنترل هسته و پورت‌های خود Kova به رمزی نیاز دارند که برای نصب شما ساخته شده است. در اندروید پورت پراکسی هم، تا برنامه‌های دیگر از آن استفاده نکنند.',
-    'sf5': 'TUN بدون دسترسی مدیر', 'sf5.p': 'یک سرویس کوچک ویندوز فقط Mihomo را روشن و خاموش می‌کند. بقیهٔ Kova با حساب شما اجرا می‌شود.',
+    'sf5': 'TUN بدون دسترسی مدیر', 'sf5.p': 'یک سرویس کوچک ویندوز فقط Mihomo را اجرا می‌کند. بقیهٔ Kova با حساب شما اجرا می‌شود.',
     'sf6': 'به‌روزرسانی‌های امضاشده', 'sf6.p': 'Kova هنگام اجرا به‌روزرسانی‌ها را بررسی می‌کند و فقط اگر با کلید پروژه امضا شده باشند نصبشان می‌کند.',
     'dl.eyebrow': 'دانلود', 'dl.title': 'نصب Kova',
     'dl.btn': 'دانلود',
@@ -899,7 +901,7 @@ p { text-wrap: pretty; }
     'os.eyebrow': 'متن‌باز', 'os.title': 'رایگان و بدون ثبت‌نام',
     'os.p': 'Kova نرم‌افزار آزاد با مجوز GPL-3.0 است. بدون تبلیغ، ردیابی یا حساب کاربری. خودش فقط با GitHub (به‌روزرسانی‌ها، هسته‌ها و داده‌های مسیریابی)، با ipwho.is برای کارت نقطهٔ خروج و با نشانی اشتراک شما تماس می‌گیرد.',
     'os.support': 'حمایت از Kova', 'os.support.p': 'اگر Kova به شما کمک می‌کند، می‌توانید با TON از توسعهٔ آن حمایت کنید.', 'os.tonkeeper': 'باز کردن در Tonkeeper',
-    'ft.releases': 'انتشارها', 'ft.issues': 'گزارش مشکل', 'ft.providers': 'برای ارائه‌دهندگان VPN',
+    'ft.releases': 'انتشارها', 'ft.issues': 'گزارش مشکل', 'ft.providers': 'برای ارائه‌دهندگان VPN', 'ft.faq': 'پرسش‌های متداول', 'ft.reference': 'مرجع گزینه‌ها',
   };
   const ZH = {
     'nav.cores': '双内核', 'nav.smart': '智能路由', 'nav.import': '导入', 'nav.safety': '安全', 'nav.guide': '指南', 'nav.download': '下载',
@@ -953,7 +955,7 @@ p { text-wrap: pretty; }
     'sf2': '代理会被恢复', 'sf2.p': '断开连接时、退出时，以及崩溃后的下次启动时。',
     'sf3': '不留后台进程', 'sf3.p': '内核运行在 Windows Job Object 中，随应用一起关闭。',
     'sf4': '受保护的本地端口', 'sf4.p': '内核控制和 Kova 自己的端口需要为你的安装生成的密钥。在 Android 上代理端口也是如此，防止其他应用使用它。',
-    'sf5': '无需管理员权限的 TUN', 'sf5.p': '一个小型 Windows 服务只负责启动和停止 Mihomo。Kova 的其余部分以你的身份运行。',
+    'sf5': '无需管理员权限的 TUN', 'sf5.p': '一个小型 Windows 服务只负责运行 Mihomo。Kova 的其余部分以你的身份运行。',
     'sf6': '签名的更新', 'sf6.p': 'Kova 启动时检查更新，只安装用项目密钥签名的更新。',
     'dl.eyebrow': '下载', 'dl.title': '安装 Kova',
     'dl.btn': '下载',
@@ -971,7 +973,7 @@ p { text-wrap: pretty; }
     'os.eyebrow': '开源', 'os.title': '免费，无需注册',
     'os.p': 'Kova 是采用 GPL-3.0 许可证的自由软件。无广告、无追踪、无账户。它本身只会连接 GitHub（更新、内核和路由数据）、用于“出口”卡片的 ipwho.is，以及你的订阅地址。',
     'os.support': '支持 Kova', 'os.support.p': '如果 Kova 对你有帮助，可以用 TON 支持开发。', 'os.tonkeeper': '在 Tonkeeper 中打开',
-    'ft.releases': '版本', 'ft.issues': '报告问题', 'ft.providers': '面向 VPN 服务商',
+    'ft.releases': '版本', 'ft.issues': '报告问题', 'ft.providers': '面向 VPN 服务商', 'ft.faq': '常见问题', 'ft.reference': '选项参考',
   };
   const TR = { ru: RU, fa: FA, zh: ZH };
 

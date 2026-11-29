@@ -1,0 +1,1683 @@
+<!doctype html>
+<!-- Made by scripts/build-docs.mjs from docs/reference*.md. Do not edit by hand. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kova options reference</title>
+<meta name="description" content="Kova options reference. This page lists what you can see and change in Kova, page by page, in the order of the sidebar: Dashboard, Proxies, Profiles, Connections, Rules, Site check, Logs, Settings.">
+<link rel="icon" href="icon.png">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Kova">
+<meta property="og:title" content="Kova options reference">
+<meta property="og:description" content="Kova options reference. This page lists what you can see and change in Kova, page by page, in the order of the sidebar: Dashboard, Proxies, Profiles, Connections, Rules, Site check, Logs, Settings.">
+<meta property="og:url" content="https://scarletjess77.github.io/kova/reference.html">
+<meta property="og:image" content="https://scarletjess77.github.io/kova/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Onest:wght@400;500;600&family=Unbounded:wght@500&family=Vazirmatn:wght@400;500;600;700&display=swap">
+<style>
+:root {
+  --bg: #09090a; --panel: #17171a; --sunk: #0c0c0e; --line: #242428; --line-2: #323238;
+  --fg: #ededef; --muted: #9b9ba3; --faint: #6c6c75;
+  --accent: #f2f2f4; --accent-fg: #111113; --accent-soft: #232327;
+  --head-bg: rgb(9 9 10 / .82);
+  --f-display: 'Unbounded', 'Vazirmatn', 'Segoe UI', system-ui, sans-serif;
+  --f-ui: 'Onest', 'Vazirmatn', 'Segoe UI', system-ui, sans-serif;
+  --f-mono: 'JetBrains Mono', ui-monospace, Consolas, monospace;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f4f6; --panel: #ffffff; --sunk: #f0f0f2; --line: #e1e1e5; --line-2: #c8c8ce;
+    --fg: #141416; --muted: #5d5d65; --faint: #85858d;
+    --accent: #17171a; --accent-fg: #ffffff; --accent-soft: #e9e9ec;
+    --head-bg: rgb(244 244 246 / .84);
+    color-scheme: light;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.65 var(--f-ui); -webkit-font-smoothing: antialiased; }
+a { color: inherit; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.wrap { max-width: 1060px; margin: 0 auto; padding: 0 16px; }
+
+.top { position: sticky; top: 0; z-index: 5; background: var(--head-bg); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
+.top-in { display: flex; align-items: center; gap: 12px; height: 60px; }
+.brand { display: flex; align-items: center; gap: 8px; font: 500 17px var(--f-display); text-decoration: none; }
+.brand img { width: 26px; height: 26px; border-radius: 7px; }
+.spacer { flex: 1; }
+.seg { display: inline-flex; background: var(--sunk); border: 1px solid var(--line); border-radius: 9px; padding: 4px; gap: 2px; }
+.seg button { border: 0; background: none; color: var(--muted); font: 500 13px var(--f-ui); padding: 4px 10px; border-radius: 6px; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--panel); color: var(--fg); }
+.btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border-radius: 9px; border: 1px solid var(--line-2); text-decoration: none; font-size: 14px; font-weight: 500; }
+.btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+@media (max-width: 420px) { .top-in { gap: 8px; } .seg button { padding: 4px 7px; } .btn { padding: 8px; } }
+
+.layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 40px; padding: 40px 16px 80px; }
+.toc { position: sticky; top: 84px; align-self: start; max-height: calc(100vh - 100px); overflow-y: auto; display: flex; flex-direction: column; gap: 2px; font-size: 14px; line-height: 1.45; }
+.toc a { color: var(--muted); text-decoration: none; padding: 4px 10px; border-radius: 8px; }
+.toc a:hover { color: var(--fg); background: var(--accent-soft); }
+.toc a.l2 { color: var(--fg); font-weight: 500; margin-top: 6px; }
+.toc a.l3 { padding-inline-start: 22px; font-size: 13px; }
+/* On a phone the contents list the main sections only, so the text starts soon. */
+@media (max-width: 820px) { .layout { grid-template-columns: minmax(0, 1fr); gap: 24px; padding-top: 24px; } .toc { position: static; max-height: none; } .toc a.l3 { display: none; } .toc a.l2 { margin-top: 0; } }
+
+main { min-width: 0; overflow-wrap: break-word; }
+h1 { font: 500 clamp(26px, 5vw, 40px)/1.2 var(--f-display); margin: 0 0 16px; letter-spacing: -.5px; }
+h2 { font: 500 21px/1.35 var(--f-display); margin: 40px 0 12px; scroll-margin-top: 76px; }
+h3 { font-size: 17px; line-height: 1.45; margin: 24px 0 6px; scroll-margin-top: 76px; }
+p, ul { max-width: 720px; }
+ul { padding-inline-start: 24px; }
+li { margin: 4px 0; }
+strong { font-weight: 600; }
+code { font: .9em var(--f-mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 5px; padding: 1px 4px; direction: ltr; unicode-bidi: isolate; }
+.table-scroll { overflow-x: auto; max-width: 760px; margin: 12px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 15px; }
+table.wide { min-width: 520px; }
+th, td { text-align: start; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; font-size: 14px; }
+footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px; padding: 24px 0 40px; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-in">
+    <a class="brand" href="./"><img src="icon.png" alt="">Kova</a>
+    <span class="spacer"></span>
+    <div class="seg" role="group" aria-label="Language">
+      <button type="button" data-lang="en" aria-pressed="true">EN</button>
+      <button type="button" data-lang="ru" aria-pressed="false">RU</button>
+      <button type="button" data-lang="fa" aria-pressed="false" lang="fa">FA</button>
+      <button type="button" data-lang="zh" aria-pressed="false" lang="zh">ZH</button>
+    </div>
+    <a class="btn primary" href="./#download" data-en="Download" data-ru="Скачать" data-fa="دانلود" data-zh="下载">Download</a>
+  </div>
+</header>
+
+<div class="wrap layout" data-l="en" lang="en" dir="ltr">
+<nav class="toc" aria-label="Contents">
+<a class="l2" href="#window-and-title-bar">Window and title bar</a>
+<a class="l2" href="#dashboard">Dashboard</a>
+<a class="l3" href="#whats-wrong">What's wrong?</a>
+<a class="l3" href="#connect-and-status">Connect and status</a>
+<a class="l3" href="#exit-point">Exit point</a>
+<a class="l3" href="#connection-quality">Connection quality</a>
+<a class="l3" href="#traffic">Traffic</a>
+<a class="l3" href="#quick-switch">Quick switch</a>
+<a class="l3" href="#session-numbers">Session numbers</a>
+<a class="l3" href="#more-details">More details</a>
+<a class="l3" href="#routing-mode-and-core">Routing mode and core</a>
+<a class="l3" href="#layout-presets-and-edit-layout">Layout presets and Edit layout</a>
+<a class="l2" href="#proxies">Proxies</a>
+<a class="l2" href="#profiles">Profiles</a>
+<a class="l3" href="#add-profile">Add profile</a>
+<a class="l3" href="#profile-list">Profile list</a>
+<a class="l3" href="#a-profiles-settings">A profile's settings</a>
+<a class="l3" href="#all-profiles-combined-list">All profiles (combined list)</a>
+<a class="l2" href="#connections">Connections</a>
+<a class="l2" href="#rules">Rules</a>
+<a class="l3" href="#routing-presets">Routing presets</a>
+<a class="l3" href="#torrent-clients-new-in-030-desktop-only">Torrent clients (new in 0.3.0, desktop only)</a>
+<a class="l3" href="#your-rules">Your rules</a>
+<a class="l3" href="#smart-routing-beta">Smart routing (beta)</a>
+<a class="l2" href="#site-check">Site check</a>
+<a class="l2" href="#logs">Logs</a>
+<a class="l2" href="#settings">Settings</a>
+<a class="l3" href="#network">Network</a>
+<a class="l3" href="#routing-data">Routing data</a>
+<a class="l3" href="#cores">Cores</a>
+<a class="l3" href="#updates">Updates</a>
+<a class="l3" href="#app">App</a>
+<a class="l3" href="#servers">Servers</a>
+<a class="l3" href="#vpn-android-only">VPN (Android only)</a>
+<a class="l3" href="#tun-mode-desktop-only">TUN mode (desktop only)</a>
+<a class="l3" href="#dns">DNS</a>
+<a class="l3" href="#look">Look</a>
+<a class="l3" href="#support-kova">Support Kova</a>
+<a class="l3" href="#what-kova-connects-to">What Kova connects to</a>
+<a class="l2" href="#tray-desktop">Tray (desktop)</a>
+<a class="l2" href="#the-kova-service-windows">The Kova service (Windows)</a>
+<a class="l2" href="#kill-switch-anti-dpi-smart-routing">Kill switch, Anti-DPI, smart routing</a>
+<a class="l2" href="#backup-and-restore">Backup and restore</a>
+<a class="l2" href="#languages-themes-pictures">Languages, themes, pictures</a>
+<a class="l2" href="#what-kova-connects-to-1">What Kova connects to</a>
+</nav>
+<main>
+<h1 id="kova-options-reference">Kova options reference</h1>
+<p>This page lists what you can see and change in Kova, page by page, in the order of the sidebar: Dashboard, Proxies, Profiles, Connections, Rules, Site check, Logs, Settings. After that come the tray, the Windows service and a few features that cut across pages.</p>
+<p>Marks used below:</p>
+<ul>
+<li><strong>Default</strong> is the value on a new install.</li>
+<li><strong>Desktop only</strong> and <strong>Android only</strong> are platform limits. Where nothing is said, the option exists everywhere.</li>
+<li><strong>Reconnect</strong>: Kova restarts a running connection by itself when the change needs it. You do not need to do anything.</li>
+<li><strong>(new in 0.3.0)</strong> means the feature is not in a released version yet.</li>
+</ul>
+<p>Names in bold are the exact texts in the app. Language is English here; the app can also show Russian, Persian and Chinese.</p>
+<h2 id="window-and-title-bar">Window and title bar</h2>
+<ul>
+<li><strong>Edit layout</strong> (pencil in the title bar): starts layout editing. See &quot;Layout presets and Edit layout&quot; under Dashboard.</li>
+<li><strong>Donate</strong>: opens the support dialog. Support is voluntary.</li>
+<li><strong>FAQ</strong> (question-mark icon in the title bar): opens the FAQ page in your browser.</li>
+<li><strong>Theme</strong> (moon icon): opens the theme picker (see Settings, App).</li>
+<li><strong>Close to tray</strong> (the close button, desktop only): hides the window. Kova keeps running. Use <strong>Quit Kova</strong> to end it.</li>
+<li><strong>Menu</strong> (Android phone): opens the sidebar.</li>
+</ul>
+<p>The bar at the bottom (desktop) shows six items: connection state, <strong>Port</strong>, capture (TUN, System proxy, or &quot;Proxy port only&quot;), routing mode, download speed and upload speed. You can hide each one while editing the layout.</p>
+<h2 id="dashboard">Dashboard</h2>
+<p>The first page. It is made of cards you can reorder and hide. A banner above the cards warns when the active subscription has expired, ends in 3 days or less, or has used 90 percent of its traffic, and shows an announcement from the provider if the subscription carries one.</p>
+<h3 id="whats-wrong">What's wrong?</h3>
+<p>Button at the top right (an icon on a phone). It checks the connection step by step: a profile exists, the cores are installed, the network works without Kova, Kova is connected, the server answers, names resolve, sites open through Kova, apps are sent through Kova, and what address sites see. Each failed step has a button that fixes it where possible (add a profile, open Settings, connect, choose a server, use Rule mode, turn on System proxy, turn on IPv6).</p>
+<ul>
+<li><strong>Copy report</strong> puts a text report on the clipboard. See the FAQ for what is in it.</li>
+<li><strong>Check again</strong> repeats the checks.</li>
+<li>Uses <code>ya.ru</code> to see whether the network itself works.</li>
+</ul>
+<h3 id="connect-and-status">Connect and status</h3>
+<ul>
+<li>The big power button connects and disconnects. It is disabled until a profile exists.</li>
+<li><strong>Status</strong> shows <strong>Disconnected</strong>, <strong>Connecting...</strong>, <strong>Switching...</strong>, <strong>Protected</strong> or <strong>Proxy only</strong>. <strong>Proxy only</strong> means Kova runs but nothing captures your apps (no System proxy and no TUN). Apps then use Kova only if you point them at the proxy port by hand.</li>
+<li>After a disconnect with <strong>Keep direct connections alive after disconnecting</strong> on, the card shows <strong>Disconnecting</strong> with the number of direct connections still open. <strong>Disconnect now</strong> stops everything at once; the power button connects again.</li>
+<li>The route line shows the chain of groups ending at the server in use, with its protocol and transport.</li>
+<li>Chips show the core in use (<strong>Mihomo</strong>, <strong>Xray</strong> or &quot;Mihomo + Xray bridge&quot;), <strong>Anti-DPI</strong> when it is active, and how long you have been connected.</li>
+<li>Warnings appear as chips: a core warning, &quot;Apps aren't routed yet&quot;, and &quot;n nodes skipped&quot; when servers in the profile could not be used.</li>
+<li>Before you have a profile, the card shows a short guide. <strong>Where are you?</strong> offers <strong>Russia</strong>, <strong>Iran</strong>, <strong>China</strong> or <strong>Elsewhere</strong>. It switches the matching local-sites preset (see Rules). <strong>Add profile</strong> opens the import dialog.</li>
+<li><strong>Capture traffic</strong> (desktop only), two switches:
+<ul>
+<li><strong>System proxy</strong> (default on): sets the Windows, macOS or Linux system proxy to Kova's port. Covers browsers and most apps. Kova puts the previous proxy back when you disconnect or quit, and after a crash.</li>
+<li><strong>TUN mode</strong> (default off): captures all apps, games and UDP. Needs the Kova service on Windows (see TUN mode). Reconnect.</li>
+</ul></li>
+<li>On Android there is no choice: the VPN captures traffic. See Settings, VPN (Android).</li>
+</ul>
+<h3 id="exit-point">Exit point</h3>
+<p>Shows the public IP address, location and network that sites see, whether it is measured through the proxy or without it, the latency to the server in use, and the DNS mode (<strong>Fake-IP</strong> or <strong>Redir-host</strong>) with the first resolver.</p>
+<ul>
+<li><strong>Check again</strong> repeats the lookup. <strong>Copy IP</strong> copies the address.</li>
+<li>Uses <code>ipwho.is</code> (or <code>ipinfo.io</code>).</li>
+</ul>
+<h3 id="connection-quality">Connection quality</h3>
+<p><strong>Check quality</strong> sends one connection to the latency test address and then ten requests over it. It shows <strong>Latency</strong> (median and range), <strong>Jitter</strong>, <strong>Loss</strong> and <strong>Connecting</strong> time. Results are cleared when you connect or disconnect.</p>
+<h3 id="traffic">Traffic</h3>
+<p>A live chart of download and upload speed.</p>
+<h3 id="quick-switch">Quick switch</h3>
+<p>A short list for choosing a server without leaving the Dashboard: the groups of the main group (up to 6), then your starred servers (a small star marks them), then the fastest servers that have been tested, up to five servers in all. With more than five starred servers only starred ones are listed, up to eight.</p>
+<ul>
+<li><strong>Test latency</strong> runs the latency test. Starred servers are listed before any test and stay on top; they are dimmed until they have a result, and a starred server that did not answer stays dimmed. Other servers appear only once tested, because nothing is guessed. The hint to run a test shows while no server has been tested.</li>
+<li>Stars are set in the server window or on <strong>Proxies</strong>; the card follows them at once.</li>
+<li>The row you click is selected only if the main group is a select group. If the group is <strong>Fastest server</strong> or <strong>Failover</strong> (an automatic group), the card says it chooses by itself.</li>
+<li><strong>All servers</strong> opens the server window (the full list with search, <strong>Sort</strong> and <strong>Favorites</strong>; <strong>Manage in Proxies</strong> leads to the Proxies page). The window remembers the <strong>Sort</strong> choice and the <strong>Favorites</strong> filter for next time, separately from the Proxies page; the search text is not kept.</li>
+</ul>
+<h3 id="session-numbers">Session numbers</h3>
+<p>Three tiles: bytes downloaded and uploaded this session, <strong>Connections</strong> open now, and <strong>Core memory</strong> (Mihomo only; Xray does not report it).</p>
+<h3 id="more-details">More details</h3>
+<p>A divider card. Cards below it stay behind the button <strong>Exit point, traffic and more</strong> (<strong>Fewer details</strong> closes them again).</p>
+<h3 id="routing-mode-and-core">Routing mode and core</h3>
+<p>Hidden in the <strong>Standard</strong> layout on desktop and phone; shown in <strong>Everything</strong>.</p>
+<ul>
+<li><strong>Routing mode</strong>, default <strong>Rule</strong>:
+<ul>
+<li><strong>Rule</strong>: your rules, presets and the profile's rules decide for each site.</li>
+<li><strong>Global</strong>: everything goes through the proxy; rules are skipped.</li>
+<li><strong>Direct</strong>: everything goes direct; rules are skipped, no server is used. Switching to it ends only the connections that go through a server; direct ones stay open (on Android a mode change restarts the core and ends every connection). Switching to <strong>Rule</strong> or <strong>Global</strong> ends every open connection.</li>
+<li>Reconnect.</li>
+</ul></li>
+<li><strong>Core</strong> (needs a profile): <strong>Automatic</strong>, <strong>Mihomo</strong> or <strong>Xray</strong>. Same as <strong>Run on core</strong> in Profiles. It changes the core of the active profile. On Android <strong>Xray</strong> is not offered unless the profile already uses it, because the VPN needs Mihomo in front.</li>
+</ul>
+<h3 id="layout-presets-and-edit-layout">Layout presets and Edit layout</h3>
+<p>Also under Settings, App, <strong>Layout</strong>. Three presets:</p>
+<div class="table-scroll"><table class="wide">
+<thead><tr><th>Preset</th><th>Tabs</th><th>Dashboard cards</th></tr></thead>
+<tbody>
+<tr><td><strong>Standard</strong> (default)</td><td>all</td><td>everything except <strong>Routing mode and core</strong></td></tr>
+<tr><td><strong>Simple</strong></td><td>Proxies and Profiles only (plus Dashboard and Settings)</td><td>Connect and status, Exit point and Quick switch. The status bar hides <strong>Port</strong> and routing mode; the Proxies list hides the &quot;which cores&quot; line</td></tr>
+<tr><td><strong>Everything</strong></td><td>all</td><td>all cards</td></tr>
+</tbody>
+</table></div>
+<p><strong>Edit layout</strong> lets you drag the handle to move a tab or card and press the eye to show or hide it. This also works for the bottom status bar items and, for tabs, in the sidebar. <strong>Connect and status</strong> and the <strong>More details</strong> divider cannot be hidden. Dashboard and Settings always stay. Changes save as you go; <strong>Done</strong> ends editing.</p>
+<p>Phones and computers keep separate layouts. A hidden tab still opens from links. Layouts are included in backups and theme files.</p>
+<h2 id="proxies">Proxies</h2>
+<p>Lists the groups and servers of the active profile.</p>
+<ul>
+<li>The header shows the number of groups and nodes.</li>
+<li><strong>Search nodes, countries, protocols</strong> filters the list by name, protocol, transport, server address or country code.</li>
+<li><strong>Sort</strong>: <strong>Profile order</strong> (default), <strong>Sort by latency</strong>, <strong>Sort by name</strong>. Starred servers always come first in every order. The choice is remembered.</li>
+<li><strong>Favorites</strong> (new in 0.3.0): shows only starred servers. Press the star on a server to add or remove it. Stars belong to the profile in use: the same name in another profile is another server. Stars are saved with the settings and included in backups.</li>
+<li><strong>View</strong> menu (stored with the layout, per device):
+<ul>
+<li><strong>Compact rows</strong>: one line per server. Turns the next four off visually.</li>
+<li><strong>Protocol</strong> (default on).</li>
+<li><strong>Transport and security</strong> (default on).</li>
+<li><strong>Which cores run it</strong> (default on): shows Mihomo and Xray dots and &quot;via Xray bridge&quot; when the server is bridged.</li>
+<li><strong>Server address</strong> (new in 0.3.0, default off): shows <code>host:port</code> on each server.</li>
+</ul></li>
+<li><strong>Test latency</strong>: tests every server of the selected group, through each server, using the <strong>Latency test address</strong> from Settings, Servers.</li>
+<li><strong>Groups</strong> on the left (or the top on a narrow screen). Each shows its type chip and the server it ends on. Choosing another server ends only the connections that go through that group; connections that go direct stay open (with the Xray core a switch restarts it and ends every connection).
+<ul>
+<li><strong>select</strong>: you choose the member. Click a server to pin it.</li>
+<li><strong>url-test</strong> (shown as <strong>Fastest server</strong>): re-tests every few minutes and moves to the fastest member. See <strong>Switch to a faster server</strong>.</li>
+<li><strong>fallback</strong> (<strong>Failover</strong>): uses the first member that passes health checks.</li>
+<li><strong>load-balance</strong>: spreads connections across members.</li>
+<li><strong>relay</strong>: a chain.</li>
+<li>Automatic groups are marked <strong>Automatic</strong>. Clicking a server in them only shows a note.</li>
+<li>The <strong>GLOBAL</strong> group is listed only in Global mode.</li>
+</ul></li>
+<li>Each real server has two buttons beside it: the star (<strong>Add to favorites</strong>) and the eye (<strong>Show configuration</strong>, new in 0.3.0).</li>
+<li><strong>Show configuration</strong> opens a read-only view of the server: protocol, server, port, transport, TLS or Reality settings, flow, and so on, plus a <strong>Raw configuration</strong> section and <strong>Copy share link</strong> when a link exists. Secrets (passwords, UUIDs, keys) are hidden until you press the eye on that row. Anyone who sees them can use the server.</li>
+<li>A server with no latency shows no number. See the FAQ.</li>
+</ul>
+<h2 id="profiles">Profiles</h2>
+<p>A profile is one source of servers: a subscription address or a local config.</p>
+<h3 id="add-profile">Add profile</h3>
+<p>The dialog has tabs:</p>
+<ul>
+<li><strong>Link</strong>: paste a subscription address (<code>http://</code> or <code>https://</code>) or share links, one per line.</li>
+<li><strong>Clipboard</strong>: Kova reads the clipboard and tells you what it found. <strong>Check again</strong> reloads it.</li>
+<li><strong>QR code</strong> (Android phone only): scans a code with the camera.</li>
+<li><strong>File</strong> (desktop only): <code>.yaml</code>, <code>.yml</code>, <code>.json</code>, <code>.txt</code> or <code>.conf</code>; the file must be a regular local file of at most 8 MB.</li>
+<li><strong>Another device</strong>: shows a QR code and an address on your local network. A phone on the same Wi-Fi opens the page, pastes the subscription, and Kova adds it. The page works once and for 10 minutes. It is the default tab on Android TV.</li>
+<li><strong>Name</strong> (optional): taken from the subscription if empty.</li>
+</ul>
+<p>It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard <code>.conf</code>, base64 subscriptions, and share links of <code>vless</code>, <code>vmess</code>, <code>trojan</code>, <code>ss</code>, <code>hysteria2</code> (<code>hy2</code>), <code>tuic</code>, <code>wireguard</code>, <code>anytls</code>, <code>socks</code> and <code>naive+https</code>. Kova also opens <code>kova://</code> links, which fill in this dialog; you still press <strong>Import</strong>.</p>
+<p>A subscription must be at most 20 MB. When it comes from a link, Kova takes the name and update interval from the provider if given (default 12 hours).</p>
+<h3 id="profile-list">Profile list</h3>
+<ul>
+<li><strong>Update all</strong> (shown when a subscription exists): updates every subscription.</li>
+<li><strong>All profiles</strong> (shown with two or more profiles): the combined list. The radio button next to a profile makes it the one <strong>In use</strong>.</li>
+<li>Each row shows the kind (<strong>Subscription</strong> or <strong>Local</strong>), format, node count, last update, and a traffic bar when the provider reports usage. A chip warns when it expires in 14 days or less.</li>
+</ul>
+<h3 id="a-profiles-settings">A profile's settings</h3>
+<ul>
+<li><strong>Name</strong>.</li>
+<li><strong>Subscription URL</strong> (subscriptions only).</li>
+<li><strong>Run on core</strong> (default <strong>Automatic</strong>): <strong>Automatic</strong> runs Mihomo and bridges nodes only Xray supports (such as XHTTP) through a local Xray. <strong>Mihomo only</strong> and <strong>Xray only</strong> pin it. Xray only has no live connections list and no TUN. On Android <strong>Xray only</strong> is hidden unless already set.</li>
+<li><strong>Auto-update</strong> (subscriptions; default 12 hours, or the provider's value): <strong>Off</strong>, every 1, 3, 6, 12 or 24 hours, every 2 days, every 3 days. An update changes a running connection only when something the connection uses has changed: servers, rules, groups, other settings in the config, or a provider's server list. Changes to servers, rules and groups are loaded into the running core: connections through a server that was removed or changed are closed, as are those through a group that was removed or may now choose otherwise, direct ones too (Mihomo also closes those through any proxy provider's servers), and when the rules changed, so are the open connections, direct ones too, that the new rules would route otherwise (see Rules, Apply bar). The other connections stay open. The connection restarts, ending every open connection, when other settings in the config changed, when a server run by the Xray or Shoes helper changed, on Android, with the Xray core in front, or when loading fails. With TUN on a computer, or with more than 64 proxy providers, Kova cannot compare the providers' server lists, so every update of a profile that uses proxy providers reconnects. <strong>Update now</strong> and <strong>Update all</strong> work the same way. After a failed update, automatic updating waits 15 minutes, then twice as long after each further failure, up to 6 hours or the update interval if that is shorter. Pressing <strong>Connect</strong> or editing the profile starts the wait over.</li>
+<li><strong>Update through the proxy</strong> (subscriptions; default on): fetches the subscription through Kova when Kova is connected. It helps when the provider's site is blocked. Used only while connected. If one way fails, Kova tries the other.</li>
+<li><strong>User-Agent</strong> (subscriptions; default empty, meaning <code>clash.meta</code>): providers pick the output format from it. The default asks for a Clash/Mihomo config. An Xray app's name such as <code>v2rayNG/1.10.0</code> often returns Xray JSON. The list suggests <code>v2rayNG/1.10.0</code>, <code>Happ/3.0.0</code>, <code>sing-box/1.12.0</code> and <code>clash.meta</code>.</li>
+<li><strong>Extra headers</strong> (subscriptions): one <code>Name: value</code> per line, sent with every update. Only if the provider asks. Values can be access keys; they are stored sealed.</li>
+<li><strong>From the provider</strong>: an announcement the provider sent.</li>
+<li>A <strong>n entries skipped or changed</strong> note lists server entries Kova could not read or had to change.</li>
+<li>Buttons: <strong>Use this profile</strong>, <strong>Update now</strong>, <strong>Copy URL</strong>, <strong>Share</strong>, <strong>Edit config</strong>, <strong>Provider</strong> (opens the provider's page when it gave one), <strong>Delete</strong> (asks to confirm).</li>
+<li><strong>Share</strong>: shows a QR code when the text is short enough (up to 2000 characters) and a copy button. Config files (Clash, sing-box, Xray) are shared as text only. <strong>Warning:</strong> anyone with the link can use the subscription and its traffic.</li>
+<li><strong>Edit config</strong>: edits the raw config (<code>config.yaml</code>, <code>config.json</code>, <code>wireguard.conf</code> or <code>links.txt</code>). Kova validates it with Mihomo before saving. Ports, the controller and TUN are managed by Kova and override your values. For a subscription, the next update replaces your edits.</li>
+</ul>
+<h3 id="all-profiles-combined-list">All profiles (combined list)</h3>
+<p>Puts the servers of several profiles in one list with Kova's own groups and rules. Tick the profiles to include (at least one must stay). Clash profiles contribute only their servers. If two servers share a name, the profile name is added to the second. Choose it with <strong>Use all profiles together</strong>.</p>
+<h2 id="connections">Connections</h2>
+<p>Needs a running connection and Mihomo. With an Xray-only profile the page says live connections are not available.</p>
+<ul>
+<li><strong>Filter by host, app or rule</strong> searches the table.</li>
+<li><strong>Show</strong>: <strong>All</strong>, <strong>Proxied</strong>, <strong>Direct</strong>.</li>
+<li><strong>Pause</strong> and <strong>Resume</strong> stop the refresh (every second).</li>
+<li><strong>Close all</strong> closes every open connection.</li>
+<li>Columns: <strong>Host</strong>, <strong>App</strong>, <strong>Rule</strong>, <strong>Route</strong>, download, upload, <strong>Total</strong>, <strong>Time</strong>. The list is sorted by current speed.</li>
+<li>Per row: a button to <strong>Always send {host} direct</strong> or <strong>through the proxy</strong>, which adds a rule at the top of your rules and closes the connection; and an x to close that connection.</li>
+</ul>
+<h2 id="rules">Rules</h2>
+<p>The first matching rule decides where traffic goes. The order is: your rules, torrent clients, presets, the local network (direct), then everything else uses the <strong>Proxy</strong> group (or <strong>DIRECT</strong> with the <strong>Only blocked sites through the proxy</strong> preset). <strong>Global</strong> and <strong>Direct</strong> modes skip rules.</p>
+<p><strong>Apply bar.</strong> Edits on this page and in <strong>Route an app</strong> wait. A bar appears with <strong>Apply</strong> and <strong>Discard</strong>. <strong>Apply</strong> applies everything at once. With Mihomo in front on a computer, the new rules are loaded into the running core without a restart, and new connections follow them. Open connections that the new rules would route otherwise are closed, direct ones too: those the final catch-all rule decided (whenever any rule changes), those whose rule was removed or now sends them elsewhere, and those that a rule now placed before theirs takes. Where Kova cannot tell whether such a rule covers a connection (a routing data list such as the ad block, a rule set), it closes the connection, unless that rule sends traffic the same way the connection already goes. The other open connections stay, for example a game that has its own app rule (connections through a proxy provider's servers are closed). On Android, with the Xray core, when smart routing turns on or off, or when the rules cannot be loaded this way, a running connection restarts once.</p>
+<h3 id="routing-presets">Routing presets</h3>
+<p>A grid of compact tiles, five presets side by side where the window is wide (fewer per row in a narrow one). A closed tile is one line: an arrow, the title and the switch at the end. The explanation of a tile is hidden by default; press its arrow (or the title) to show or hide it, and only that tile grows. Each tile remembers on this device whether it is open. The same arrows are on <strong>Torrent clients</strong>, <strong>Apply to imported Clash profiles</strong>, <strong>Smart routing</strong> and <strong>Also correct the subscription's rules</strong>. Warnings and notices stay visible under their tile or row even when it is closed.</p>
+<p>Switches. <strong>Default</strong>: on a first start Kova turns on <strong>Block ads and trackers</strong> and, from the system language, the local preset: Russian gives <strong>Direct for Russian sites</strong>, Chinese <strong>Direct for Chinese sites</strong>, Persian <strong>Direct for Iranian sites</strong>. Elsewhere no local preset.</p>
+<ul>
+<li><strong>Only blocked sites through the proxy</strong>: sites blocked in Russia use the proxy; everything else goes direct. Needs the Russia routing data (Settings, Routing data); until then the switch is disabled (its tooltip says why), and the link to Settings is inside the tile's description.</li>
+<li><strong>Direct for Russian sites</strong>: <code>.ru</code>, <code>.xn--p1ai</code> (.rf), <code>.su</code>, Russian services and IP ranges skip the proxy.</li>
+<li><strong>Block ads and trackers</strong>: rejects the <code>category-ads-all</code> list. Risk: a site may break if it depends on a blocked tracker.</li>
+<li><strong>Direct for Chinese sites</strong>: <code>geosite:cn</code> and Chinese IP ranges go direct.</li>
+<li><strong>Direct for Iranian sites</strong>: <code>.ir</code> domains and Iranian IP ranges go direct.</li>
+</ul>
+<h3 id="torrent-clients-new-in-030-desktop-only">Torrent clients (new in 0.3.0, desktop only)</h3>
+<p>A wider tile in the same grid (two columns where there is room), desktop only. Choose one on the title line: <strong>Not set</strong> (default), <strong>Through the proxy</strong>, <strong>Direct</strong>, <strong>Block</strong> (in a narrow window the choices move under the title). It matches programs by name (qBittorrent, uTorrent, BitTorrent, Transmission, Deluge, KTorrent, rTorrent, PicoTorrent, Tribler and others). It works only for programs whose traffic goes through Kova: with TUN, with the system proxy, or when the program is pointed at Kova's port. Warnings: for an imported Clash profile it needs <strong>Apply to imported Clash profiles</strong>; many providers forbid torrents, so <strong>Through the proxy</strong> can get your account blocked.</p>
+<h3 id="your-rules">Your rules</h3>
+<p>Shown <strong>checked before presets</strong>. Add a rule with <strong>Match type</strong>, <strong>Value</strong> and <strong>Send to</strong>, then <strong>Add rule</strong>. A new rule goes to the top.</p>
+<p>Match types: <strong>Domain and subdomains</strong> (<code>example.org</code>), <strong>Exact domain</strong>, <strong>Domain contains</strong>, <strong>Geosite list</strong> (a list name such as <code>youtube</code>), <strong>Country (GeoIP)</strong> (a code such as <code>DE</code>), <strong>IP range</strong> (CIDR such as <code>203.0.113.0/24</code>) and <strong>App (process name)</strong> (<code>steam.exe</code>).</p>
+<p>Targets: <strong>Proxy (main group)</strong>, <strong>DIRECT</strong>, <strong>REJECT</strong> (block), <strong>Fastest in {country}</strong> (one entry per country your servers are in) and any group of the profile.</p>
+<p>Reorder by dragging the grip or with the arrow keys; rules higher up win. The x deletes a rule.</p>
+<ul>
+<li><strong>ChatGPT, Claude, Gemini and other AI services through</strong> a country: one click adds a Geosite rule for <code>category-ai-!cn</code> toward the fastest server of the chosen country. Shown while the rule does not exist.</li>
+<li><strong>Route an app...</strong> (desktop only): lists programs using the network now, programs already routed, and other running programs; <strong>Choose a program...</strong> adds one from disk. Each row has <strong>Proxy</strong>, <strong>Direct</strong> and <strong>Block</strong>, and an x to remove. These rules go above all others. With the system proxy only programs that use it are affected; TUN covers every program. On Windows each row shows the program's icon when it has one; icons are cached in the <code>icons</code> folder of the data folder (up to 300 files), so a program that is not running now keeps its last icon.</li>
+<li><strong>Apply to imported Clash profiles</strong> (default on): puts your rules and presets in front of an imported Clash profile's own rules. Off, a Clash profile keeps only its own rules.</li>
+</ul>
+<h3 id="smart-routing-beta">Smart routing (beta)</h3>
+<p>Switch, default off. Kova notices sites that fail on their usual path, checks them directly and through the proxy, and sends each the way that works. With TUN it also learns apps that connect by IP address. Learned sites are kept for 30 days. It works in <strong>Rule</strong> mode only. In TUN mode keep <strong>Sniff domains</strong> or <strong>Fake-IP</strong> on so Kova sees site names. With a Clash profile it also needs <strong>Apply to imported Clash profiles</strong>.</p>
+<ul>
+<li><strong>Also correct the subscription's rules</strong> (Clash profiles; default off): also fixes sites the subscription's own rules send the wrong way. Your own rules and presets are never changed.</li>
+<li><strong>Send sites that refuse the proxy direct</strong> (default off): lets Kova open such a site directly to test it. <strong>Risk:</strong> once sent direct the site sees your real address. With it off, Kova only moves blocked sites to the proxy.</li>
+<li><strong>Suggestions</strong>: when a rule you chose on purpose sends a site somewhere it fails, Kova offers <strong>Add exception</strong> or <strong>Dismiss</strong>. A badge on the Rules tab counts waiting suggestions.</li>
+<li><strong>Learned</strong> list: <strong>Keep</strong> turns a learned site into one of your rules for good; the x forgets it; <strong>Forget all</strong> clears the list.</li>
+</ul>
+<h2 id="site-check">Site check</h2>
+<p>Checks whether sites can be reached with Kova and without it.</p>
+<ul>
+<li><strong>Add</strong> a site of your own (<strong>Your sites</strong>); <strong>Check all</strong> tests every site, six at a time. Each site has a refresh button, and your own sites an x.</li>
+<li>Built-in groups: <strong>Baseline</strong>, <strong>Video</strong>, <strong>Social</strong>, <strong>Messengers</strong>, <strong>AI</strong>, <strong>Other</strong>.</li>
+<li>Results: <strong>Reachable</strong>, <strong>Unblocked by Kova</strong>, <strong>Blocked</strong>, <strong>Region-locked</strong> (the site refused access), <strong>Unreachable</strong>. Failures say what happened (timeout, name not resolved, connection reset, broken secure connection).</li>
+<li>When Kova is not connected only direct access is checked. With TUN on, &quot;Without Kova&quot; also goes through Kova and shows the same result.</li>
+<li><strong>Privacy check</strong>: your address with and without Kova, whether DNS lookups are encrypted, IPv6 leaks, and whether all apps go through Kova. Uses <code>api.ipify.org</code>.</li>
+<li><strong>Speed test</strong>: downloads a test file from Cloudflare for a few seconds, through Kova and without it. Uses <code>speed.cloudflare.com</code>.</li>
+</ul>
+<h2 id="logs">Logs</h2>
+<ul>
+<li>Live lines from the core and from Kova, while connected. Only the current run is shown; the list keeps the newest lines.</li>
+<li><strong>Filter messages</strong>, <strong>Minimum level</strong> (<strong>Debug</strong>, <strong>Info</strong> (default), <strong>Warning</strong>, <strong>Error</strong>), <strong>Pause</strong>/<strong>Resume</strong>, <strong>Clear</strong>.</li>
+<li><strong>Copy report</strong>: the same support report as in <strong>What's wrong?</strong>.</li>
+<li>To see debug lines, also set <strong>Core log level</strong> to <strong>Debug</strong> in Settings.</li>
+</ul>
+<h2 id="settings">Settings</h2>
+<p>Changes apply right away. A running connection restarts when needed. Each card can be folded.</p>
+<h3 id="network">Network</h3>
+<ul>
+<li><strong>Proxy port (HTTP + SOCKS5)</strong>, default 7890. Allowed 1024 to 65534. Xray profiles also use the port above it, so 65535 is out. Reconnect.</li>
+<li><strong>Skip the system proxy for</strong> (desktop only): a list of addresses that bypass the system proxy. Default covers localhost, <code>127.*</code>, private ranges, <code>*.local</code> and <code>&lt;local&gt;</code>.</li>
+<li><strong>Allow connections from LAN</strong> (default off): shares the proxy with other devices. Kova shows the address and a password; other devices sign in as <code>kova</code>. With an Xray core the LAN uses two ports above the proxy port (HTTP and SOCKS5). <strong>Risk:</strong> anyone on your network with the password can use your connection.</li>
+<li><strong>Switch away from a dead node</strong> (default on): when the chosen node stops answering, moves to the fastest one that works and says so.</li>
+<li><strong>Switch to a faster server</strong> (new in 0.3.0): default <strong>if faster by 50 ms</strong>; the options read <strong>if faster by 10 ms</strong>, <strong>if faster by 25 ms</strong>, <strong>if faster by 50 ms</strong>, <strong>if faster by 100 ms</strong>, <strong>if faster by 200 ms</strong>, <strong>Never</strong>. The <strong>Fastest server</strong> group stays on its server unless another is faster by more than this. <strong>Never</strong> keeps the server until it stops answering. Lower follows the fastest closely; higher avoids switching.</li>
+<li><strong>IPv6</strong> (default on). With it off, IPv6 traffic can go around TUN; the privacy check warns about that.</li>
+<li><strong>Sniff domains</strong> (default on): reads TLS and HTTP hostnames so domain rules also work for connections made by IP.</li>
+<li><strong>Kill switch</strong> (beta, desktop only, default off): if the connection drops on its own, apps that use the system proxy go offline instead of around Kova, and Kova reconnects. <strong>Disconnect</strong> lifts it. In TUN-only mode Kova just reconnects. It does not hold programs that ignore the system proxy.</li>
+<li><strong>Keep direct connections alive after disconnecting</strong> (desktop only, default off): when you disconnect, connections that go direct stay open until they end or the <strong>Time limit</strong> passes (<strong>1 minute</strong>, <strong>10 minutes</strong> (default) or <strong>60 minutes</strong>). Everything that goes through a server, or is blocked, closes at once, the core is left with no servers or groups, and the system proxy is released as usual. New connections go direct and don't extend the wait; with TUN on, the tunnel stays until the wait ends. Quitting Kova, the computer sleeping, changing any core setting other than the mode (TUN or LAN sharing, for one) or removing a profile ends the wait at once, and connecting stops it first. Works only with Mihomo as the core in front.</li>
+<li><strong>Anti-DPI</strong> (beta, default off): sends the start of each connection in small pieces so simpler blocking equipment can't recognise it. Needs the Xray core. Helps when servers stop connecting; does not help against whitelists. Reconnect. Every server connection is dialled through a local Xray while it is on.</li>
+</ul>
+<h3 id="routing-data">Routing data</h3>
+<p>Source of the GeoIP and GeoSite lists that rules use. Choose <strong>Standard</strong> (MetaCubeX lists, updated weekly, default), <strong>Russia</strong> (adds sites blocked in Russia, about 90 MB, updated every 12 hours; needed for <strong>Only blocked sites through the proxy</strong>) or <strong>Custom</strong> (two direct links, <strong>geoip.dat address</strong> and <strong>geosite.dat address</strong>, then <strong>Download and use</strong>; Kova checks the files can be read but cannot verify who published them). <strong>Update now</strong> refreshes. If a newly chosen source cannot be downloaded, it stays selected, Kova shows the error and tries again later, and the connection keeps using the data it has. A change that needs a list the routing data does not have (turning on a preset, adding a GeoSite or GeoIP rule, or choosing a source without a list in use) is refused and nothing changes. If newer data from a source lacks a list in use, Kova keeps the data from before. The card shows what is installed, whether the checksum was verified and any list your presets need that is missing. Uses <code>github.com</code>.</p>
+<h3 id="cores">Cores</h3>
+<p>Shows <strong>Mihomo</strong>, <strong>Xray</strong> and <strong>Shoes</strong> with their installed versions. <strong>Check for updates</strong> (desktop) looks for newer ones; <strong>Install</strong> or <strong>Update to {version}</strong> installs it after a SHA-256 check. Shoes runs NaiveProxy servers on Linux and macOS and is installed when a profile needs it. On Android the cores come with the app.</p>
+<h3 id="updates">Updates</h3>
+<ul>
+<li><strong>Check for updates on launch</strong> (default on). Releases are signed; Kova installs only updates signed with its key.</li>
+<li><strong>Get beta versions</strong> (default on only in a beta build): updates to whichever is newer, beta or stable.</li>
+<li><strong>Check now</strong>, then <strong>Install and restart</strong> (Windows asks for administrator approval) or <strong>Download update</strong> (Android asks to confirm).</li>
+</ul>
+<h3 id="app">App</h3>
+<ul>
+<li><strong>Launch at sign-in</strong> (desktop only, default off).</li>
+<li><strong>Start in the tray</strong> (desktop only, default off).</li>
+<li><strong>Connect on launch</strong> (default off).</li>
+<li><strong>Backup</strong>: <strong>Save...</strong> and <strong>Restore...</strong>. See Backup and restore below.</li>
+<li><strong>Theme</strong>: <strong>Match system</strong>, <strong>Dark</strong> (default), <strong>Light</strong>, <strong>OLED black</strong>, <strong>Dim</strong>, <strong>Warm paper</strong>, <strong>High contrast</strong>, <strong>Night sky</strong>, <strong>Nord</strong>, <strong>Catppuccin</strong>, <strong>Dracula</strong>, <strong>Gruvbox</strong>, <strong>Solarized</strong>.</li>
+<li><strong>Layout</strong>: presets and <strong>Edit layout</strong> (see Dashboard).</li>
+<li><strong>Language</strong>: <strong>Match system</strong> (default), English, Russian, Persian, Chinese.</li>
+<li><strong>Core log level</strong> (default <strong>Info</strong>): <strong>Debug</strong>, <strong>Info</strong>, <strong>Warning</strong>, <strong>Error</strong>, <strong>Silent</strong>.</li>
+<li><strong>Data folder</strong> (desktop only): <strong>Open</strong> shows where Kova keeps its files.</li>
+<li><strong>Quit Kova</strong> (desktop only): disconnects and restores your system proxy.</li>
+</ul>
+<h3 id="servers">Servers</h3>
+<ul>
+<li><strong>Latency test address</strong>: default <code>https://www.gstatic.com/generate_204</code>. Must start with <code>http://</code> or <code>https://</code>. Used by latency tests and automatic groups; change it if that address is blocked. Applied like a rule change (see <strong>Apply bar</strong>).</li>
+<li><strong>Hide servers in</strong>: country codes read from server names. Hidden servers are left out of the list and of the groups.</li>
+<li><strong>Hide protocols</strong>: leave out all servers of a protocol, for example hide everything but VLESS.</li>
+</ul>
+<h3 id="vpn-android-only">VPN (Android only)</h3>
+<ul>
+<li><strong>Apps through the VPN</strong>: <strong>All apps</strong> (default), <strong>Only chosen</strong> or <strong>All but chosen</strong>, with search, <strong>System apps</strong>, <strong>Copy list</strong> and <strong>Paste list</strong> (package names). Saving reconnects.</li>
+<li><strong>Server on mobile data</strong>: a server Kova uses on mobile data and leaves on Wi-Fi. Default <strong>Same as on Wi-Fi</strong>. Meant for networks that only allow whitelisted sites.</li>
+<li><strong>Always-on VPN and kill switch</strong>: opens Android's VPN settings. Turn on Always-on VPN, and <strong>Block connections without VPN</strong> to keep apps offline when Kova is not connected.</li>
+<li><strong>Full screen</strong> (not on TV), <strong>Keep running in the background</strong> (battery exemption), <strong>Autostart</strong> (shown on some makers' phones) and <strong>Quick Settings tile</strong> (instructions).</li>
+</ul>
+<h3 id="tun-mode-desktop-only">TUN mode (desktop only)</h3>
+<p>The switch turns TUN on. <strong>Reconnect.</strong></p>
+<ul>
+<li><strong>Network stack</strong>: <strong>Mixed</strong> (default), <strong>System</strong>, <strong>gVisor</strong>.</li>
+<li><strong>Set up routes automatically</strong> (default on).</li>
+<li><strong>Strict route</strong> (default on): stops DNS and traffic from leaking around the tunnel.</li>
+<li><strong>Kova service</strong> (Windows): shows whether it is running and its version, or that it starts when TUN mode needs it. <strong>Install</strong> installs it (administrator approval once). <strong>Repair or update</strong> re-installs it when it comes from another Kova build, or when it is not running and Kova can’t start it. <strong>Remove</strong> uninstalls it.</li>
+<li>Linux: <strong>Give rights</strong> grants network rights to Kova's copy of Mihomo once (asks for your password). <strong>Give again</strong> after a Mihomo update.</li>
+<li>macOS: TUN needs Kova started with <code>sudo</code>. The system proxy works without it.</li>
+</ul>
+<h3 id="dns">DNS</h3>
+<ul>
+<li><strong>Fake-IP</strong> (default on): fastest. Turn off if an app needs real IP answers.</li>
+<li><strong>Resolvers for proxied traffic</strong>: default <code>https://1.1.1.1/dns-query</code>, <code>https://dns.google/dns-query</code>. Comma separated; encrypted (https) resolvers keep your network from reading lookups.</li>
+<li><strong>Resolvers for direct traffic and server addresses</strong>: default <code>https://common.dot.dns.yandex.net/dns-query</code>, <code>77.88.8.8</code>.</li>
+<li><strong>Use these settings for Clash profiles too</strong> (default off): otherwise a Clash profile's own DNS section is kept.</li>
+</ul>
+<h3 id="look">Look</h3>
+<p>Drawn over the theme. Changes show at once.</p>
+<ul>
+<li><strong>Import</strong> and <strong>Export</strong> a <code>.kovatheme</code> file (colours, look, layouts, pictures, custom CSS; never profiles or settings). <strong>Reset look</strong> clears everything here and deletes the kept pictures.</li>
+<li><strong>Colours</strong>: <strong>Accent</strong>, <strong>Background</strong>, <strong>Cards</strong>, <strong>Text</strong>. Pick or type a code like <code>#1e90ff</code>. If a text colour is unreadable on the cards, Kova uses black or white instead.</li>
+<li><strong>Font</strong>: Onest (default), <strong>System font</strong>, Vazirmatn, JetBrains Mono, Pixelify Sans.</li>
+<li><strong>Density</strong>: <strong>Comfortable</strong> or <strong>Compact</strong>.</li>
+<li><strong>Country shown as</strong>: <strong>Code</strong> or <strong>Flag</strong>.</li>
+<li><strong>Size</strong>, <strong>Corners</strong>, <strong>Card transparency</strong> sliders.</li>
+<li><strong>Pictures</strong>: pick a place (<strong>Behind every tab</strong>, <strong>Sidebar</strong> (desktop), <strong>Connect card</strong>, or behind one tab), then <strong>Choose picture</strong>. PNG, JPG, WebP or animated GIF up to 10 MB; Kova keeps its own copy. <strong>Fit</strong> (<strong>Fill</strong>, <strong>Whole picture</strong>, <strong>Tile</strong>), <strong>Position</strong>, <strong>Dim</strong>, <strong>Blur</strong> (backgrounds only). <strong>Save template</strong> (desktop) saves a guide image.</li>
+<li><strong>Custom CSS</strong> (advanced): after <strong>Apply</strong>, a bar asks to <strong>Keep</strong> it and undoes it after 15 seconds otherwise. On a computer Ctrl+Shift+K turns it off until Kova restarts.</li>
+<li><strong>Card outlines</strong> (default on).</li>
+</ul>
+<h3 id="support-kova">Support Kova</h3>
+<p>The donation dialog and credits. Voluntary.</p>
+<h3 id="what-kova-connects-to">What Kova connects to</h3>
+<p>Lists every outside address Kova uses. See Privacy below.</p>
+<h2 id="tray-desktop">Tray (desktop)</h2>
+<p>Left-click the tray icon to open the window. The menu has <strong>Connect</strong> or <strong>Disconnect</strong>, <strong>Server</strong> (the servers of the main group, up to 40), <strong>Profile</strong> (up to 40), <strong>Routing mode</strong> (<strong>Rule</strong>, <strong>Global</strong>, <strong>Direct</strong>), <strong>System proxy</strong>, <strong>TUN mode</strong>, <strong>Open Kova</strong> and <strong>Quit Kova</strong>. The tooltip says whether Kova is connected. Starting Kova with <code>--minimized</code> or turning on <strong>Start in the tray</strong> keeps the window hidden. While direct connections are kept after a disconnect, the menu also has <strong>Disconnect now</strong> with their number.</p>
+<h2 id="the-kova-service-windows">The Kova service (Windows)</h2>
+<p>A small Windows service (<code>KovaService</code>) that starts Mihomo with the rights TUN needs, so Kova itself never runs as administrator. It runs only when needed: Kova starts it for a TUN connection, and it stops itself after five minutes with no connection (a core kept for direct connections counts as one) and nothing to do. Installing lets signed-in users start it, and nothing else; if Windows refuses that, the service starts with Windows instead and Kova says so. It runs only its own copy of Mihomo, stops it when the app that started it exits, and accepts only what Kova needs from it. Install, <strong>Repair or update</strong> and <strong>Remove</strong> are in Settings, TUN mode. The Windows installer registers it. Details: <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md#tun-mode-and-the-kova-service">how-it-works.md</a>.</p>
+<h2 id="kill-switch-anti-dpi-smart-routing">Kill switch, Anti-DPI, smart routing</h2>
+<p>All three are beta and off by default. See Settings, Network, and Rules, Smart routing, above.</p>
+<h2 id="backup-and-restore">Backup and restore</h2>
+<p>Settings, App, <strong>Backup</strong>. <strong>Save...</strong> writes one <code>.json</code> file with every profile and the settings. The file holds your subscriptions: anyone who has it can use them. An optional password (asked twice) encrypts it. <strong>Restore...</strong> opens a file, asks for the password if needed, shows the profiles inside and the Kova version that made it, and offers <strong>Also restore the settings: theme, rules, DNS and the rest</strong>. Profiles that are already present are skipped. A backup from a newer Kova is refused.</p>
+<h2 id="languages-themes-pictures">Languages, themes, pictures</h2>
+<p>Four languages: English, Russian, Persian (right to left) and Chinese. Twelve themes plus <strong>Match system</strong>. Pictures and colours are under Settings, Look. A theme file can carry all of them.</p>
+<h2 id="what-kova-connects-to-1">What Kova connects to</h2>
+<p>Besides your servers:</p>
+<div class="table-scroll"><table>
+<thead><tr><th>Address</th><th>For</th></tr></thead>
+<tbody>
+<tr><td><code>github.com</code></td><td>Kova updates, cores, routing data</td></tr>
+<tr><td>Your subscription's address</td><td>Updating a profile. Kova sends a random device ID made for this install (not a hardware ID); providers use it to count devices</td></tr>
+<tr><td><code>www.gstatic.com</code> (or your <strong>Latency test address</strong>)</td><td>Latency tests and health checks, through your servers</td></tr>
+<tr><td><code>ipwho.is</code>, <code>ipinfo.io</code></td><td>The <strong>Exit point</strong> card</td></tr>
+<tr><td><code>ya.ru</code></td><td><strong>What's wrong?</strong></td></tr>
+<tr><td><code>api.ipify.org</code></td><td><strong>Privacy check</strong></td></tr>
+<tr><td><code>speed.cloudflare.com</code></td><td><strong>Speed test</strong></td></tr>
+<tr><td>The sites in <strong>Site check</strong></td><td>Only when you run it</td></tr>
+</tbody>
+</table></div>
+<p>No accounts, ads or telemetry.</p>
+</main>
+</div>
+
+<div class="wrap layout" data-l="ru" lang="ru" dir="ltr" hidden>
+<nav class="toc" aria-label="Содержание">
+<a class="l2" href="#window-and-title-bar">Окно и заголовок</a>
+<a class="l2" href="#dashboard">Главная</a>
+<a class="l3" href="#whats-wrong">Что не так?</a>
+<a class="l3" href="#connect-and-status">Подключение и статус</a>
+<a class="l3" href="#exit-point">Точка выхода</a>
+<a class="l3" href="#connection-quality">Качество соединения</a>
+<a class="l3" href="#traffic">Трафик</a>
+<a class="l3" href="#quick-switch">Быстрый выбор</a>
+<a class="l3" href="#session-numbers">Цифры сеанса</a>
+<a class="l3" href="#more-details">Подробнее</a>
+<a class="l3" href="#routing-mode-and-core">Режим маршрутизации и ядро</a>
+<a class="l3" href="#layout-presets-and-edit-layout">Готовые виды и настройка вида</a>
+<a class="l2" href="#proxies">Прокси</a>
+<a class="l2" href="#profiles">Профили</a>
+<a class="l3" href="#add-profile">Добавить профиль</a>
+<a class="l3" href="#profile-list">Список профилей</a>
+<a class="l3" href="#a-profiles-settings">Настройки профиля</a>
+<a class="l3" href="#all-profiles-combined-list">Все профили (объединённый список)</a>
+<a class="l2" href="#connections">Соединения</a>
+<a class="l2" href="#rules">Правила</a>
+<a class="l3" href="#routing-presets">Готовые наборы</a>
+<a class="l3" href="#torrent-clients-new-in-030-desktop-only">Торрент-клиенты (новое в 0.3.0, только на компьютере)</a>
+<a class="l3" href="#your-rules">Ваши правила</a>
+<a class="l3" href="#smart-routing-beta">Умная маршрутизация (бета)</a>
+<a class="l2" href="#site-check">Проверка сайтов</a>
+<a class="l2" href="#logs">Журнал</a>
+<a class="l2" href="#settings">Настройки</a>
+<a class="l3" href="#network">Сеть</a>
+<a class="l3" href="#routing-data">Геобазы</a>
+<a class="l3" href="#cores">Ядра</a>
+<a class="l3" href="#updates">Обновления</a>
+<a class="l3" href="#app">Приложение</a>
+<a class="l3" href="#servers">Серверы</a>
+<a class="l3" href="#vpn-android-only">VPN (только Android)</a>
+<a class="l3" href="#tun-mode-desktop-only">Режим TUN (только на компьютере)</a>
+<a class="l3" href="#dns">DNS</a>
+<a class="l3" href="#look">Внешний вид</a>
+<a class="l3" href="#support-kova">Поддержать Kova</a>
+<a class="l3" href="#what-kova-connects-to">Куда подключается Kova</a>
+<a class="l2" href="#tray-desktop">Значок в трее (на компьютере)</a>
+<a class="l2" href="#the-kova-service-windows">Служба Kova (Windows)</a>
+<a class="l2" href="#kill-switch-anti-dpi-smart-routing">Защита от утечек, Анти-DPI, умная маршрутизация</a>
+<a class="l2" href="#backup-and-restore">Резервная копия и восстановление</a>
+<a class="l2" href="#languages-themes-pictures">Языки, темы, картинки</a>
+<a class="l2" href="#what-kova-connects-to-1">Куда подключается Kova</a>
+</nav>
+<main>
+<h1 id="ru-kova-options-reference">Kova: справочник параметров</h1>
+<p>Здесь перечислено всё, что можно увидеть и изменить в Kova, страница за страницей в порядке боковой панели: Главная, Прокси, Профили, Соединения, Правила, Проверка сайтов, Журнал, Настройки. Затем — значок в трее, служба Windows и несколько функций, затрагивающих разные страницы.</p>
+<p>Используемые пометки:</p>
+<ul>
+<li><strong>По умолчанию</strong> — значение при новой установке.</li>
+<li><strong>Только на компьютере</strong> и <strong>Только на Android</strong> — ограничения по платформе. Где ничего не сказано, параметр есть везде.</li>
+<li><strong>Переподключение</strong>: если изменение этого требует, Kova сама перезапускает активное подключение. Вам ничего делать не нужно.</li>
+<li><strong>(новое в 0.3.0)</strong> означает, что эта функция ещё не вошла в выпущенную версию.</li>
+</ul>
+<p>Названия, выделенные жирным, — это точные надписи в приложении. Здесь они приведены на русском; приложение также может показываться на английском, персидском и китайском.</p>
+<h2 id="ru-window-and-title-bar">Окно и заголовок</h2>
+<ul>
+<li><strong>Настроить вид</strong> (карандаш в заголовке окна): включает настройку вида. См. «Готовые виды и настройка вида» в разделе «Главная».</li>
+<li><strong>Поддержать</strong>: открывает окно поддержки. Поддержка добровольная.</li>
+<li><strong>Вопросы и ответы</strong> (значок вопросительного знака в заголовке): открывает страницу вопросов и ответов в браузере.</li>
+<li><strong>Тема</strong> (значок луны): открывает выбор темы (см. «Настройки», «Приложение»).</li>
+<li><strong>Свернуть в трей</strong> (кнопка закрытия, только на компьютере): скрывает окно. Kova продолжает работать. Чтобы завершить её, используйте <strong>Выйти из Kova</strong>.</li>
+<li><strong>Меню</strong> (телефон на Android): открывает боковую панель.</li>
+</ul>
+<p>Нижняя строка (на компьютере) показывает шесть элементов: состояние подключения, <strong>Порт</strong>, перехват (TUN, системный прокси или «Только порт прокси»), режим маршрутизации, скорость загрузки и скорость отдачи. Каждый можно скрыть при настройке вида.</p>
+<h2 id="ru-dashboard">Главная</h2>
+<p>Первая страница. Она состоит из карточек, которые можно переставлять и скрывать. Полоса над карточками предупреждает, когда активная подписка закончилась, заканчивается через 3 дня или раньше либо израсходовала 90 процентов трафика, и показывает объявление провайдера, если оно есть в подписке.</p>
+<h3 id="ru-whats-wrong">Что не так?</h3>
+<p>Кнопка справа вверху (на телефоне — значок). Проверяет подключение по шагам: есть ли профиль, установлены ли ядра, работает ли сеть без Kova, подключена ли Kova, отвечает ли сервер, определяются ли имена, открываются ли сайты через Kova, направляются ли приложения через Kova и какой адрес видят сайты. У каждого неудачного шага, где это возможно, есть кнопка, которая его исправляет (добавить профиль, открыть настройки, подключиться, выбрать сервер, включить режим «По правилам», включить системный прокси, включить IPv6).</p>
+<ul>
+<li><strong>Скопировать отчёт</strong> помещает текстовый отчёт в буфер обмена. Что в нём содержится, см. в вопросах и ответах.</li>
+<li><strong>Проверить снова</strong> повторяет проверки.</li>
+<li>Чтобы узнать, работает ли сама сеть, используется <code>ya.ru</code>.</li>
+</ul>
+<h3 id="ru-connect-and-status">Подключение и статус</h3>
+<ul>
+<li>Большая кнопка питания подключает и отключает. Пока нет профиля, она неактивна.</li>
+<li><strong>Состояние</strong> показывает <strong>Отключено</strong>, <strong>Подключение…</strong>, <strong>Переключение…</strong>, <strong>Защищено</strong> или <strong>Только прокси</strong>. <strong>Только прокси</strong> означает, что Kova работает, но ничто не перехватывает ваши приложения (нет ни системного прокси, ни TUN). Приложения тогда используют Kova, только если вы вручную укажете в них порт прокси.</li>
+<li>После отключения со включённым параметром <strong>Не рвать прямые соединения при отключении</strong> на карточке показано <strong>Отключение</strong> и число ещё открытых прямых соединений. <strong>Отключить сейчас</strong> останавливает всё сразу; кнопка питания подключает снова.</li>
+<li>Строка маршрута показывает цепочку групп, заканчивающуюся используемым сервером, с его протоколом и транспортом.</li>
+<li>Метки показывают используемое ядро (<strong>Mihomo</strong>, <strong>Xray</strong> или «Mihomo + мост Xray»), <strong>Анти-DPI</strong>, когда он включён, и сколько времени вы подключены.</li>
+<li>Предупреждения тоже выглядят как метки: предупреждение ядра, «Приложения пока не направлены через Kova» и «Пропущено n серверов», когда серверы из профиля нельзя использовать.</li>
+<li>Пока у вас нет профиля, на карточке показано краткое руководство. <strong>Где вы находитесь?</strong> предлагает <strong>Россия</strong>, <strong>Иран</strong>, <strong>Китай</strong> или <strong>В другой стране</strong>. Выбор включает соответствующий набор для местных сайтов (см. «Правила»). <strong>Добавить профиль</strong> открывает окно импорта.</li>
+<li><strong>Перехват трафика</strong> (только на компьютере), два переключателя:
+<ul>
+<li><strong>Системный прокси</strong> (по умолчанию включён): прописывает в системе Windows, macOS или Linux прокси на порт Kova. Охватывает браузеры и большинство программ. При отключении, выходе и после сбоя Kova возвращает прежние настройки прокси.</li>
+<li><strong>Режим TUN</strong> (по умолчанию выключен): перехватывает все приложения, игры и UDP. В Windows нужна служба Kova (см. «Режим TUN»). Переподключение.</li>
+</ul></li>
+<li>На Android выбора нет: трафик перехватывает VPN. См. «Настройки», «VPN (только Android)».</li>
+</ul>
+<h3 id="ru-exit-point">Точка выхода</h3>
+<p>Показывает публичный IP-адрес, местоположение и сеть, которые видят сайты, измерены ли они через прокси или без него, задержку до используемого сервера и режим DNS (<strong>Fake-IP</strong> или <strong>Redir-host</strong>) с первым DNS-сервером.</p>
+<ul>
+<li><strong>Проверить снова</strong> повторяет запрос. <strong>Копировать IP</strong> копирует адрес.</li>
+<li>Используется <code>ipwho.is</code> (или <code>ipinfo.io</code>).</li>
+</ul>
+<h3 id="ru-connection-quality">Качество соединения</h3>
+<p><strong>Проверить качество</strong> устанавливает одно соединение с адресом проверки задержки и отправляет по нему десять запросов. Показываются значения <strong>Задержка</strong> (медиана и разброс), <strong>Джиттер</strong>, <strong>Потери</strong> и <strong>Подключение</strong> (сколько заняла установка соединения). Результаты очищаются, когда вы подключаетесь или отключаетесь.</p>
+<h3 id="ru-traffic">Трафик</h3>
+<p>График скорости загрузки и отдачи в реальном времени.</p>
+<h3 id="ru-quick-switch">Быстрый выбор</h3>
+<p>Короткий список, чтобы выбрать сервер, не уходя с Главной: группы из основной группы (до 6), затем отмеченные звёздочкой серверы (они помечены маленькой звездой), затем самые быстрые из проверенных, всего не более пяти серверов. Если звёздочкой отмечено больше пяти серверов, показываются только отмеченные, до восьми.</p>
+<ul>
+<li><strong>Проверить задержку</strong> запускает проверку задержки. Отмеченные серверы показываются до любой проверки и остаются наверху; пока у них нет результата, они приглушены, и отмеченный сервер, который не ответил, остаётся приглушённым. Остальные серверы появляются только после проверки, потому что ничего не угадывается. Подсказка запустить проверку показывается, пока не проверен ни один сервер.</li>
+<li>Звёздочки ставятся в окне серверов или на странице <strong>Прокси</strong>; карточка сразу это учитывает.</li>
+<li>Строка, по которой вы нажали, выбирается, только если основная группа — с ручным выбором. Если это группа <strong>Самый быстрый сервер</strong> или <strong>Резервный режим</strong> (автоматическая), карточка сообщает, что она выбирает сама.</li>
+<li><strong>Все серверы</strong> открывает окно серверов (полный список с поиском, <strong>Сортировка</strong> и <strong>Избранное</strong>; <strong>Открыть «Прокси»</strong> ведёт на страницу «Прокси»). Окно запоминает выбор в меню <strong>Сортировка</strong> и фильтр <strong>Избранное</strong> на следующий раз отдельно от страницы «Прокси»; текст поиска не сохраняется.</li>
+</ul>
+<h3 id="ru-session-numbers">Цифры сеанса</h3>
+<p>Три плитки: объём загруженного и отданного за сеанс, открытые сейчас <strong>Соединения</strong> и <strong>Память ядра</strong> (только Mihomo; Xray её не сообщает).</p>
+<h3 id="ru-more-details">Подробнее</h3>
+<p>Карточка-разделитель. Карточки ниже неё скрыты за кнопкой <strong>Точка выхода, трафик и другое</strong> (<strong>Меньше подробностей</strong> снова их сворачивает).</p>
+<h3 id="ru-routing-mode-and-core">Режим маршрутизации и ядро</h3>
+<p>Скрыта в виде <strong>Стандартный</strong> на компьютере и телефоне; показывается в виде <strong>Всё</strong>.</p>
+<ul>
+<li><strong>Режим маршрутизации</strong>, по умолчанию <strong>По правилам</strong>:
+<ul>
+<li><strong>По правилам</strong>: для каждого сайта решают ваши правила, готовые наборы и правила профиля.</li>
+<li><strong>Глобальный</strong>: всё идёт через прокси; правила пропускаются.</li>
+<li><strong>Напрямую</strong>: всё идёт напрямую; правила пропускаются, сервер не используется. Переключение на этот режим завершает только соединения, идущие через сервер; прямые остаются открытыми (на Android смена режима перезапускает ядро и обрывает все соединения). Переключение на <strong>По правилам</strong> или <strong>Глобальный</strong> завершает все открытые соединения.</li>
+<li>Переподключение.</li>
+</ul></li>
+<li><strong>Ядро</strong> (нужен профиль): <strong>Автоматически</strong>, <strong>Mihomo</strong> или <strong>Xray</strong>. То же, что <strong>Запускать на ядре</strong> в разделе «Профили». Меняет ядро активного профиля. На Android <strong>Xray</strong> не предлагается, если профиль ещё не использует его, потому что для VPN впереди должен работать Mihomo.</li>
+</ul>
+<h3 id="ru-layout-presets-and-edit-layout">Готовые виды и настройка вида</h3>
+<p>Также находится в «Настройки», «Приложение», <strong>Вид</strong>. Три готовых вида:</p>
+<div class="table-scroll"><table class="wide">
+<thead><tr><th>Вид</th><th>Вкладки</th><th>Карточки на Главной</th></tr></thead>
+<tbody>
+<tr><td><strong>Стандартный</strong> (по умолчанию)</td><td>все</td><td>всё, кроме <strong>Режим маршрутизации и ядро</strong></td></tr>
+<tr><td><strong>Простой</strong></td><td>только «Прокси» и «Профили» (плюс «Главная» и «Настройки»)</td><td>«Подключение и статус», «Точка выхода» и «Быстрый выбор». Нижняя строка скрывает <strong>Порт</strong> и режим маршрутизации; в списке «Прокси» скрыта строка «какие ядра»</td></tr>
+<tr><td><strong>Всё</strong></td><td>все</td><td>все карточки</td></tr>
+</tbody>
+</table></div>
+<p><strong>Настроить вид</strong> позволяет перетаскивать вкладки и карточки за ручку и нажимать на глаз, чтобы показать или скрыть их. Это работает и для элементов нижней строки состояния, а для вкладок — в боковой панели. <strong>Подключение и статус</strong> и разделитель <strong>Подробнее</strong> скрыть нельзя. «Главная» и «Настройки» остаются всегда. Изменения сохраняются по ходу; <strong>Готово</strong> завершает настройку.</p>
+<p>У телефонов и компьютеров свои отдельные виды. Скрытая вкладка всё равно открывается по ссылкам. Виды включаются в резервные копии и файлы тем.</p>
+<h2 id="ru-proxies">Прокси</h2>
+<p>Список групп и серверов активного профиля.</p>
+<ul>
+<li>В шапке показано число групп и серверов.</li>
+<li><strong>Поиск по серверам, странам, протоколам</strong> фильтрует список по названию, протоколу, транспорту, адресу сервера или коду страны.</li>
+<li><strong>Сортировка</strong>: <strong>Как в профиле</strong> (по умолчанию), <strong>По задержке</strong>, <strong>По названию</strong>. Отмеченные звёздочкой серверы при любом порядке идут первыми. Выбор запоминается.</li>
+<li><strong>Избранное</strong> (новое в 0.3.0): показывает только отмеченные серверы. Нажмите на звёздочку у сервера, чтобы добавить или убрать его. Звёздочки относятся к используемому профилю: одноимённый сервер в другом профиле — это другой сервер. Они сохраняются вместе с настройками и включаются в резервные копии.</li>
+<li>Меню <strong>Вид</strong> (хранится вместе с видом, отдельно для каждого устройства):
+<ul>
+<li><strong>Компактные строки</strong>: по одной строке на сервер. Визуально отключает следующие четыре пункта.</li>
+<li><strong>Протокол</strong> (по умолчанию включён).</li>
+<li><strong>Транспорт и защита</strong> (по умолчанию включён).</li>
+<li><strong>Какие ядра его запускают</strong> (по умолчанию включён): показывает точки Mihomo и Xray и надпись «через мост Xray», когда сервер подключается через мост.</li>
+<li><strong>Адрес сервера</strong> (новое в 0.3.0, по умолчанию выключен): показывает <code>host:port</code> у каждого сервера.</li>
+</ul></li>
+<li><strong>Проверить задержку</strong>: проверяет каждый сервер выбранной группы через сам сервер по адресу из поля <strong>Адрес для проверки задержки</strong> (раздел «Настройки», «Серверы»).</li>
+<li><strong>Группы</strong> слева (или сверху на узком экране). У каждой показаны метка типа и сервер, на котором она сейчас заканчивается. Выбор другого сервера завершает только соединения, идущие через эту группу; соединения, идущие напрямую, остаются открытыми (с ядром Xray переключение перезапускает его и обрывает все соединения).
+<ul>
+<li><strong>select</strong>: участника выбираете вы. Нажмите на сервер, чтобы закрепить его.</li>
+<li><strong>url-test</strong> (показывается как <strong>Самый быстрый сервер</strong>): проверяет заново каждые несколько минут и переходит на самого быстрого участника. См. <strong>Переключаться на более быстрый сервер</strong>.</li>
+<li><strong>fallback</strong> (<strong>Резервный режим</strong>): использует первого участника, прошедшего проверку работоспособности.</li>
+<li><strong>load-balance</strong>: распределяет соединения между участниками.</li>
+<li><strong>relay</strong>: цепочка.</li>
+<li>Автоматические группы помечены <strong>Автоматически</strong>. Нажатие на сервер в них только показывает пояснение.</li>
+<li>Группа <strong>GLOBAL</strong> показывается только в режиме «Глобальный».</li>
+</ul></li>
+<li>У каждого настоящего сервера рядом две кнопки: звёздочка (<strong>Добавить в избранное</strong>) и глаз (<strong>Показать конфигурацию</strong>, новое в 0.3.0).</li>
+<li><strong>Показать конфигурацию</strong> открывает сведения о сервере только для чтения: протокол, сервер, порт, транспорт, настройки TLS или Reality, flow и так далее, а также раздел <strong>Исходная конфигурация</strong> и кнопку <strong>Скопировать ссылку на сервер</strong>, когда ссылка есть. Секретные данные (пароли, UUID, ключи) скрыты, пока вы не нажмёте на глаз в этой строке. Любой, кто их увидит, сможет пользоваться сервером.</li>
+<li>У сервера без задержки число не показывается. См. вопросы и ответы.</li>
+</ul>
+<h2 id="ru-profiles">Профили</h2>
+<p>Профиль — это один источник серверов: адрес подписки или локальная конфигурация.</p>
+<h3 id="ru-add-profile">Добавить профиль</h3>
+<p>В окне есть вкладки:</p>
+<ul>
+<li><strong>Ссылка</strong>: вставьте адрес подписки (<code>http://</code> или <code>https://</code>) или ссылки на серверы, по одной в строке.</li>
+<li><strong>Буфер обмена</strong>: Kova читает буфер обмена и сообщает, что нашла. <strong>Проверить снова</strong> читает его заново.</li>
+<li><strong>QR-код</strong> (только телефон на Android): сканирует код камерой.</li>
+<li><strong>Файл</strong> (только на компьютере): <code>.yaml</code>, <code>.yml</code>, <code>.json</code>, <code>.txt</code> или <code>.conf</code>; это должен быть обычный локальный файл не больше 8 МБ.</li>
+<li><strong>Другое устройство</strong>: показывает QR-код и адрес в вашей локальной сети. Телефон в той же сети Wi-Fi открывает страницу, вставляет подписку, и Kova добавляет её. Страница работает один раз и в течение 10 минут. На Android TV эта вкладка открывается по умолчанию.</li>
+<li><strong>Название</strong> (необязательно): если пусто, берётся из подписки.</li>
+</ul>
+<p>Поддерживаются Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard <code>.conf</code>, подписки в base64 и ссылки на серверы <code>vless</code>, <code>vmess</code>, <code>trojan</code>, <code>ss</code>, <code>hysteria2</code> (<code>hy2</code>), <code>tuic</code>, <code>wireguard</code>, <code>anytls</code>, <code>socks</code> и <code>naive+https</code>. Kova также открывает ссылки <code>kova://</code>, которые заполняют это окно; <strong>Импортировать</strong> всё равно нажимаете вы.</p>
+<p>Подписка должна быть не больше 20 МБ. Когда она получена по ссылке, Kova берёт у провайдера название и интервал обновления, если они указаны (по умолчанию 12 часов).</p>
+<h3 id="ru-profile-list">Список профилей</h3>
+<ul>
+<li><strong>Обновить все</strong> (показывается, когда есть подписка): обновляет все подписки.</li>
+<li><strong>Все профили</strong> (показывается при двух и более профилях): объединённый список. Переключатель рядом с профилем делает его используемым (метка <strong>Используется</strong>).</li>
+<li>В каждой строке показаны вид (<strong>Подписка</strong> или <strong>Локальный</strong>), формат, число серверов, время последнего обновления и полоса трафика, когда провайдер сообщает расход. Метка предупреждает, когда срок истекает через 14 дней или раньше.</li>
+</ul>
+<h3 id="ru-a-profiles-settings">Настройки профиля</h3>
+<ul>
+<li><strong>Название</strong>.</li>
+<li><strong>Адрес подписки</strong> (только для подписок).</li>
+<li><strong>Запускать на ядре</strong> (по умолчанию <strong>Автоматически</strong>): в режиме <strong>Автоматически</strong> работает Mihomo, а серверы, которые поддерживает только Xray (например, XHTTP), подключаются через локальный мост Xray. <strong>Только Mihomo</strong> и <strong>Только Xray</strong> закрепляют ядро. В режиме «Только Xray» нет списка соединений в реальном времени и нет TUN. На Android <strong>Только Xray</strong> скрыт, если ещё не выбран.</li>
+<li><strong>Автообновление</strong> (подписки; по умолчанию 12 часов или значение провайдера): <strong>Выкл.</strong>, каждые 1, 3, 6, 12 или 24 часа, каждые 2 дня, каждые 3 дня. Обновление меняет активное подключение, только если изменилось то, что оно использует: серверы, правила, группы, другие настройки в конфигурации или список серверов одного из источников (provider). Изменения серверов, правил и групп загружаются в работающее ядро: соединения через удалённый или изменённый сервер закрываются, как и соединения через удалённую или изменённую группу, в том числе прямые (Mihomo закрывает и соединения через серверы любых источников прокси), а если изменились правила, то и те открытые соединения, в том числе прямые, которые новые правила направили бы иначе (см. «Правила», «Панель применения»). Остальные соединения остаются открытыми. Подключение перезапускается, обрывая все открытые соединения, если изменились другие настройки в конфигурации, если изменился сервер, который обслуживает вспомогательное ядро Xray или Shoes, на Android, когда впереди работает ядро Xray, или если загрузить изменения не удалось. С TUN на компьютере или когда источников прокси (proxy provider) больше 64, Kova не может сравнить списки серверов этих источников, поэтому при каждом обновлении профиля с такими источниками Kova переподключается. <strong>Обновить сейчас</strong> и <strong>Обновить все</strong> действуют так же. После неудачного обновления автообновление ждёт 15 минут, а после каждой следующей неудачи — вдвое дольше, но не более 6 часов или интервала обновления, если он короче. Нажатие кнопки <strong>Подключить</strong> или изменение профиля начинает отсчёт заново.</li>
+<li><strong>Обновлять через прокси</strong> (подписки; по умолчанию включено): получает подписку через Kova, когда Kova подключена. Помогает, когда сайт провайдера заблокирован. Используется только во время подключения. Если один способ не сработал, Kova пробует другой.</li>
+<li><strong>User-Agent</strong> (подписки; по умолчанию пусто, то есть <code>clash.meta</code>): по нему провайдеры выбирают формат ответа. По умолчанию запрашивается конфигурация Clash/Mihomo. С названием Xray-приложения, например <code>v2rayNG/1.10.0</code>, часто приходит Xray JSON. В списке предлагаются <code>v2rayNG/1.10.0</code>, <code>Happ/3.0.0</code>, <code>sing-box/1.12.0</code> и <code>clash.meta</code>.</li>
+<li><strong>Дополнительные заголовки</strong> (подписки): по одному <code>Name: value</code> в строке, отправляются при каждом обновлении. Только если этого просит провайдер. Значения могут быть ключами доступа; они хранятся в зашифрованном виде.</li>
+<li><strong>Сообщение провайдера</strong>: объявление, присланное провайдером.</li>
+<li>Примечание <strong>n записей пропущено или изменено</strong> перечисляет записи серверов, которые Kova не смогла прочитать или была вынуждена изменить.</li>
+<li>Кнопки: <strong>Использовать этот профиль</strong>, <strong>Обновить сейчас</strong>, <strong>Копировать адрес</strong>, <strong>Поделиться</strong>, <strong>Изменить конфигурацию</strong>, <strong>Провайдер</strong> (открывает страницу провайдера, если он её указал), <strong>Удалить</strong> (с подтверждением).</li>
+<li><strong>Поделиться</strong>: показывает QR-код, когда текст достаточно короткий (до 2000 символов), и кнопку копирования. Файлы конфигурации (Clash, sing-box, Xray) передаются только текстом. <strong>Внимание:</strong> любой, у кого есть ссылка, может пользоваться подпиской и её трафиком.</li>
+<li><strong>Изменить конфигурацию</strong>: редактирует саму конфигурацию (<code>config.yaml</code>, <code>config.json</code>, <code>wireguard.conf</code> или <code>links.txt</code>). Перед сохранением Kova проверяет её с помощью Mihomo. Порты, контроллер и TUN задаёт Kova — её значения заменят ваши. У подписки следующее обновление заменит ваши правки.</li>
+</ul>
+<h3 id="ru-all-profiles-combined-list">Все профили (объединённый список)</h3>
+<p>Собирает серверы нескольких профилей в один список с собственными группами и правилами Kova. Отметьте профили, которые нужно включить (хотя бы один должен остаться). Из профилей Clash берутся только серверы. Если у двух серверов одно название, ко второму добавляется название профиля. Выбирается кнопкой <strong>Использовать все профили вместе</strong>.</p>
+<h2 id="ru-connections">Соединения</h2>
+<p>Нужны активное подключение и Mihomo. С профилем только на Xray страница сообщает, что список соединений в реальном времени недоступен.</p>
+<ul>
+<li><strong>Фильтр по хосту, приложению или правилу</strong> ищет по таблице.</li>
+<li><strong>Показать</strong>: <strong>Все</strong>, <strong>Через прокси</strong>, <strong>Напрямую</strong>.</li>
+<li><strong>Пауза</strong> и <strong>Продолжить</strong> останавливают и возобновляют обновление (раз в секунду).</li>
+<li><strong>Закрыть все</strong> закрывает все открытые соединения.</li>
+<li>Столбцы: <strong>Хост</strong>, <strong>Приложение</strong>, <strong>Правило</strong>, <strong>Маршрут</strong>, загрузка, отдача, <strong>Всего</strong>, <strong>Время</strong>. Список отсортирован по текущей скорости.</li>
+<li>В каждой строке: кнопка <strong>Всегда отправлять {host} напрямую</strong> или <strong>через прокси</strong>, которая добавляет правило в начало ваших правил и закрывает соединение; и крестик, чтобы закрыть это соединение.</li>
+</ul>
+<h2 id="ru-rules">Правила</h2>
+<p>Куда пойдёт трафик, решает первое подходящее правило. Порядок такой: ваши правила, торрент-клиенты, готовые наборы, локальная сеть (напрямую), а всё остальное идёт в группу <strong>Proxy</strong> (или <strong>DIRECT</strong> с набором <strong>Только заблокированные сайты через прокси</strong>). В режимах <strong>Глобальный</strong> и <strong>Напрямую</strong> правила пропускаются.</p>
+<p><strong>Панель применения.</strong> Изменения на этой странице и в окне <strong>Маршрут для программы</strong> ждут применения. Появляется панель с кнопками <strong>Применить</strong> и <strong>Отменить</strong>. <strong>Применить</strong> применяет всё сразу. Когда на компьютере впереди работает Mihomo, новые правила загружаются в работающее ядро без перезапуска, и новые соединения следуют им. Открытые соединения, которые новые правила направили бы иначе, закрываются, в том числе прямые: те, чей маршрут определило последнее правило «всё остальное» (при любом изменении правил), те, чьё правило удалено или теперь ведёт в другое место, и те, которые забирает правило, оказавшееся теперь выше их правила. Если Kova не может определить, относится ли такое правило к соединению (список из данных маршрутизации, например блокировка рекламы, или список правил (rule set)), она закрывает соединение, если только это правило не направляет трафик туда же, куда уже идёт соединение. Прочие открытые соединения сохраняются, например игра, у которой есть своё правило для программы (соединения через серверы источника прокси (proxy provider) закрываются). На Android, с ядром Xray, при включении или выключении умной маршрутизации, а также когда загрузить правила таким способом не удаётся, активное подключение один раз перезапускается.</p>
+<h3 id="ru-routing-presets">Готовые наборы</h3>
+<p>Сетка компактных плиток: в широком окне по пять наборов в ряд (в узком — меньше). Закрытая плитка — это одна строка: стрелка, название и переключатель в конце. Пояснение к плитке по умолчанию скрыто; нажмите на её стрелку (или название), чтобы показать или скрыть его, при этом растёт только эта плитка. Каждая плитка запоминает на этом устройстве, открыта ли она. Такие же стрелки есть у плитки <strong>Торрент-клиенты</strong> и у строк <strong>Применять к импортированным профилям Clash</strong>, <strong>Умная маршрутизация</strong> и <strong>Исправлять и правила подписки</strong>. Предупреждения и уведомления остаются видны под своей плиткой или строкой, даже когда она закрыта.</p>
+<p>Переключатели. <strong>По умолчанию</strong>: при первом запуске Kova включает <strong>Блокировать рекламу и трекеры</strong> и, по языку системы, местный набор: русский даёт <strong>Российские сайты напрямую</strong>, китайский — <strong>Китайские сайты напрямую</strong>, персидский — <strong>Иранские сайты напрямую</strong>. В остальных случаях местный набор не включается.</p>
+<ul>
+<li><strong>Только заблокированные сайты через прокси</strong>: сайты, заблокированные в России, идут через прокси; всё остальное — напрямую. Нужны геобазы «Россия» (Настройки, «Геобазы»); пока их нет, переключатель неактивен (причина написана во всплывающей подсказке), а ссылка на настройки находится в описании плитки.</li>
+<li><strong>Российские сайты напрямую</strong>: <code>.ru</code>, <code>.xn--p1ai</code> (.rf), <code>.su</code>, российские сервисы и диапазоны IP идут мимо прокси.</li>
+<li><strong>Блокировать рекламу и трекеры</strong>: блокирует список <code>category-ads-all</code>. Риск: сайт может перестать работать, если зависит от заблокированного трекера.</li>
+<li><strong>Китайские сайты напрямую</strong>: <code>geosite:cn</code> и китайские диапазоны IP идут напрямую.</li>
+<li><strong>Иранские сайты напрямую</strong>: домены <code>.ir</code> и иранские диапазоны IP идут напрямую.</li>
+</ul>
+<h3 id="ru-torrent-clients-new-in-030-desktop-only">Торрент-клиенты (новое в 0.3.0, только на компьютере)</h3>
+<p>Более широкая плитка в той же сетке (в две колонки, где хватает места), только на компьютере. Выберите вариант в строке заголовка: <strong>Не задано</strong> (по умолчанию), <strong>Через прокси</strong>, <strong>Напрямую</strong>, <strong>Блокировать</strong> (в узком окне варианты переносятся под название). Программы определяются по имени (qBittorrent, uTorrent, BitTorrent, Transmission, Deluge, KTorrent, rTorrent, PicoTorrent, Tribler и другие). Это действует только на программы, трафик которых идёт через Kova: с TUN, с системным прокси или когда в программе указан порт Kova. Предупреждения: для импортированного профиля Clash нужен параметр <strong>Применять к импортированным профилям Clash</strong>; многие VPN-сервисы запрещают торренты, поэтому с вариантом <strong>Через прокси</strong> вам могут заблокировать аккаунт.</p>
+<h3 id="ru-your-rules">Ваши правила</h3>
+<p>Помечены <strong>проверяются раньше наборов</strong>. Добавьте правило, указав <strong>Тип условия</strong>, <strong>Значение</strong> и <strong>Куда</strong>, затем нажмите <strong>Добавить правило</strong>. Новое правило становится первым.</p>
+<p>Типы условий: <strong>Домен и поддомены</strong> (<code>example.org</code>), <strong>Точный домен</strong>, <strong>Домен содержит</strong>, <strong>Список geosite</strong> (название списка, например <code>youtube</code>), <strong>Страна (GeoIP)</strong> (код, например <code>DE</code>), <strong>Диапазон IP</strong> (CIDR, например <code>203.0.113.0/24</code>) и <strong>Приложение (имя процесса)</strong> (<code>steam.exe</code>).</p>
+<p>Назначения: <strong>Proxy (основная группа)</strong>, <strong>DIRECT</strong>, <strong>REJECT</strong> (блокировать), <strong>Самый быстрый: {country}</strong> (по одному пункту на каждую страну, где есть ваши серверы) и любая группа профиля.</p>
+<p>Порядок меняется перетаскиванием за ручку или клавишами-стрелками; правила выше имеют приоритет. Крестик удаляет правило.</p>
+<ul>
+<li><strong>ChatGPT, Claude, Gemini и другие ИИ-сервисы через</strong> страну: одно нажатие добавляет правило Geosite для <code>category-ai-!cn</code> в сторону самого быстрого сервера выбранной страны. Показывается, пока такого правила нет.</li>
+<li><strong>Маршрут для программы…</strong> (только на компьютере): перечисляет программы, использующие сеть сейчас, уже направленные программы и другие запущенные программы; <strong>Выбрать программу…</strong> добавляет программу с диска. В каждой строке есть <strong>Прокси</strong>, <strong>Напрямую</strong> и <strong>Блокировать</strong>, а также крестик для удаления. Эти правила стоят выше всех остальных. С системным прокси это действует только на программы, которые его используют; TUN охватывает все программы. В Windows в каждой строке показывается значок программы, если он есть; значки кэшируются в папке <code>icons</code> внутри папки данных (до 300 файлов), поэтому у программы, которая сейчас не запущена, остаётся последний значок.</li>
+<li><strong>Применять к импортированным профилям Clash</strong> (по умолчанию включено): ставит ваши правила и наборы перед собственными правилами импортированного профиля Clash. Если выключить, профиль Clash использует только свои правила.</li>
+</ul>
+<h3 id="ru-smart-routing-beta">Умная маршрутизация (бета)</h3>
+<p>Переключатель, по умолчанию выключен. Kova замечает сайты, которые не открываются обычным путём, проверяет их напрямую и через прокси и отправляет каждый туда, где он работает. С TUN она запоминает и приложения, которые подключаются по IP-адресу. Запомненные сайты хранятся 30 дней. Работает только в режиме <strong>По правилам</strong>. В режиме TUN не отключайте <strong>Определять домены</strong> или <strong>Fake-IP</strong>, чтобы Kova видела названия сайтов. С профилем Clash нужен ещё параметр <strong>Применять к импортированным профилям Clash</strong>.</p>
+<ul>
+<li><strong>Исправлять и правила подписки</strong> (профили Clash; по умолчанию выключено): исправляет и сайты, которые правила самой подписки отправляют не туда. Ваши правила и наборы не меняются никогда.</li>
+<li><strong>Отправлять напрямую сайты, которые не пускают прокси</strong> (по умолчанию выключено): позволяет Kova открыть такой сайт напрямую, чтобы проверить его. <strong>Риск:</strong> после переноса на прямое соединение сайт видит ваш настоящий адрес. Когда выключено, Kova только переносит заблокированные сайты в прокси.</li>
+<li><strong>Предложения</strong>: когда правило, выбранное вами намеренно, отправляет сайт туда, где он не работает, Kova предлагает <strong>Добавить исключение</strong> или <strong>Скрыть</strong>. Значок на вкладке «Правила» показывает число ожидающих предложений.</li>
+<li>Список изученных сайтов: <strong>Оставить</strong> превращает запомненный сайт в ваше постоянное правило; крестик забывает его; <strong>Забыть все</strong> очищает список.</li>
+</ul>
+<h2 id="ru-site-check">Проверка сайтов</h2>
+<p>Проверяет, доступны ли сайты с Kova и без неё.</p>
+<ul>
+<li><strong>Добавить</strong> свой сайт (<strong>Ваши сайты</strong>); <strong>Проверить все</strong> проверяет все сайты, по шесть одновременно. У каждого сайта есть кнопка обновления, а у ваших сайтов — крестик.</li>
+<li>Встроенные группы: <strong>Контрольные</strong>, <strong>Видео</strong>, <strong>Соцсети</strong>, <strong>Мессенджеры</strong>, <strong>ИИ</strong>, <strong>Другое</strong>.</li>
+<li>Результаты: <strong>Доступен</strong>, <strong>Открывается через Kova</strong>, <strong>Заблокирован</strong>, <strong>Недоступен в регионе</strong> (сайт отказал в доступе), <strong>Недоступен</strong>. При неудаче сообщается, что произошло (тайм-аут, адрес не определён, соединение сброшено, защищённое соединение прервано).</li>
+<li>Когда Kova не подключена, проверяется только прямой доступ. При включённом TUN проверка «Без Kova» тоже идёт через Kova и даёт тот же результат.</li>
+<li><strong>Проверка приватности</strong>: ваш адрес с Kova и без неё, зашифрованы ли DNS-запросы, есть ли утечки IPv6 и все ли приложения идут через Kova. Используется <code>api.ipify.org</code>.</li>
+<li><strong>Тест скорости</strong>: несколько секунд скачивает тестовый файл с Cloudflare через Kova и без неё. Используется <code>speed.cloudflare.com</code>.</li>
+</ul>
+<h2 id="ru-logs">Журнал</h2>
+<ul>
+<li>Строки от ядра и от Kova в реальном времени, пока есть подключение. Показывается только текущий запуск; в списке остаются самые новые строки.</li>
+<li><strong>Фильтр сообщений</strong>, <strong>Минимальный уровень</strong> (<strong>Отладка</strong>, <strong>Инфо</strong> (по умолчанию), <strong>Предупреждения</strong>, <strong>Ошибки</strong>), <strong>Пауза</strong>/<strong>Продолжить</strong>, <strong>Очистить</strong>.</li>
+<li><strong>Скопировать отчёт</strong>: тот же отчёт для поддержки, что и в <strong>Что не так?</strong>.</li>
+<li>Чтобы видеть отладочные строки, также установите в настройках <strong>Уровень журнала ядра</strong> на <strong>Отладка</strong>.</li>
+</ul>
+<h2 id="ru-settings">Настройки</h2>
+<p>Изменения применяются сразу. При необходимости активное подключение перезапускается. Каждую карточку можно свернуть.</p>
+<h3 id="ru-network">Сеть</h3>
+<ul>
+<li><strong>Порт прокси (HTTP + SOCKS5)</strong>, по умолчанию 7890. Допустимо от 1024 до 65534. Профили Xray занимают и следующий порт, поэтому 65535 не подходит. Переподключение.</li>
+<li><strong>Не использовать системный прокси для</strong> (только на компьютере): список адресов, которые идут мимо системного прокси. По умолчанию это localhost, <code>127.*</code>, частные диапазоны, <code>*.local</code> и <code>&lt;local&gt;</code>.</li>
+<li><strong>Разрешить подключения из локальной сети</strong> (по умолчанию выключено): открывает прокси другим устройствам. Kova показывает адрес и пароль; другие устройства входят под именем <code>kova</code>. С ядром Xray локальная сеть использует два порта выше порта прокси (HTTP и SOCKS5). <strong>Риск:</strong> любой в вашей сети, кто знает пароль, может пользоваться вашим подключением.</li>
+<li><strong>Уходить с неработающего сервера</strong> (по умолчанию включено): когда выбранный сервер перестаёт отвечать, переходит на самый быстрый рабочий и сообщает об этом.</li>
+<li><strong>Переключаться на более быстрый сервер</strong> (новое в 0.3.0): по умолчанию <strong>если быстрее на 50 мс</strong>; варианты: <strong>если быстрее на 10 мс</strong>, <strong>если быстрее на 25 мс</strong>, <strong>если быстрее на 50 мс</strong>, <strong>если быстрее на 100 мс</strong>, <strong>если быстрее на 200 мс</strong>, <strong>Никогда</strong>. Группа <strong>Самый быстрый сервер</strong> остаётся на своём сервере, пока другой не окажется быстрее более чем на это значение. <strong>Никогда</strong> держится за сервер, пока он не перестанет отвечать. Чем меньше значение, тем точнее группа следует за самым быстрым; чем больше, тем реже переключается.</li>
+<li><strong>IPv6</strong> (по умолчанию включён). Если выключить, трафик IPv6 может идти в обход TUN; проверка приватности об этом предупреждает.</li>
+<li><strong>Определять домены</strong> (по умолчанию включено): читает имена узлов из TLS и HTTP, чтобы правила по доменам работали и для соединений по IP-адресу.</li>
+<li><strong>Защита от утечек</strong> (бета, только на компьютере, по умолчанию выключена): если соединение оборвётся само, приложения, использующие системный прокси, останутся без сети, а не пойдут в обход Kova, и Kova переподключится. <strong>Отключить</strong> снимает защиту. В режиме только TUN Kova просто переподключается. Программы, игнорирующие системный прокси, она не удерживает.</li>
+<li><strong>Не рвать прямые соединения при отключении</strong> (только на компьютере, по умолчанию выключено): при отключении соединения, идущие напрямую, остаются открытыми, пока не завершатся или не выйдет <strong>Ограничение по времени</strong> (1, 10 (по умолчанию) или 60 минут). Всё, что идёт через сервер или блокируется, закрывается сразу, ядро остаётся без серверов и групп, а системный прокси освобождается как обычно. Новые соединения идут напрямую и не продлевают ожидание; с TUN туннель остаётся, пока ожидание не закончится. Выход из Kova, сон компьютера, изменение любой настройки ядра, кроме режима (например, TUN или доступа из локальной сети), или удаление профиля заканчивают ожидание сразу, а подключение сначала останавливает его. Работает только когда впереди ядро Mihomo.</li>
+<li><strong>Анти-DPI</strong> (бета, по умолчанию выключен): отправляет начало каждого соединения маленькими частями, чтобы простое оборудование блокировок не могло его распознать. Нужно ядро Xray. Помогает, когда серверы перестают подключаться; от белых списков не спасает. Переподключение. Пока он включён, каждое соединение с сервером устанавливается через локальный Xray.</li>
+</ul>
+<h3 id="ru-routing-data">Геобазы</h3>
+<p>Источник списков GeoIP и GeoSite, которые используют правила. Выберите <strong>Стандартные</strong> (списки MetaCubeX, обновляются еженедельно, по умолчанию), <strong>Россия</strong> (добавляет сайты, заблокированные в России, около 90 МБ, обновляются каждые 12 часов; нужны для набора <strong>Только заблокированные сайты через прокси</strong>) или <strong>Свои</strong> (две прямые ссылки, <strong>Адрес geoip.dat</strong> и <strong>Адрес geosite.dat</strong>, затем <strong>Загрузить и использовать</strong>; Kova проверяет, что файлы читаются, но не может проверить, кто их опубликовал). <strong>Обновить сейчас</strong> обновляет списки. Если только что выбранный источник не удаётся скачать, он остаётся выбранным, Kova показывает ошибку и пробует снова позже, а подключение продолжает использовать имеющиеся данные. Изменение, которому нужен отсутствующий в геобазах список (включение набора, добавление правила GeoSite или GeoIP, выбор источника без одного из используемых списков), отклоняется, и ничего не меняется. Если в новых данных источника нет используемого списка, Kova оставляет прежние данные. На карточке видно, что установлено, проверена ли контрольная сумма и каких списков не хватает для ваших наборов. Используется <code>github.com</code>.</p>
+<h3 id="ru-cores">Ядра</h3>
+<p>Показывает <strong>Mihomo</strong>, <strong>Xray</strong> и <strong>Shoes</strong> с установленными версиями. <strong>Проверить обновления</strong> (на компьютере) ищет более новые; <strong>Установить</strong> или <strong>Обновить до {version}</strong> устанавливает их после проверки SHA-256. Shoes запускает серверы NaiveProxy в Linux и macOS и устанавливается, когда он нужен профилю. На Android ядра поставляются вместе с приложением.</p>
+<h3 id="ru-updates">Обновления</h3>
+<ul>
+<li><strong>Проверять обновления при запуске</strong> (по умолчанию включено). Выпуски подписаны; Kova устанавливает только обновления, подписанные её ключом.</li>
+<li><strong>Получать бета-версии</strong> (по умолчанию включено только в бета-сборке): обновляет на то, что новее, — бета или стабильная версия.</li>
+<li><strong>Проверить сейчас</strong>, затем <strong>Установить и перезапустить</strong> (Windows попросит подтверждение администратора) или <strong>Скачать обновление</strong> (Android попросит подтвердить).</li>
+</ul>
+<h3 id="ru-app">Приложение</h3>
+<ul>
+<li><strong>Запускать при входе в систему</strong> (только на компьютере, по умолчанию выключено).</li>
+<li><strong>Запускать свёрнутой в трей</strong> (только на компьютере, по умолчанию выключено).</li>
+<li><strong>Подключаться при запуске</strong> (по умолчанию выключено).</li>
+<li><strong>Резервная копия</strong>: <strong>Сохранить…</strong> и <strong>Восстановить…</strong>. См. «Резервная копия и восстановление» ниже.</li>
+<li><strong>Тема</strong>: <strong>Как в системе</strong>, <strong>Тёмная</strong> (по умолчанию), <strong>Светлая</strong>, <strong>Чёрная OLED</strong>, <strong>Приглушённая</strong>, <strong>Тёплая бумага</strong>, <strong>Высокий контраст</strong>, <strong>Ночное небо</strong>, <strong>Nord</strong>, <strong>Catppuccin</strong>, <strong>Dracula</strong>, <strong>Gruvbox</strong>, <strong>Solarized</strong>.</li>
+<li><strong>Вид</strong>: готовые виды и <strong>Настроить вид</strong> (см. «Главная»).</li>
+<li><strong>Язык</strong>: <strong>Как в системе</strong> (по умолчанию), English, Русский, فارسی, 中文.</li>
+<li><strong>Уровень журнала ядра</strong> (по умолчанию <strong>Инфо</strong>): <strong>Отладка</strong>, <strong>Инфо</strong>, <strong>Предупреждения</strong>, <strong>Ошибки</strong>, <strong>Выключен</strong>.</li>
+<li><strong>Папка данных</strong> (только на компьютере): <strong>Открыть</strong> показывает, где Kova хранит свои файлы.</li>
+<li><strong>Выйти из Kova</strong> (только на компьютере): отключается и восстанавливает ваш системный прокси.</li>
+</ul>
+<h3 id="ru-servers">Серверы</h3>
+<ul>
+<li><strong>Адрес для проверки задержки</strong>: по умолчанию <code>https://www.gstatic.com/generate_204</code>. Должен начинаться с <code>http://</code> или <code>https://</code>. Используется при проверке задержки и в автоматических группах; смените его, если этот адрес заблокирован. Применяется так же, как изменение правил (см. <strong>Панель применения</strong>).</li>
+<li><strong>Скрыть серверы в странах</strong>: коды стран читаются из названий серверов. Скрытые серверы не попадают в список и в группы.</li>
+<li><strong>Скрыть протоколы</strong>: убирает все серверы выбранного протокола, например можно скрыть всё, кроме VLESS.</li>
+</ul>
+<h3 id="ru-vpn-android-only">VPN (только Android)</h3>
+<ul>
+<li><strong>Приложения через VPN</strong>: <strong>Все приложения</strong> (по умолчанию), <strong>Только выбранные</strong> или <strong>Все, кроме выбранных</strong>, с поиском, <strong>Системные</strong>, <strong>Копировать список</strong> и <strong>Вставить список</strong> (имена пакетов). Сохранение переподключает.</li>
+<li><strong>Сервер в мобильной сети</strong>: сервер, который Kova использует в мобильной сети и покидает в Wi-Fi. По умолчанию <strong>Тот же, что в Wi-Fi</strong>. Предназначено для сетей, где открываются только сайты из белого списка.</li>
+<li><strong>Постоянный VPN и защита от утечек</strong>: открывает настройки VPN в Android. Включите «Постоянный VPN» и <strong>Блокировать соединения без VPN</strong>, чтобы приложения оставались без сети, пока Kova не подключена.</li>
+<li><strong>Полный экран</strong> (не на ТВ), <strong>Работа в фоне</strong> (исключение из экономии батареи), <strong>Автозапуск</strong> (показывается на телефонах некоторых производителей) и <strong>Плитка в быстрых настройках</strong> (инструкция).</li>
+</ul>
+<h3 id="ru-tun-mode-desktop-only">Режим TUN (только на компьютере)</h3>
+<p>Переключатель включает TUN. <strong>Переподключение.</strong></p>
+<ul>
+<li><strong>Сетевой стек</strong>: <strong>Смешанный</strong> (по умолчанию), <strong>Системный</strong>, <strong>gVisor</strong>.</li>
+<li><strong>Настраивать маршруты автоматически</strong> (по умолчанию включено).</li>
+<li><strong>Строгая маршрутизация</strong> (по умолчанию включена): не даёт DNS и трафику утекать в обход туннеля.</li>
+<li><strong>Служба Kova</strong> (Windows): показывает, запущена ли она, и её версию или что она запустится, когда понадобится режиму TUN. <strong>Установить</strong> устанавливает её (один раз с подтверждением администратора). <strong>Исправить или обновить</strong> переустанавливает, когда служба принадлежит другой сборке Kova или не запущена и Kova не может её запустить. <strong>Удалить</strong> удаляет её.</li>
+<li>Linux: <strong>Выдать права</strong> один раз даёт сетевые права копии Mihomo, принадлежащей Kova (попросит пароль). <strong>Выдать снова</strong> — после обновления Mihomo.</li>
+<li>macOS: для TUN нужно запускать Kova через <code>sudo</code>. Системный прокси работает и без этого.</li>
+</ul>
+<h3 id="ru-dns">DNS</h3>
+<ul>
+<li><strong>Fake-IP</strong> (по умолчанию включён): самый быстрый вариант. Отключите, если приложению нужны настоящие IP-адреса.</li>
+<li><strong>DNS-серверы для трафика через прокси</strong>: по умолчанию <code>https://1.1.1.1/dns-query</code>, <code>https://dns.google/dns-query</code>. Через запятую; зашифрованные (https) DNS-серверы не дают вашей сети читать запросы.</li>
+<li><strong>DNS-серверы для прямого трафика и адресов серверов</strong>: по умолчанию <code>https://common.dot.dns.yandex.net/dns-query</code>, <code>77.88.8.8</code>.</li>
+<li><strong>Применять эти настройки и к профилям Clash</strong> (по умолчанию выключено): иначе сохраняется собственный раздел DNS профиля Clash.</li>
+</ul>
+<h3 id="ru-look">Внешний вид</h3>
+<p>Накладывается поверх темы. Изменения видны сразу.</p>
+<ul>
+<li>Кнопки <strong>Импортировать</strong> и <strong>Экспорт</strong> загружают и сохраняют файл <code>.kovatheme</code> (цвета, внешний вид, расположение элементов, картинки, свой CSS; профили и настройки в него не попадают). Кнопка <strong>Сбросить вид</strong> очищает всё в этом разделе и удаляет сохранённые картинки.</li>
+<li><strong>Цвета</strong>: <strong>Акцент</strong>, <strong>Фон</strong>, <strong>Карточки</strong>, <strong>Текст</strong>. Выберите или введите код вроде <code>#1e90ff</code>. Если цвет текста не читается на карточках, Kova использует чёрный или белый.</li>
+<li><strong>Шрифт</strong>: Onest (по умолчанию), <strong>Системный шрифт</strong>, Vazirmatn, JetBrains Mono, Pixelify Sans.</li>
+<li><strong>Плотность</strong>: <strong>Свободно</strong> или <strong>Компактно</strong>.</li>
+<li><strong>Страна показана как</strong>: <strong>Код</strong> или <strong>Флаг</strong>.</li>
+<li>Ползунки <strong>Размер</strong>, <strong>Углы</strong>, <strong>Прозрачность карточек</strong>.</li>
+<li><strong>Картинки</strong>: выберите место (<strong>За всеми вкладками</strong>, <strong>Боковая панель</strong> (на компьютере), <strong>Карточка подключения</strong> или за одной вкладкой), затем <strong>Выбрать картинку</strong>. PNG, JPG, WebP или анимированный GIF до 10 МБ; Kova хранит собственную копию. <strong>Размещение</strong> (<strong>Заполнить</strong>, <strong>Целиком</strong>, <strong>Плиткой</strong>), <strong>Положение</strong>, <strong>Приглушение</strong>, <strong>Размытие</strong> (только для фонов). <strong>Сохранить шаблон</strong> (на компьютере) сохраняет картинку-шаблон с разметкой.</li>
+<li><strong>Свой CSS</strong> (для опытных): после <strong>Применить</strong> появляется панель с кнопкой <strong>Оставить</strong>; если не нажать её, через 15 секунд изменение отменится. На компьютере Ctrl+Shift+K отключает его до перезапуска Kova.</li>
+<li><strong>Рамки карточек</strong> (по умолчанию включены).</li>
+</ul>
+<h3 id="ru-support-kova">Поддержать Kova</h3>
+<p>Окно пожертвований и благодарности. Добровольно.</p>
+<h3 id="ru-what-kova-connects-to">Куда подключается Kova</h3>
+<p>Перечисляет все внешние адреса, которые использует Kova. См. раздел о приватности ниже.</p>
+<h2 id="ru-tray-desktop">Значок в трее (на компьютере)</h2>
+<p>Щелчок левой кнопкой по значку в трее открывает окно. В меню есть <strong>Подключить</strong> или <strong>Отключить</strong>, <strong>Сервер</strong> (серверы основной группы, до 40), <strong>Профиль</strong> (до 40), <strong>Режим маршрутизации</strong> (<strong>По правилам</strong>, <strong>Глобальный</strong>, <strong>Напрямую</strong>), <strong>Системный прокси</strong>, <strong>Режим TUN</strong>, <strong>Открыть Kova</strong> и <strong>Выйти из Kova</strong>. Всплывающая подсказка сообщает, подключена ли Kova. Запуск Kova с <code>--minimized</code> или включённый параметр <strong>Запускать свёрнутой в трей</strong> оставляют окно скрытым. Пока после отключения сохраняются прямые соединения, в меню есть также пункт <strong>Отключить сейчас</strong> с их числом.</p>
+<h2 id="ru-the-kova-service-windows">Служба Kova (Windows)</h2>
+<p>Небольшая служба Windows (<code>KovaService</code>), которая запускает Mihomo с правами, нужными для TUN, поэтому сама Kova никогда не работает от имени администратора. Она работает только когда нужна: Kova запускает её для подключения с TUN, а после пяти минут без подключения (ядро, оставленное для прямых соединений, считается подключением) и без дел служба останавливается сама. При установке вошедшим в систему пользователям разрешается запускать её, и ничего больше; если Windows этого не позволяет, служба запускается вместе с Windows, и Kova об этом сообщает. Она запускает только собственную копию Mihomo, останавливает её, когда завершается запустившее её приложение, и принимает от него только то, что нужно Kova. Установка, <strong>Исправить или обновить</strong> и <strong>Удалить</strong> находятся в «Настройки», «Режим TUN». Установщик для Windows регистрирует её. Подробности: <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md#tun-mode-and-the-kova-service">how-it-works.md</a>.</p>
+<h2 id="ru-kill-switch-anti-dpi-smart-routing">Защита от утечек, Анти-DPI, умная маршрутизация</h2>
+<p>Все три функции находятся в бета-версии и по умолчанию выключены. См. выше «Настройки», «Сеть» и «Правила», «Умная маршрутизация».</p>
+<h2 id="ru-backup-and-restore">Резервная копия и восстановление</h2>
+<p>«Настройки», «Приложение», <strong>Резервная копия</strong>. <strong>Сохранить…</strong> записывает один файл <code>.json</code> со всеми профилями и настройками. В файле есть ваши подписки: любой, у кого он есть, может ими пользоваться. Необязательный пароль (вводится дважды) шифрует его. <strong>Восстановить…</strong> открывает файл, при необходимости спрашивает пароль, показывает профили внутри и версию Kova, создавшую его, и предлагает <strong>Восстановить и настройки: тему, правила, DNS и остальное</strong>. Уже имеющиеся профили пропускаются. Резервная копия из более новой Kova не принимается.</p>
+<h2 id="ru-languages-themes-pictures">Языки, темы, картинки</h2>
+<p>Четыре языка: английский, русский, персидский (справа налево) и китайский. Двенадцать тем плюс <strong>Как в системе</strong>. Картинки и цвета находятся в «Настройки», «Внешний вид». Всё это может содержаться в файле темы.</p>
+<h2 id="ru-what-kova-connects-to-1">Куда подключается Kova</h2>
+<p>Помимо ваших серверов:</p>
+<div class="table-scroll"><table>
+<thead><tr><th>Адрес</th><th>Для чего</th></tr></thead>
+<tbody>
+<tr><td><code>github.com</code></td><td>Обновления Kova, ядра, данные маршрутизации</td></tr>
+<tr><td>Адрес вашей подписки</td><td>Обновление профиля. Kova отправляет случайный идентификатор устройства, созданный для этой установки (не аппаратный); провайдеры считают по нему устройства</td></tr>
+<tr><td><code>www.gstatic.com</code> (или ваш <strong>Адрес для проверки задержки</strong>)</td><td>Проверки задержки и работоспособности через ваши серверы</td></tr>
+<tr><td><code>ipwho.is</code>, <code>ipinfo.io</code></td><td>Карточка <strong>Точка выхода</strong></td></tr>
+<tr><td><code>ya.ru</code></td><td><strong>Что не так?</strong></td></tr>
+<tr><td><code>api.ipify.org</code></td><td><strong>Проверка приватности</strong></td></tr>
+<tr><td><code>speed.cloudflare.com</code></td><td><strong>Тест скорости</strong></td></tr>
+<tr><td>Сайты из <strong>Проверка сайтов</strong></td><td>Только когда вы запускаете проверку</td></tr>
+</tbody>
+</table></div>
+<p>Без аккаунтов, рекламы и телеметрии.</p>
+</main>
+</div>
+
+<div class="wrap layout" data-l="fa" lang="fa" dir="rtl" hidden>
+<nav class="toc" aria-label="فهرست">
+<a class="l2" href="#window-and-title-bar">پنجره و نوار عنوان</a>
+<a class="l2" href="#dashboard">داشبورد</a>
+<a class="l3" href="#whats-wrong">مشکل چیست؟</a>
+<a class="l3" href="#connect-and-status">اتصال و وضعیت</a>
+<a class="l3" href="#exit-point">نقطهٔ خروج</a>
+<a class="l3" href="#connection-quality">کیفیت اتصال</a>
+<a class="l3" href="#traffic">ترافیک</a>
+<a class="l3" href="#quick-switch">تعویض سریع</a>
+<a class="l3" href="#session-numbers">آمار نشست</a>
+<a class="l3" href="#more-details">جزئیات بیشتر</a>
+<a class="l3" href="#routing-mode-and-core">حالت مسیریابی و هسته</a>
+<a class="l3" href="#layout-presets-and-edit-layout">چیدمان‌های آماده و ویرایش چیدمان</a>
+<a class="l2" href="#proxies">پراکسی‌ها</a>
+<a class="l2" href="#profiles">پروفایل‌ها</a>
+<a class="l3" href="#add-profile">افزودن پروفایل</a>
+<a class="l3" href="#profile-list">فهرست پروفایل‌ها</a>
+<a class="l3" href="#a-profiles-settings">تنظیمات یک پروفایل</a>
+<a class="l3" href="#all-profiles-combined-list">همهٔ پروفایل‌ها (فهرست ترکیبی)</a>
+<a class="l2" href="#connections">اتصال‌ها</a>
+<a class="l2" href="#rules">قوانین</a>
+<a class="l3" href="#routing-presets">پیش‌تنظیم‌های مسیریابی</a>
+<a class="l3" href="#torrent-clients-new-in-030-desktop-only">کلاینت‌های تورنت (جدید در 0.3.0، فقط رایانه)</a>
+<a class="l3" href="#your-rules">قوانین شما</a>
+<a class="l3" href="#smart-routing-beta">مسیریابی هوشمند (بتا)</a>
+<a class="l2" href="#site-check">بررسی سایت</a>
+<a class="l2" href="#logs">گزارش‌ها</a>
+<a class="l2" href="#settings">تنظیمات</a>
+<a class="l3" href="#network">شبکه</a>
+<a class="l3" href="#routing-data">داده‌های مسیریابی</a>
+<a class="l3" href="#cores">هسته‌ها</a>
+<a class="l3" href="#updates">به‌روزرسانی‌ها</a>
+<a class="l3" href="#app">برنامه</a>
+<a class="l3" href="#servers">سرورها</a>
+<a class="l3" href="#vpn-android-only">بخش VPN (فقط اندروید)</a>
+<a class="l3" href="#tun-mode-desktop-only">حالت TUN (فقط رایانه)</a>
+<a class="l3" href="#dns">DNS</a>
+<a class="l3" href="#look">ظاهر</a>
+<a class="l3" href="#support-kova">حمایت از Kova</a>
+<a class="l3" href="#what-kova-connects-to">بخش «Kova به چه چیزهایی وصل می‌شود»</a>
+<a class="l2" href="#tray-desktop">سینی سیستم (رایانه)</a>
+<a class="l2" href="#the-kova-service-windows">سرویس Kova (ویندوز)</a>
+<a class="l2" href="#kill-switch-anti-dpi-smart-routing">کلید قطع اضطراری، ضد DPI، مسیریابی هوشمند</a>
+<a class="l2" href="#backup-and-restore">پشتیبان‌گیری و بازگردانی</a>
+<a class="l2" href="#languages-themes-pictures">زبان‌ها، پوسته‌ها، تصاویر</a>
+<a class="l2" href="#what-kova-connects-to-1">نشانی‌هایی که Kova به آن‌ها وصل می‌شود</a>
+</nav>
+<main>
+<h1 id="fa-kova-options-reference">مرجع گزینه‌های Kova</h1>
+<p>این صفحه آنچه را که در Kova می‌بینید و می‌توانید تغییر دهید، صفحه به صفحه و به ترتیب نوار کناری فهرست می‌کند: داشبورد، پراکسی‌ها، پروفایل‌ها، اتصال‌ها، قوانین، بررسی سایت، گزارش‌ها، تنظیمات. پس از آن سینی سیستم، سرویس ویندوز و چند قابلیت که به چند صفحه مربوط‌اند آمده است.</p>
+<p>نشانه‌هایی که در ادامه به کار رفته‌اند:</p>
+<ul>
+<li><strong>پیش‌فرض</strong> مقدار در نصب تازه است.</li>
+<li><strong>فقط رایانه</strong> و <strong>فقط اندروید</strong> محدودیت‌های سکو هستند. هر جا چیزی گفته نشده، گزینه همه‌جا هست.</li>
+<li><strong>اتصال دوباره</strong>: وقتی تغییری به آن نیاز داشته باشد، Kova اتصال فعال را خودش دوباره راه‌اندازی می‌کند. لازم نیست کاری بکنید.</li>
+<li><strong>(جدید در 0.3.0)</strong> یعنی این قابلیت هنوز در نسخهٔ منتشرشده نیست.</li>
+</ul>
+<p>نام‌هایی که پررنگ نوشته شده‌اند دقیقاً همان متن‌های داخل برنامه‌اند. در اینجا به فارسی آمده‌اند؛ برنامه به انگلیسی، روسی و چینی هم نمایش داده می‌شود.</p>
+<h2 id="fa-window-and-title-bar">پنجره و نوار عنوان</h2>
+<ul>
+<li><strong>ویرایش چیدمان</strong> (مداد در نوار عنوان): ویرایش چیدمان را شروع می‌کند. «چیدمان‌های آماده و ویرایش چیدمان» را در بخش داشبورد ببینید.</li>
+<li><strong>کمک مالی</strong>: پنجرهٔ حمایت را باز می‌کند. حمایت داوطلبانه است.</li>
+<li><strong>پرسش‌های متداول</strong> (نماد علامت سؤال در نوار عنوان): صفحهٔ پرسش‌های متداول را در مرورگرتان باز می‌کند.</li>
+<li><strong>پوسته</strong> (نماد ماه): انتخابگر پوسته را باز می‌کند (تنظیمات، برنامه را ببینید).</li>
+<li><strong>بستن به سینی سیستم</strong> (دکمهٔ بستن، فقط رایانه): پنجره را پنهان می‌کند. Kova به کارش ادامه می‌دهد. برای پایان دادن از <strong>خروج از Kova</strong> استفاده کنید.</li>
+<li><strong>منو</strong> (گوشی اندروید): نوار کناری را باز می‌کند.</li>
+</ul>
+<p>نوار پایین (رایانه) شش مورد را نشان می‌دهد: وضعیت اتصال، <strong>پورت</strong>، گرفتن ترافیک (TUN، پراکسی سیستم یا «فقط پورت پراکسی»)، حالت مسیریابی، سرعت دریافت و سرعت ارسال. هنگام ویرایش چیدمان می‌توانید هر کدام را پنهان کنید.</p>
+<h2 id="fa-dashboard">داشبورد</h2>
+<p>صفحهٔ اول. از کارت‌هایی ساخته شده که می‌توانید جابه‌جا و پنهانشان کنید. نواری بالای کارت‌ها وقتی اشتراک فعال منقضی شده باشد، تا 3 روز یا کمتر تمام شود یا 90 درصد ترافیکش مصرف شده باشد هشدار می‌دهد، و اگر اشتراک اعلانی از ارائه‌دهنده داشته باشد آن را نشان می‌دهد.</p>
+<h3 id="fa-whats-wrong">مشکل چیست؟</h3>
+<p>دکمهٔ بالا سمت راست (روی گوشی یک نماد). اتصال را گام‌به‌گام بررسی می‌کند: پروفایلی وجود دارد، هسته‌ها نصب‌اند، شبکه بدون Kova کار می‌کند، Kova متصل است، سرور پاسخ می‌دهد، نام‌ها به نشانی تبدیل می‌شوند، سایت‌ها از طریق Kova باز می‌شوند، برنامه‌ها از طریق Kova فرستاده می‌شوند، و سایت‌ها چه نشانی‌ای می‌بینند. هر گام ناموفق، در صورت امکان، دکمه‌ای دارد که آن را درست می‌کند (افزودن پروفایل، باز کردن تنظیمات، اتصال، انتخاب سرور، استفاده از حالت قوانین، روشن کردن پراکسی سیستم، روشن کردن IPv6).</p>
+<ul>
+<li><strong>کپی گزارش</strong> یک گزارش متنی را در کلیپ‌بورد می‌گذارد. محتوای آن را در پرسش‌های متداول ببینید.</li>
+<li><strong>بررسی دوباره</strong> بررسی‌ها را تکرار می‌کند.</li>
+<li>برای اینکه ببیند خود شبکه کار می‌کند از <code>ya.ru</code> استفاده می‌کند.</li>
+</ul>
+<h3 id="fa-connect-and-status">اتصال و وضعیت</h3>
+<ul>
+<li>دکمهٔ بزرگ روشن/خاموش وصل و قطع می‌کند. تا وقتی پروفایلی نباشد غیرفعال است.</li>
+<li><strong>وضعیت</strong> یکی از <strong>قطع</strong>، <strong>در حال اتصال…</strong>، <strong>در حال تعویض…</strong>، <strong>محافظت‌شده</strong> یا <strong>فقط پراکسی</strong> را نشان می‌دهد. <strong>فقط پراکسی</strong> یعنی Kova در حال اجراست اما هیچ‌چیز ترافیک برنامه‌هایتان را نمی‌گیرد (نه پراکسی سیستم و نه TUN). در این حالت برنامه‌ها فقط وقتی از Kova استفاده می‌کنند که خودتان دستی آن‌ها را به پورت پراکسی وصل کنید.</li>
+<li>پس از قطع اتصال، اگر <strong>اتصال‌های مستقیم پس از قطع اتصال باز بمانند</strong> روشن باشد، کارت <strong>در حال قطع اتصال</strong> و تعداد اتصال‌های مستقیم هنوز باز را نشان می‌دهد. <strong>اکنون قطع شود</strong> همه‌چیز را فوراً متوقف می‌کند؛ دکمهٔ روشن/خاموش دوباره وصل می‌کند.</li>
+<li>خط مسیر زنجیرهٔ گروه‌ها را تا سرور در حال استفاده، همراه پروتکل و انتقال آن، نشان می‌دهد.</li>
+<li>برچسب‌ها هستهٔ در حال استفاده (<strong>Mihomo</strong>، <strong>Xray</strong> یا «Mihomo + پل Xray»)، <strong>ضد DPI</strong> وقتی فعال است، و مدت اتصال شما را نشان می‌دهند.</li>
+<li>هشدارها به صورت برچسب نمایش داده می‌شوند: هشدار هسته، «برنامه‌ها هنوز مسیریابی نمی‌شوند»، و «n سرور رد شد» وقتی سرورهای پروفایل قابل استفاده نباشند.</li>
+<li>پیش از آنکه پروفایلی داشته باشید، کارت یک راهنمای کوتاه نشان می‌دهد. <strong>کجا هستید؟</strong> گزینه‌های <strong>روسیه</strong>، <strong>ایران</strong>، <strong>چین</strong> یا <strong>جای دیگر</strong> را می‌دهد. پیش‌تنظیم سایت‌های داخلی متناظر را روشن می‌کند (قوانین را ببینید). <strong>افزودن پروفایل</strong> پنجرهٔ وارد کردن را باز می‌کند.</li>
+<li><strong>گرفتن ترافیک</strong> (فقط رایانه)، دو کلید:
+<ul>
+<li><strong>پراکسی سیستم</strong> (به‌طور پیش‌فرض روشن): پراکسی سیستم ویندوز، macOS یا لینوکس را روی پورت Kova تنظیم می‌کند. مرورگرها و بیشتر برنامه‌ها را پوشش می‌دهد. Kova هنگام قطع اتصال یا خروج، و پس از خرابی، پراکسی قبلی را برمی‌گرداند.</li>
+<li><strong>حالت TUN</strong> (به‌طور پیش‌فرض خاموش): ترافیک همهٔ برنامه‌ها، بازی‌ها و UDP را می‌گیرد. در ویندوز به سرویس Kova نیاز دارد (حالت TUN را ببینید). اتصال دوباره.</li>
+</ul></li>
+<li>در اندروید انتخابی وجود ندارد: VPN ترافیک را می‌گیرد. تنظیمات، VPN (فقط اندروید) را ببینید.</li>
+</ul>
+<h3 id="fa-exit-point">نقطهٔ خروج</h3>
+<p>نشانی IP عمومی، موقعیت و شبکه‌ای را که سایت‌ها می‌بینند نشان می‌دهد، اینکه از طریق پراکسی اندازه‌گیری شده یا بدون آن، تأخیر تا سرور در حال استفاده، و حالت DNS (<strong>Fake-IP</strong> یا <strong>Redir-host</strong>) همراه اولین حل‌کنندهٔ DNS.</p>
+<ul>
+<li><strong>بررسی دوباره</strong> جستجو را تکرار می‌کند. <strong>کپی IP</strong> نشانی را کپی می‌کند.</li>
+<li>از <code>ipwho.is</code> (یا <code>ipinfo.io</code>) استفاده می‌کند.</li>
+</ul>
+<h3 id="fa-connection-quality">کیفیت اتصال</h3>
+<p><strong>بررسی کیفیت</strong> یک اتصال به نشانی آزمایش تأخیر برقرار می‌کند و سپس ده درخواست روی آن می‌فرستد. <strong>تأخیر</strong> (میانه و بازه)، <strong>جیتر</strong>، <strong>اتلاف</strong> و زمان <strong>اتصال</strong> را نشان می‌دهد. با وصل یا قطع شدن، نتایج پاک می‌شوند.</p>
+<h3 id="fa-traffic">ترافیک</h3>
+<p>نمودار زندهٔ سرعت دریافت و ارسال.</p>
+<h3 id="fa-quick-switch">تعویض سریع</h3>
+<p>فهرستی کوتاه برای انتخاب سرور بدون ترک داشبورد: گروه‌های گروه اصلی (تا 6 تا)، سپس سرورهای ستاره‌دار شما (با یک ستارهٔ کوچک مشخص می‌شوند)، سپس سریع‌ترین سرورهایی که آزمایش شده‌اند، در مجموع تا پنج سرور. اگر بیش از پنج سرور ستاره‌دار باشد، فقط ستاره‌دارها فهرست می‌شوند، تا هشت تا.</p>
+<ul>
+<li><strong>آزمون تأخیر</strong> آزمون تأخیر را اجرا می‌کند. سرورهای ستاره‌دار پیش از هر آزمونی فهرست می‌شوند و بالا می‌مانند؛ تا نتیجه‌ای ندارند کم‌رنگ‌اند، و سرور ستاره‌داری که پاسخ نداده کم‌رنگ می‌ماند. سرورهای دیگر فقط پس از آزمایش نمایش داده می‌شوند، چون هیچ‌چیز حدس زده نمی‌شود. تا وقتی هیچ سروری آزمایش نشده، راهنمای اجرای آزمون نشان داده می‌شود.</li>
+<li>ستاره‌ها در پنجرهٔ سرورها یا در <strong>پراکسی‌ها</strong> تنظیم می‌شوند؛ کارت بلافاصله از آن‌ها پیروی می‌کند.</li>
+<li>سطری که روی آن کلیک می‌کنید فقط وقتی انتخاب می‌شود که گروه اصلی یک گروه انتخابی باشد. اگر گروه <strong>سریع‌ترین سرور</strong> یا <strong>جایگزین خودکار</strong> (یک گروه خودکار) باشد، کارت می‌گوید خودش انتخاب می‌کند.</li>
+<li><strong>همه سرورها</strong> پنجرهٔ سرورها را باز می‌کند (فهرست کامل با جستجو، <strong>مرتب‌سازی</strong> و <strong>علاقه‌مندی‌ها</strong>؛ <strong>مدیریت در «پراکسی‌ها»</strong> به صفحهٔ پراکسی‌ها می‌برد). این پنجره انتخاب <strong>مرتب‌سازی</strong> و فیلتر <strong>علاقه‌مندی‌ها</strong> را جدا از صفحهٔ پراکسی‌ها برای دفعهٔ بعد به خاطر می‌سپارد؛ متن جستجو نگه داشته نمی‌شود.</li>
+</ul>
+<h3 id="fa-session-numbers">آمار نشست</h3>
+<p>سه کاشی: بایت‌های دریافت و ارسال‌شده در این نشست، <strong>اتصال‌ها</strong>ی باز در حال حاضر، و <strong>حافظهٔ هسته</strong> (فقط Mihomo؛ Xray آن را گزارش نمی‌دهد).</p>
+<h3 id="fa-more-details">جزئیات بیشتر</h3>
+<p>یک کارت جداکننده. کارت‌های زیر آن پشت دکمهٔ <strong>نقطهٔ خروج، ترافیک و بیشتر</strong> می‌مانند (<strong>جزئیات کمتر</strong> دوباره آن‌ها را می‌بندد).</p>
+<h3 id="fa-routing-mode-and-core">حالت مسیریابی و هسته</h3>
+<p>در چیدمان <strong>استاندارد</strong> روی رایانه و گوشی پنهان است؛ در <strong>همه</strong> نمایش داده می‌شود.</p>
+<ul>
+<li><strong>حالت مسیریابی</strong>، پیش‌فرض <strong>قوانین</strong>:
+<ul>
+<li><strong>قوانین</strong>: قوانین شما، پیش‌تنظیم‌ها و قوانین پروفایل برای هر سایت تصمیم می‌گیرند.</li>
+<li><strong>سراسری</strong>: همه‌چیز از طریق پراکسی می‌رود؛ قوانین نادیده گرفته می‌شوند.</li>
+<li><strong>مستقیم</strong>: همه‌چیز مستقیم می‌رود؛ قوانین نادیده گرفته می‌شوند و هیچ سروری استفاده نمی‌شود. رفتن به این حالت فقط اتصال‌هایی را که از سرور می‌گذرند پایان می‌دهد؛ اتصال‌های مستقیم باز می‌مانند (در اندروید تغییر حالت هسته را دوباره راه‌اندازی می‌کند و همهٔ اتصال‌ها را قطع می‌کند). رفتن به <strong>قوانین</strong> یا <strong>سراسری</strong> همهٔ اتصال‌های باز را پایان می‌دهد.</li>
+<li>اتصال دوباره.</li>
+</ul></li>
+<li><strong>هسته</strong> (به پروفایل نیاز دارد): <strong>خودکار</strong>، <strong>Mihomo</strong> یا <strong>Xray</strong>. همان <strong>اجرا با هسته</strong> در پروفایل‌هاست. هستهٔ پروفایل فعال را تغییر می‌دهد. در اندروید گزینهٔ <strong>Xray</strong> ارائه نمی‌شود مگر پروفایل از قبل از آن استفاده کند، چون VPN به Mihomo در جلو نیاز دارد.</li>
+</ul>
+<h3 id="fa-layout-presets-and-edit-layout">چیدمان‌های آماده و ویرایش چیدمان</h3>
+<p>در تنظیمات، برنامه، <strong>چیدمان</strong> هم هست. سه چیدمان آماده:</p>
+<div class="table-scroll"><table class="wide">
+<thead><tr><th>چیدمان</th><th>زبانه‌ها</th><th>کارت‌های داشبورد</th></tr></thead>
+<tbody>
+<tr><td><strong>استاندارد</strong> (پیش‌فرض)</td><td>همه</td><td>همه‌چیز به‌جز <strong>حالت مسیریابی و هسته</strong></td></tr>
+<tr><td><strong>ساده</strong></td><td>فقط پراکسی‌ها و پروفایل‌ها (به‌علاوهٔ داشبورد و تنظیمات)</td><td>اتصال و وضعیت، نقطهٔ خروج و تعویض سریع. نوار وضعیت <strong>پورت</strong> و حالت مسیریابی را پنهان می‌کند؛ فهرست پراکسی‌ها خط «کدام هسته‌ها» را پنهان می‌کند</td></tr>
+<tr><td><strong>همه</strong></td><td>همه</td><td>همهٔ کارت‌ها</td></tr>
+</tbody>
+</table></div>
+<p><strong>ویرایش چیدمان</strong> اجازه می‌دهد با کشیدن دستگیره یک زبانه یا کارت را جابه‌جا کنید و با زدن چشم آن را نشان دهید یا پنهان کنید. این برای موردهای نوار وضعیت پایین، و برای زبانه‌ها در نوار کناری هم کار می‌کند. <strong>اتصال و وضعیت</strong> و جداکنندهٔ <strong>جزئیات بیشتر</strong> را نمی‌توان پنهان کرد. داشبورد و تنظیمات همیشه می‌مانند. تغییرات حین کار ذخیره می‌شوند؛ <strong>انجام شد</strong> ویرایش را تمام می‌کند.</p>
+<p>گوشی‌ها و رایانه‌ها چیدمان‌های جدا دارند. زبانهٔ پنهان همچنان از طریق پیوندها باز می‌شود. چیدمان‌ها در نسخه‌های پشتیبان و فایل‌های پوسته گنجانده می‌شوند.</p>
+<h2 id="fa-proxies">پراکسی‌ها</h2>
+<p>گروه‌ها و سرورهای پروفایل فعال را فهرست می‌کند.</p>
+<ul>
+<li>سرصفحه تعداد گروه‌ها و سرورها را نشان می‌دهد.</li>
+<li><strong>جستجوی سرورها، کشورها، پروتکل‌ها</strong> فهرست را بر اساس نام، پروتکل، انتقال، نشانی سرور یا کد کشور فیلتر می‌کند.</li>
+<li><strong>مرتب‌سازی</strong>: <strong>ترتیب پروفایل</strong> (پیش‌فرض)، <strong>بر اساس تأخیر</strong>، <strong>بر اساس نام</strong>. سرورهای ستاره‌دار در هر ترتیبی همیشه اول می‌آیند. انتخاب به خاطر سپرده می‌شود.</li>
+<li><strong>علاقه‌مندی‌ها</strong> (جدید در 0.3.0): فقط سرورهای ستاره‌دار را نشان می‌دهد. برای افزودن یا برداشتن، ستارهٔ روی سرور را بزنید. ستاره‌ها به پروفایل در حال استفاده تعلق دارند: همان نام در پروفایل دیگر سرور دیگری است. ستاره‌ها همراه تنظیمات ذخیره و در نسخه‌های پشتیبان گنجانده می‌شوند.</li>
+<li>منوی <strong>نما</strong> (همراه چیدمان، برای هر دستگاه ذخیره می‌شود):
+<ul>
+<li><strong>ردیف‌های فشرده</strong>: یک خط برای هر سرور. چهار مورد بعدی را از نظر ظاهری خاموش می‌کند.</li>
+<li><strong>پروتکل</strong> (به‌طور پیش‌فرض روشن).</li>
+<li><strong>انتقال و امنیت</strong> (به‌طور پیش‌فرض روشن).</li>
+<li><strong>کدام هسته‌ها اجرایش می‌کنند</strong> (به‌طور پیش‌فرض روشن): نقطه‌های Mihomo و Xray و، وقتی سرور پل زده شده، «از طریق پل Xray» را نشان می‌دهد.</li>
+<li><strong>آدرس سرور</strong> (جدید در 0.3.0، به‌طور پیش‌فرض خاموش): <code>host:port</code> را روی هر سرور نشان می‌دهد.</li>
+</ul></li>
+<li><strong>آزمون تأخیر</strong>: همهٔ سرورهای گروه انتخاب‌شده را، از طریق خود هر سرور، با <strong>نشانی آزمایش تأخیر</strong> از تنظیمات، سرورها آزمایش می‌کند.</li>
+<li><strong>گروه‌ها</strong> در سمت چپ (یا در صفحهٔ باریک، بالا). هر کدام برچسب نوع و سروری را که به آن می‌رسد نشان می‌دهد. انتخاب سرور دیگر فقط اتصال‌هایی را که از آن گروه می‌گذرند پایان می‌دهد؛ اتصال‌های مستقیم باز می‌مانند (با هستهٔ Xray، تعویض آن را دوباره راه‌اندازی می‌کند و همهٔ اتصال‌ها را قطع می‌کند).
+<ul>
+<li><strong>select</strong>: عضو را شما انتخاب می‌کنید. برای ثابت کردن، روی سرور کلیک کنید.</li>
+<li><strong>url-test</strong> (با نام <strong>سریع‌ترین سرور</strong> نمایش داده می‌شود): هر چند دقیقه دوباره آزمایش می‌کند و به سریع‌ترین عضو می‌رود. <strong>تغییر به سرور سریع‌تر</strong> را ببینید.</li>
+<li><strong>fallback</strong> (<strong>جایگزین خودکار</strong>): اولین عضوی را که بررسی سلامت را بگذراند استفاده می‌کند.</li>
+<li><strong>load-balance</strong>: اتصال‌ها را بین اعضا پخش می‌کند.</li>
+<li><strong>relay</strong>: یک زنجیره.</li>
+<li>گروه‌های خودکار با <strong>خودکار</strong> مشخص شده‌اند. کلیک روی سروری در آن‌ها فقط یک یادداشت نشان می‌دهد.</li>
+<li>گروه <strong>GLOBAL</strong> فقط در حالت سراسری فهرست می‌شود.</li>
+</ul></li>
+<li>کنار هر سرور واقعی دو دکمه هست: ستاره (<strong>افزودن به علاقه‌مندی‌ها</strong>) و چشم (<strong>نمایش پیکربندی</strong>، جدید در 0.3.0).</li>
+<li><strong>نمایش پیکربندی</strong> نمایی فقط‌خواندنی از سرور باز می‌کند: پروتکل، سرور، پورت، انتقال، تنظیمات TLS یا Reality، flow و مانند آن، به‌علاوهٔ بخش <strong>پیکربندی خام</strong> و، وقتی لینکی وجود داشته باشد، <strong>کپی لینک اشتراک‌گذاری</strong>. داده‌های محرمانه (رمزها، UUIDها، کلیدها) تا وقتی چشمِ همان سطر را نزنید پنهان‌اند. هر کسی که آن‌ها را ببیند می‌تواند از سرور استفاده کند.</li>
+<li>سروری که تأخیر ندارد عددی نشان نمی‌دهد. پرسش‌های متداول را ببینید.</li>
+</ul>
+<h2 id="fa-profiles">پروفایل‌ها</h2>
+<p>هر پروفایل یک منبع سرور است: یک نشانی اشتراک یا یک پیکربندی محلی.</p>
+<h3 id="fa-add-profile">افزودن پروفایل</h3>
+<p>این پنجره زبانه‌هایی دارد:</p>
+<ul>
+<li><strong>لینک</strong>: نشانی اشتراک (<code>http://</code> یا <code>https://</code>) یا لینک‌های اشتراک‌گذاری را، هر خط یکی، جای‌گذاری کنید.</li>
+<li><strong>کلیپ‌بورد</strong>: Kova کلیپ‌بورد را می‌خواند و می‌گوید چه پیدا کرده است. <strong>بررسی دوباره</strong> آن را دوباره بارگیری می‌کند.</li>
+<li><strong>کد QR</strong> (فقط گوشی اندروید): کد را با دوربین اسکن می‌کند.</li>
+<li><strong>فایل</strong> (فقط رایانه): <code>.yaml</code>، <code>.yml</code>، <code>.json</code>، <code>.txt</code> یا <code>.conf</code>؛ فایل باید یک فایل محلی معمولی و حداکثر 8 MB باشد.</li>
+<li><strong>دستگاه دیگر</strong>: یک کد QR و یک نشانی در شبکهٔ محلی شما نشان می‌دهد. گوشی‌ای که روی همان Wi-Fi است صفحه را باز می‌کند، اشتراک را جای‌گذاری می‌کند و Kova آن را اضافه می‌کند. این صفحه یک بار و تا 10 دقیقه کار می‌کند. در تلویزیون اندرویدی زبانهٔ پیش‌فرض است.</li>
+<li><strong>نام</strong> (اختیاری): اگر خالی باشد از اشتراک گرفته می‌شود.</li>
+</ul>
+<p>قالب‌های Clash/Mihomo YAML، sing-box JSON، Xray JSON، WireGuard <code>.conf</code>، اشتراک‌های base64 و لینک‌های اشتراک‌گذاری <code>vless</code>، <code>vmess</code>، <code>trojan</code>، <code>ss</code>، <code>hysteria2</code> (<code>hy2</code>)، <code>tuic</code>، <code>wireguard</code>، <code>anytls</code>، <code>socks</code> و <code>naive+https</code> را می‌فهمد. Kova لینک‌های <code>kova://</code> را هم باز می‌کند که همین پنجره را پر می‌کنند؛ باز هم خودتان <strong>وارد کردن</strong> را می‌زنید.</p>
+<p>اشتراک باید حداکثر 20 MB باشد. وقتی از لینک می‌آید، Kova نام و بازهٔ به‌روزرسانی را، اگر ارائه‌دهنده داده باشد، از او می‌گیرد (پیش‌فرض 12 ساعت).</p>
+<h3 id="fa-profile-list">فهرست پروفایل‌ها</h3>
+<ul>
+<li><strong>به‌روزرسانی همه</strong> (وقتی اشتراکی وجود دارد نمایش داده می‌شود): همهٔ اشتراک‌ها را به‌روز می‌کند.</li>
+<li><strong>همهٔ پروفایل‌ها</strong> (با دو پروفایل یا بیشتر): فهرست ترکیبی. دکمهٔ رادیویی کنار هر پروفایل آن را پروفایلِ <strong>در حال استفاده</strong> می‌کند.</li>
+<li>هر سطر نوع (<strong>اشتراک</strong> یا <strong>محلی</strong>)، قالب، تعداد سرورها، آخرین به‌روزرسانی و، وقتی ارائه‌دهنده مصرف را گزارش دهد، نوار ترافیک را نشان می‌دهد. وقتی 14 روز یا کمتر به انقضا مانده باشد، برچسبی هشدار می‌دهد.</li>
+</ul>
+<h3 id="fa-a-profiles-settings">تنظیمات یک پروفایل</h3>
+<ul>
+<li><strong>نام</strong>.</li>
+<li><strong>نشانی اشتراک</strong> (فقط اشتراک‌ها).</li>
+<li><strong>اجرا با هسته</strong> (پیش‌فرض <strong>خودکار</strong>): <strong>خودکار</strong> Mihomo را اجرا می‌کند و سرورهایی را که فقط Xray پشتیبانی می‌کند (مانند XHTTP) از طریق یک Xray محلی پل می‌زند. <strong>فقط Mihomo</strong> و <strong>فقط Xray</strong> آن را ثابت می‌کنند. «فقط Xray» فهرست زندهٔ اتصال‌ها و TUN ندارد. در اندروید گزینهٔ <strong>فقط Xray</strong> پنهان است مگر از قبل تنظیم شده باشد.</li>
+<li><strong>به‌روزرسانی خودکار</strong> (اشتراک‌ها؛ پیش‌فرض 12 ساعت، یا مقدار ارائه‌دهنده): <strong>خاموش</strong>، هر 1، 3، 6، 12 یا 24 ساعت، هر 2 روز، هر 3 روز. به‌روزرسانی فقط وقتی اتصال فعال را تغییر می‌دهد که چیزی که اتصال از آن استفاده می‌کند تغییر کرده باشد: سرورها، قوانین، گروه‌ها، تنظیمات دیگرِ داخل پیکربندی، یا فهرست سرورهای یک منبع (provider). تغییرات سرورها، قوانین و گروه‌ها در هستهٔ در حال اجرا بارگذاری می‌شوند: اتصال‌هایی که از سروری حذف‌شده یا تغییرکرده می‌گذرند بسته می‌شوند، و نیز اتصال‌هایی که از گروهی حذف‌شده یا تغییرکرده می‌گذرند، حتی مستقیم (Mihomo اتصال‌هایی را هم که از سرورهای هر منبع پراکسی می‌گذرند می‌بندد) و اگر قوانین تغییر کرده باشند، آن اتصال‌های باز، حتی مستقیم، که قوانین تازه مسیر دیگری به آن‌ها می‌دهند نیز بسته می‌شوند (نگاه کنید به «قوانین»، «نوار اعمال»). اتصال‌های دیگر باز می‌مانند. وقتی تنظیمات دیگرِ داخل پیکربندی تغییر کرده باشد، وقتی سروری که هستهٔ کمکی Xray یا Shoes اجرا می‌کند تغییر کرده باشد، در اندروید، وقتی Xray هستهٔ جلویی است، یا وقتی بارگذاری ناموفق باشد، اتصال دوباره راه‌اندازی می‌شود و همهٔ اتصال‌های باز پایان می‌یابند. با TUN روی رایانه، یا با بیش از 64 منبع پراکسی (proxy provider)، Kova نمی‌تواند فهرست سرورهای این منبع‌ها را مقایسه کند، بنابراین با هر به‌روزرسانیِ پروفایلی که از منبع پراکسی استفاده می‌کند دوباره وصل می‌شود. <strong>به‌روزرسانی اکنون</strong> و <strong>به‌روزرسانی همه</strong> هم همین‌طور کار می‌کنند. پس از یک به‌روزرسانی ناموفق، به‌روزرسانی خودکار 15 دقیقه صبر می‌کند و پس از هر شکست بعدی دو برابرِ قبل، تا حداکثر 6 ساعت، یا اگر بازهٔ به‌روزرسانی کوتاه‌تر باشد تا همان بازه. زدن دکمهٔ <strong>اتصال</strong> یا ویرایش پروفایل انتظار را از نو شروع می‌کند.</li>
+<li><strong>به‌روزرسانی از طریق پراکسی</strong> (اشتراک‌ها؛ به‌طور پیش‌فرض روشن): وقتی Kova متصل است اشتراک را از طریق Kova می‌گیرد. وقتی سایت ارائه‌دهنده مسدود باشد کمک می‌کند. فقط هنگام اتصال استفاده می‌شود. اگر یک راه شکست بخورد، Kova راه دیگر را امتحان می‌کند.</li>
+<li><strong>User-Agent</strong> (اشتراک‌ها؛ پیش‌فرض خالی، به معنای <code>clash.meta</code>): ارائه‌دهندگان قالب خروجی را از روی آن انتخاب می‌کنند. حالت پیش‌فرض یک پیکربندی Clash/Mihomo درخواست می‌کند. نام یک برنامهٔ Xray مانند <code>v2rayNG/1.10.0</code> اغلب Xray JSON برمی‌گرداند. فهرست <code>v2rayNG/1.10.0</code>، <code>Happ/3.0.0</code>، <code>sing-box/1.12.0</code> و <code>clash.meta</code> را پیشنهاد می‌کند.</li>
+<li><strong>سرآیندهای اضافی</strong> (اشتراک‌ها): هر خط یک <code>Name: value</code> که با هر به‌روزرسانی فرستاده می‌شود. فقط اگر ارائه‌دهنده بخواهد. مقادیر می‌توانند کلید دسترسی باشند؛ مهرشده (رمزگذاری‌شده) ذخیره می‌شوند.</li>
+<li><strong>از طرف ارائه‌دهنده</strong>: اعلانی که ارائه‌دهنده فرستاده است.</li>
+<li>یادداشت <strong>n مورد رد یا تغییر داده شد</strong> موردهای سروری را فهرست می‌کند که Kova نتوانسته بخواند یا ناچار شده تغییر دهد.</li>
+<li>دکمه‌ها: <strong>استفاده از این پروفایل</strong>، <strong>به‌روزرسانی اکنون</strong>، <strong>کپی نشانی</strong>، <strong>اشتراک‌گذاری</strong>، <strong>ویرایش پیکربندی</strong>، <strong>ارائه‌دهنده</strong> (اگر ارائه‌دهنده صفحه‌ای داده باشد آن را باز می‌کند)، <strong>حذف</strong> (تأیید می‌خواهد).</li>
+<li><strong>اشتراک‌گذاری</strong>: وقتی متن به اندازهٔ کافی کوتاه باشد (تا 2000 نویسه) کد QR، و یک دکمهٔ کپی نشان می‌دهد. فایل‌های پیکربندی (Clash، sing-box، Xray) فقط به صورت متن به اشتراک گذاشته می‌شوند. <strong>هشدار:</strong> هر کسی که لینک را داشته باشد می‌تواند از اشتراک و ترافیک آن استفاده کند.</li>
+<li><strong>ویرایش پیکربندی</strong>: پیکربندی خام را ویرایش می‌کند (<code>config.yaml</code>، <code>config.json</code>، <code>wireguard.conf</code> یا <code>links.txt</code>). Kova پیش از ذخیره آن را با Mihomo بررسی می‌کند. پورت‌ها، کنترلر و TUN توسط Kova مدیریت می‌شوند و بر مقادیر شما اولویت دارند. در مورد اشتراک، به‌روزرسانی بعدی ویرایش‌های شما را جایگزین می‌کند.</li>
+</ul>
+<h3 id="fa-all-profiles-combined-list">همهٔ پروفایل‌ها (فهرست ترکیبی)</h3>
+<p>سرورهای چند پروفایل را با گروه‌ها و قوانین خود Kova در یک فهرست می‌گذارد. پروفایل‌هایی را که باید باشند تیک بزنید (دست‌کم یکی باید بماند). پروفایل‌های Clash فقط سرورهایشان را می‌دهند. اگر دو سرور هم‌نام باشند، نام پروفایل به دومی افزوده می‌شود. آن را با <strong>استفاده از همهٔ پروفایل‌ها با هم</strong> انتخاب کنید.</p>
+<h2 id="fa-connections">اتصال‌ها</h2>
+<p>به اتصال فعال و Mihomo نیاز دارد. با پروفایلی که فقط با Xray اجرا می‌شود، صفحه می‌گوید اتصال‌های زنده در دسترس نیستند.</p>
+<ul>
+<li><strong>فیلتر بر اساس میزبان، برنامه یا قانون</strong> جدول را جستجو می‌کند.</li>
+<li><strong>نمایش</strong>: <strong>همه</strong>، <strong>از پراکسی</strong>، <strong>مستقیم</strong>.</li>
+<li><strong>توقف</strong> و <strong>ادامه</strong> تازه‌سازی (هر ثانیه) را متوقف و دوباره شروع می‌کنند.</li>
+<li><strong>بستن همه</strong> همهٔ اتصال‌های باز را می‌بندد.</li>
+<li>ستون‌ها: <strong>میزبان</strong>، <strong>برنامه</strong>، <strong>قانون</strong>، <strong>مسیر</strong>، دریافت، ارسال، <strong>مجموع</strong>، <strong>زمان</strong>. فهرست بر اساس سرعت فعلی مرتب می‌شود.</li>
+<li>در هر سطر: دکمه‌ای برای <strong>همیشه {host} را مستقیم بفرست</strong> یا <strong>همیشه {host} را از پراکسی بفرست</strong>، که قانونی در بالای قوانین شما می‌افزاید و اتصال را می‌بندد؛ و یک × برای بستن همان اتصال.</li>
+</ul>
+<h2 id="fa-rules">قوانین</h2>
+<p>اولین قانونِ منطبق تعیین می‌کند ترافیک کجا برود. ترتیب این است: قوانین شما، کلاینت‌های تورنت، پیش‌تنظیم‌ها، شبکهٔ محلی (مستقیم)، و بقیه از گروه <strong>Proxy</strong> استفاده می‌کنند (یا <strong>DIRECT</strong> با پیش‌تنظیم <strong>فقط سایت‌های مسدود از طریق پراکسی</strong>). حالت‌های <strong>سراسری</strong> و <strong>مستقیم</strong> قوانین را نادیده می‌گیرند.</p>
+<p><strong>نوار اعمال.</strong> ویرایش‌های این صفحه و <strong>مسیریابی یک برنامه</strong> منتظر می‌مانند. نواری با <strong>اعمال</strong> و <strong>دور انداختن</strong> نمایان می‌شود. <strong>اعمال</strong> همه‌چیز را یکجا اعمال می‌کند. وقتی روی رایانه Mihomo هستهٔ جلویی است، قوانین تازه بدون راه‌اندازی دوباره در هستهٔ در حال اجرا بارگذاری می‌شوند و اتصال‌های تازه از آن‌ها پیروی می‌کنند. از اتصال‌های باز، آن‌هایی که قوانین تازه مسیر دیگری به آن‌ها می‌دهند بسته می‌شوند، حتی اتصال‌های مستقیم: آن‌هایی که قانون پایانیِ «همهٔ موارد دیگر» مسیرشان را تعیین کرده است (با هر تغییری در قوانین)، آن‌هایی که قانونشان حذف شده یا اکنون آن‌ها را جای دیگری می‌فرستد، و آن‌هایی که قانونی که اکنون پیش از قانونشان قرار گرفته آن‌ها را می‌گیرد. اگر Kova نتواند تشخیص دهد چنین قانونی شامل یک اتصال می‌شود یا نه (فهرستی از داده‌های مسیریابی مانند مسدودسازی تبلیغات، یا یک مجموعه‌قانون (rule set))، اتصال را می‌بندد، مگر اینکه آن قانون ترافیک را از همان مسیری بفرستد که اتصال اکنون از آن می‌رود. اتصال‌های باز دیگر می‌مانند، مثلاً بازی‌ای که قانون برنامهٔ خودش را دارد (اتصال‌هایی که از سرورهای یک منبع پراکسی (proxy provider) می‌گذرند بسته می‌شوند). در اندروید، با هستهٔ Xray، هنگام روشن یا خاموش شدن مسیریابی هوشمند، یا وقتی قوانین به این روش بارگذاری نمی‌شوند، اتصال فعال یک بار دوباره راه‌اندازی می‌شود.</p>
+<h3 id="fa-routing-presets">پیش‌تنظیم‌های مسیریابی</h3>
+<p>شبکه‌ای از کاشی‌های فشرده، در پنجرهٔ پهن پنج پیش‌تنظیم کنار هم (در پنجرهٔ باریک کمتر در هر ردیف). کاشی بسته یک خط است: یک فلش، عنوان و کلید در انتها. توضیح کاشی به‌طور پیش‌فرض پنهان است؛ برای نشان دادن یا پنهان کردن آن فلش (یا عنوان) را بزنید و فقط همان کاشی بزرگ می‌شود. هر کاشی روی این دستگاه به خاطر می‌سپارد که باز است یا نه. همین فلش‌ها روی <strong>کلاینت‌های تورنت</strong>، <strong>اعمال روی پروفایل‌های Clash واردشده</strong>، <strong>مسیریابی هوشمند</strong> و <strong>قوانین اشتراک را هم اصلاح کن</strong> هست. هشدارها و اعلان‌ها حتی وقتی کاشی یا سطر بسته است زیر آن دیده می‌شوند.</p>
+<p>کلیدها. <strong>پیش‌فرض</strong>: در اولین اجرا Kova <strong>مسدود کردن تبلیغات و ردیاب‌ها</strong> و، بر اساس زبان سیستم، پیش‌تنظیم محلی را روشن می‌کند: روسی <strong>مستقیم برای سایت‌های روسی</strong>، چینی <strong>مستقیم برای سایت‌های چینی</strong>، فارسی <strong>مستقیم برای سایت‌های ایرانی</strong> را می‌دهد. در جاهای دیگر پیش‌تنظیم محلی روشن نمی‌شود.</p>
+<ul>
+<li><strong>فقط سایت‌های مسدود از طریق پراکسی</strong>: سایت‌های مسدود در روسیه از پراکسی می‌روند؛ بقیه مستقیم. به داده‌های مسیریابی روسیه نیاز دارد (تنظیمات، داده‌های مسیریابی)؛ تا آن زمان کلید غیرفعال است (راهنمای شناور آن دلیلش را می‌گوید) و پیوند تنظیمات در توضیح کاشی است.</li>
+<li><strong>مستقیم برای سایت‌های روسی</strong>: <code>.ru</code>، <code>.xn--p1ai</code> (.rf)، <code>.su</code>، سرویس‌های روسی و بازه‌های IP روسیه از پراکسی نمی‌گذرند.</li>
+<li><strong>مسدود کردن تبلیغات و ردیاب‌ها</strong>: فهرست <code>category-ads-all</code> را رد می‌کند. خطر: اگر سایتی به یک ردیابِ مسدودشده وابسته باشد، ممکن است از کار بیفتد.</li>
+<li><strong>مستقیم برای سایت‌های چینی</strong>: <code>geosite:cn</code> و بازه‌های IP چین مستقیم می‌روند.</li>
+<li><strong>مستقیم برای سایت‌های ایرانی</strong>: دامنه‌های <code>.ir</code> و بازه‌های IP ایران مستقیم می‌روند.</li>
+</ul>
+<h3 id="fa-torrent-clients-new-in-030-desktop-only">کلاینت‌های تورنت (جدید در 0.3.0، فقط رایانه)</h3>
+<p>کاشی پهن‌تری در همان شبکه (دو ستون هر جا جا باشد)، فقط روی رایانه. یکی را در خط عنوان انتخاب کنید: <strong>تنظیم نشده</strong> (پیش‌فرض)، <strong>از طریق پراکسی</strong>، <strong>مستقیم</strong>، <strong>مسدود کردن</strong> (در پنجرهٔ باریک گزینه‌ها زیر عنوان می‌روند). برنامه‌ها را با نامشان تشخیص می‌دهد (qBittorrent، uTorrent، BitTorrent، Transmission، Deluge، KTorrent، rTorrent، PicoTorrent، Tribler و دیگران). فقط برای برنامه‌هایی کار می‌کند که ترافیکشان از Kova می‌گذرد: با TUN، با پراکسی سیستم، یا وقتی برنامه به پورت Kova وصل شده باشد. هشدارها: برای پروفایل Clash واردشده به <strong>اعمال روی پروفایل‌های Clash واردشده</strong> نیاز دارد؛ بسیاری از ارائه‌دهندگان تورنت را ممنوع کرده‌اند، پس <strong>از طریق پراکسی</strong> می‌تواند باعث مسدود شدن حساب شما شود.</p>
+<h3 id="fa-your-rules">قوانین شما</h3>
+<p>با عبارت <strong>پیش از پیش‌تنظیم‌ها بررسی می‌شوند</strong> نشان داده می‌شود. با <strong>نوع تطبیق</strong>، <strong>مقدار</strong> و <strong>ارسال به</strong> قانون بسازید، سپس <strong>افزودن قانون</strong>. قانون تازه به بالا می‌رود.</p>
+<p>انواع تطبیق: <strong>دامنه و زیردامنه‌ها</strong> (<code>example.org</code>)، <strong>دامنهٔ دقیق</strong>، <strong>دامنه شامل</strong>، <strong>فهرست Geosite</strong> (نام یک فهرست مانند <code>youtube</code>)، <strong>کشور (GeoIP)</strong> (کدی مانند <code>DE</code>)، <strong>بازهٔ IP</strong> (CIDR مانند <code>203.0.113.0/24</code>) و <strong>برنامه (نام فرایند)</strong> (<code>steam.exe</code>).</p>
+<p>مقصدها: <strong>پراکسی (گروه اصلی)</strong>، <strong>DIRECT</strong>، <strong>REJECT</strong> (مسدود کردن)، <strong>سریع‌ترین در {country}</strong> (برای هر کشوری که سرورهایتان در آن هستند یک مورد) و هر گروهی از پروفایل.</p>
+<p>ترتیب را با کشیدن دستگیره یا با کلیدهای جهت‌دار عوض کنید؛ قوانین بالاتر برنده‌اند. × قانون را حذف می‌کند.</p>
+<ul>
+<li><strong>ChatGPT، Claude، Gemini و سایر سرویس‌های هوش مصنوعی از طریق</strong> یک کشور: با یک کلیک یک قانون Geosite برای <code>category-ai-!cn</code> به سوی سریع‌ترین سرور کشور انتخابی اضافه می‌کند. تا وقتی آن قانون وجود ندارد نمایش داده می‌شود.</li>
+<li><strong>مسیریابی یک برنامه…</strong> (فقط رایانه): برنامه‌هایی را که اکنون از شبکه استفاده می‌کنند، برنامه‌هایی را که از قبل مسیریابی شده‌اند و دیگر برنامه‌های در حال اجرا را فهرست می‌کند؛ <strong>انتخاب برنامه…</strong> برنامه‌ای را از دیسک اضافه می‌کند. هر سطر <strong>پراکسی</strong>، <strong>مستقیم</strong> و <strong>مسدود کردن</strong> دارد و یک × برای برداشتن. این قوانین بالاتر از بقیه قرار می‌گیرند. با پراکسی سیستم فقط برنامه‌هایی که از آن استفاده می‌کنند تحت تأثیرند؛ TUN همهٔ برنامه‌ها را پوشش می‌دهد. در ویندوز هر سطر نماد برنامه را، اگر داشته باشد، نشان می‌دهد؛ نمادها در پوشهٔ <code>icons</code> درون پوشهٔ داده‌ها نگه‌داری می‌شوند (تا 300 فایل)، پس برنامه‌ای که الان اجرا نیست آخرین نمادش را حفظ می‌کند.</li>
+<li><strong>اعمال روی پروفایل‌های Clash واردشده</strong> (به‌طور پیش‌فرض روشن): قوانین و پیش‌تنظیم‌های شما را جلوی قوانین خود پروفایل Clash واردشده می‌گذارد. اگر خاموش باشد، پروفایل Clash فقط قوانین خودش را دارد.</li>
+</ul>
+<h3 id="fa-smart-routing-beta">مسیریابی هوشمند (بتا)</h3>
+<p>کلید، به‌طور پیش‌فرض خاموش. Kova سایت‌هایی را که در مسیر معمولشان شکست می‌خورند تشخیص می‌دهد، آن‌ها را مستقیم و از طریق پراکسی بررسی می‌کند و هر کدام را از راهی که کار می‌کند می‌فرستد. با TUN برنامه‌هایی را هم که با نشانی IP وصل می‌شوند می‌آموزد. سایت‌های آموخته 30 روز نگه داشته می‌شوند. فقط در حالت <strong>قوانین</strong> کار می‌کند. در حالت TUN گزینهٔ <strong>شناسایی دامنه‌ها</strong> یا <strong>Fake-IP</strong> را روشن نگه دارید تا Kova نام سایت‌ها را ببیند. با پروفایل Clash به <strong>اعمال روی پروفایل‌های Clash واردشده</strong> هم نیاز دارد.</p>
+<ul>
+<li><strong>قوانین اشتراک را هم اصلاح کن</strong> (پروفایل‌های Clash؛ به‌طور پیش‌فرض خاموش): سایت‌هایی را هم که قوانین خود اشتراک به مسیر اشتباه می‌فرستند درست می‌کند. قوانین و پیش‌تنظیم‌های خودتان هرگز تغییر نمی‌کنند.</li>
+<li><strong>سایت‌هایی را که پراکسی را نمی‌پذیرند مستقیم بفرست</strong> (به‌طور پیش‌فرض خاموش): اجازه می‌دهد Kova چنین سایتی را برای آزمایش مستقیم باز کند. <strong>خطر:</strong> وقتی سایت مستقیم فرستاده شود، نشانی واقعی شما را می‌بیند. با خاموش بودن، Kova فقط سایت‌های مسدود را به پراکسی می‌برد.</li>
+<li><strong>پیشنهادها</strong>: وقتی قانونی که عمداً انتخاب کرده‌اید سایتی را به جایی می‌فرستد که در آن شکست می‌خورد، Kova <strong>افزودن استثنا</strong> یا <strong>رد کردن</strong> را پیشنهاد می‌دهد. عددی روی زبانهٔ قوانین تعداد پیشنهادهای منتظر را نشان می‌دهد.</li>
+<li>فهرست <strong>آموخته</strong>: دکمهٔ <strong>نگه داشتن</strong> یک سایتِ این فهرست را برای همیشه به یکی از قوانین شما تبدیل می‌کند؛ × آن را فراموش می‌کند؛ <strong>فراموش کردن همه</strong> فهرست را پاک می‌کند.</li>
+</ul>
+<h2 id="fa-site-check">بررسی سایت</h2>
+<p>بررسی می‌کند که سایت‌ها با Kova و بدون آن در دسترس‌اند یا نه.</p>
+<ul>
+<li>با <strong>افزودن</strong> می‌توانید سایت خودتان را اضافه کنید (<strong>سایت‌های شما</strong>)؛ <strong>بررسی همه</strong> همهٔ سایت‌ها را، شش تا هم‌زمان، آزمایش می‌کند. هر سایت دکمهٔ تازه‌سازی دارد و سایت‌های خودتان یک × هم دارند.</li>
+<li>گروه‌های داخلی: <strong>پایه</strong>، <strong>ویدیو</strong>، <strong>شبکه‌های اجتماعی</strong>، <strong>پیام‌رسان‌ها</strong>، <strong>هوش مصنوعی</strong>، <strong>سایر</strong>.</li>
+<li>نتایج: <strong>در دسترس</strong>، <strong>رفع انسداد با Kova</strong>، <strong>مسدود</strong>، <strong>محدود به منطقه</strong> (سایت دسترسی را رد کرده)، <strong>غیرقابل دسترس</strong>. در موارد ناموفق گفته می‌شود چه رخ داده (پایان مهلت، تبدیل‌نشدن نام، بازنشانی اتصال، اتصال امن خراب).</li>
+<li>وقتی Kova متصل نیست فقط دسترسی مستقیم بررسی می‌شود. وقتی TUN روشن است، «بدون Kova» هم از Kova می‌گذرد و همان نتیجه را نشان می‌دهد.</li>
+<li><strong>بررسی حریم خصوصی</strong>: نشانی شما با Kova و بدون آن، اینکه درخواست‌های DNS رمزگذاری‌شده‌اند یا نه، نشت IPv6، و اینکه همهٔ برنامه‌ها از Kova می‌گذرند یا نه. از <code>api.ipify.org</code> استفاده می‌کند.</li>
+<li><strong>آزمون سرعت</strong>: چند ثانیه یک فایل آزمایشی را از Cloudflare دانلود می‌کند، از طریق Kova و بدون آن. از <code>speed.cloudflare.com</code> استفاده می‌کند.</li>
+</ul>
+<h2 id="fa-logs">گزارش‌ها</h2>
+<ul>
+<li>خط‌های زنده از هسته و از Kova، هنگام اتصال. فقط اجرای فعلی نشان داده می‌شود؛ فهرست تازه‌ترین خط‌ها را نگه می‌دارد.</li>
+<li><strong>فیلتر پیام‌ها</strong>، <strong>کمترین سطح</strong> (<strong>اشکال‌زدایی</strong>، <strong>اطلاعات</strong> (پیش‌فرض)، <strong>هشدار</strong>، <strong>خطا</strong>)، <strong>توقف</strong>/<strong>ادامه</strong>، <strong>پاک کردن</strong>.</li>
+<li><strong>کپی گزارش</strong>: همان گزارش پشتیبانی که در <strong>مشکل چیست؟</strong> هست.</li>
+<li>برای دیدن خط‌های اشکال‌زدایی، <strong>سطح گزارش هسته</strong> را هم در تنظیمات روی <strong>اشکال‌زدایی</strong> بگذارید.</li>
+</ul>
+<h2 id="fa-settings">تنظیمات</h2>
+<p>تغییرات فوراً اعمال می‌شوند. اتصال فعال در صورت نیاز دوباره راه‌اندازی می‌شود. هر کارت را می‌توان جمع کرد.</p>
+<h3 id="fa-network">شبکه</h3>
+<ul>
+<li><strong>پورت پراکسی (HTTP + SOCKS5)</strong>، پیش‌فرض 7890. مقدار مجاز 1024 تا 65534. پروفایل‌های Xray از پورت بعدی آن هم استفاده می‌کنند، پس 65535 ممکن نیست. اتصال دوباره.</li>
+<li><strong>عبور از پراکسی سیستم برای</strong> (فقط رایانه): فهرستی از نشانی‌هایی که از پراکسی سیستم نمی‌گذرند. پیش‌فرض localhost، <code>127.*</code>، بازه‌های خصوصی، <code>*.local</code> و <code>&lt;local&gt;</code> را پوشش می‌دهد.</li>
+<li><strong>اجازهٔ اتصال از شبکهٔ محلی</strong> (به‌طور پیش‌فرض خاموش): پراکسی را با دستگاه‌های دیگر به اشتراک می‌گذارد. Kova نشانی و یک رمز عبور نشان می‌دهد؛ دستگاه‌های دیگر با نام <code>kova</code> وارد می‌شوند. با هستهٔ Xray، شبکهٔ محلی از دو پورت بالاتر از پورت پراکسی (HTTP و SOCKS5) استفاده می‌کند. <strong>خطر:</strong> هر کسی در شبکهٔ شما که رمز را داشته باشد می‌تواند از اتصال شما استفاده کند.</li>
+<li><strong>رها کردن سرور ازکارافتاده</strong> (به‌طور پیش‌فرض روشن): وقتی سرور انتخاب‌شده دیگر پاسخ ندهد، به سریع‌ترین سرور سالم می‌رود و اعلام می‌کند.</li>
+<li><strong>تغییر به سرور سریع‌تر</strong> (جدید در 0.3.0): پیش‌فرض <strong>اگر 50 ms سریع‌تر باشد</strong>؛ گزینه‌ها: <strong>اگر 10 ms سریع‌تر باشد</strong>، <strong>اگر 25 ms سریع‌تر باشد</strong>، <strong>اگر 50 ms سریع‌تر باشد</strong>، <strong>اگر 100 ms سریع‌تر باشد</strong>، <strong>اگر 200 ms سریع‌تر باشد</strong>، <strong>هرگز</strong>. گروه <strong>سریع‌ترین سرور</strong> روی سرور خودش می‌ماند مگر سرور دیگری بیش از این مقدار سریع‌تر باشد. <strong>هرگز</strong> سرور را تا وقتی پاسخ می‌دهد نگه می‌دارد. مقدار کمتر دقیق‌تر سریع‌ترین را دنبال می‌کند؛ مقدار بیشتر از تغییر پرهیز می‌کند.</li>
+<li><strong>IPv6</strong> (به‌طور پیش‌فرض روشن). وقتی خاموش باشد، ترافیک IPv6 ممکن است از کنار TUN برود؛ بررسی حریم خصوصی دربارهٔ آن هشدار می‌دهد.</li>
+<li><strong>شناسایی دامنه‌ها</strong> (به‌طور پیش‌فرض روشن): نام میزبان را از TLS و HTTP می‌خواند تا قوانین دامنه برای اتصال‌هایی که با IP برقرار می‌شوند هم کار کنند.</li>
+<li><strong>کلید قطع اضطراری</strong> (بتا، فقط رایانه، به‌طور پیش‌فرض خاموش): اگر اتصال خودبه‌خود قطع شود، برنامه‌هایی که از پراکسی سیستم استفاده می‌کنند به‌جای دور زدن Kova آفلاین می‌شوند و Kova دوباره وصل می‌شود. <strong>قطع اتصال</strong> آن را برمی‌دارد. در حالت فقط TUN، Kova فقط دوباره وصل می‌شود. برنامه‌هایی را که پراکسی سیستم را نادیده می‌گیرند نگه نمی‌دارد.</li>
+<li><strong>اتصال‌های مستقیم پس از قطع اتصال باز بمانند</strong> (فقط رایانه، به‌طور پیش‌فرض خاموش): وقتی اتصال را قطع می‌کنید، اتصال‌هایی که مستقیم می‌روند باز می‌مانند تا تمام شوند یا <strong>مهلت</strong> سر برسد (۱، ۱۰ (پیش‌فرض) یا ۶۰ دقیقه). هر چه از سرور می‌گذرد یا مسدود است فوراً بسته می‌شود، هسته بدون هیچ سرور و گروهی می‌ماند و پراکسی سیستم مثل همیشه آزاد می‌شود. اتصال‌های تازه مستقیم می‌روند و انتظار را طولانی‌تر نمی‌کنند؛ با TUN، تونل تا پایان انتظار می‌ماند. خروج از Kova، خواب رایانه، تغییر هر تنظیم هسته جز حالت (مثلاً TUN یا اشتراک با شبکهٔ محلی) یا حذف یک پروفایل انتظار را فوراً پایان می‌دهد و وصل‌شدن اول آن را متوقف می‌کند. فقط وقتی Mihomo هستهٔ جلویی است کار می‌کند.</li>
+<li><strong>ضد DPI</strong> (بتا، به‌طور پیش‌فرض خاموش): آغاز هر اتصال را در تکه‌های کوچک می‌فرستد تا تجهیزات ساده‌تر مسدودسازی آن را تشخیص ندهند. به هستهٔ Xray نیاز دارد. وقتی سرورها وصل نمی‌شوند کمک می‌کند؛ در برابر فهرست سفید کمکی نمی‌کند. اتصال دوباره. تا وقتی روشن است، هر اتصال به سرور از طریق یک Xray محلی برقرار می‌شود.</li>
+</ul>
+<h3 id="fa-routing-data">داده‌های مسیریابی</h3>
+<p>منبع فهرست‌های GeoIP و GeoSite که قوانین استفاده می‌کنند. <strong>استاندارد</strong> (فهرست‌های MetaCubeX، هفتگی به‌روز می‌شوند، پیش‌فرض)، <strong>روسیه</strong> (سایت‌های مسدود در روسیه را اضافه می‌کند، حدود 90 MB، هر 12 ساعت به‌روز می‌شود؛ برای <strong>فقط سایت‌های مسدود از طریق پراکسی</strong> لازم است) یا <strong>سفارشی</strong> (دو لینک مستقیم، <strong>نشانی geoip.dat</strong> و <strong>نشانی geosite.dat</strong>، سپس <strong>دانلود و استفاده</strong>؛ Kova بررسی می‌کند فایل‌ها خوانده می‌شوند اما نمی‌تواند تأیید کند چه کسی منتشرشان کرده) را انتخاب کنید. <strong>به‌روزرسانی اکنون</strong> تازه‌سازی می‌کند. اگر منبعی که تازه انتخاب شده دانلود نشود، انتخاب‌شده می‌ماند، Kova خطا را نشان می‌دهد و بعداً دوباره تلاش می‌کند، و اتصال همچنان از داده‌هایی که دارد استفاده می‌کند. تغییری که به فهرستی نیاز دارد که در داده‌های مسیریابی نیست (روشن کردن یک پیش‌تنظیم، افزودن قانون GeoSite یا GeoIP، یا انتخاب منبعی که یکی از فهرست‌های در حال استفاده را ندارد) رد می‌شود و چیزی تغییر نمی‌کند. اگر داده‌های تازه‌ترِ یک منبع یکی از فهرست‌های در حال استفاده را نداشته باشد، Kova داده‌های قبلی را نگه می‌دارد. این کارت نشان می‌دهد چه چیزی نصب است، آیا جمع‌آزمای (checksum) آن تأیید شده، و کدام فهرستِ موردنیاز پیش‌تنظیم‌های شما موجود نیست. از <code>github.com</code> استفاده می‌کند.</p>
+<h3 id="fa-cores">هسته‌ها</h3>
+<p>این کارت <strong>Mihomo</strong>، <strong>Xray</strong> و <strong>Shoes</strong> را با نسخه‌های نصب‌شده‌شان نشان می‌دهد. <strong>بررسی به‌روزرسانی</strong> (رایانه) نسخه‌های جدیدتر را جستجو می‌کند؛ <strong>نصب</strong> یا <strong>به‌روزرسانی به {version}</strong> پس از بررسی SHA-256 آن را نصب می‌کند. Shoes سرورهای NaiveProxy را روی لینوکس و macOS اجرا می‌کند و وقتی پروفایلی نیاز داشته باشد نصب می‌شود. در اندروید هسته‌ها همراه برنامه می‌آیند.</p>
+<h3 id="fa-updates">به‌روزرسانی‌ها</h3>
+<ul>
+<li><strong>بررسی به‌روزرسانی هنگام اجرا</strong> (به‌طور پیش‌فرض روشن). انتشارها امضا شده‌اند؛ Kova فقط به‌روزرسانی‌هایی را نصب می‌کند که با کلید خودش امضا شده باشند.</li>
+<li><strong>دریافت نسخه‌های بتا</strong> (به‌طور پیش‌فرض فقط در نسخهٔ بتا روشن): به هر کدام که جدیدتر است، بتا یا پایدار، به‌روز می‌کند.</li>
+<li><strong>بررسی اکنون</strong>، سپس <strong>نصب و راه‌اندازی دوباره</strong> (ویندوز تأیید مدیر می‌خواهد) یا <strong>دانلود به‌روزرسانی</strong> (اندروید تأیید می‌خواهد).</li>
+</ul>
+<h3 id="fa-app">برنامه</h3>
+<ul>
+<li><strong>اجرا هنگام ورود به سیستم</strong> (فقط رایانه، به‌طور پیش‌فرض خاموش).</li>
+<li><strong>شروع در سینی سیستم</strong> (فقط رایانه، به‌طور پیش‌فرض خاموش).</li>
+<li><strong>اتصال هنگام اجرا</strong> (به‌طور پیش‌فرض خاموش).</li>
+<li><strong>نسخهٔ پشتیبان</strong>: <strong>ذخیره…</strong> و <strong>بازگردانی…</strong>. «پشتیبان‌گیری و بازگردانی» را در پایین ببینید.</li>
+<li><strong>پوسته</strong>: <strong>مطابق سیستم</strong>، <strong>تیره</strong> (پیش‌فرض)، <strong>روشن</strong>، <strong>مشکی OLED</strong>، <strong>کم‌نور</strong>، <strong>کاغذ گرم</strong>، <strong>کنتراست بالا</strong>، <strong>آسمان شب</strong>، <strong>Nord</strong>، <strong>Catppuccin</strong>، <strong>Dracula</strong>، <strong>Gruvbox</strong>، <strong>Solarized</strong>.</li>
+<li><strong>چیدمان</strong>: چیدمان‌های آماده و <strong>ویرایش چیدمان</strong> (داشبورد را ببینید).</li>
+<li><strong>زبان</strong>: <strong>مطابق سیستم</strong> (پیش‌فرض)، English، Русский، فارسی، 中文.</li>
+<li><strong>سطح گزارش هسته</strong> (پیش‌فرض <strong>اطلاعات</strong>): <strong>اشکال‌زدایی</strong>، <strong>اطلاعات</strong>، <strong>هشدار</strong>، <strong>خطا</strong>، <strong>بی‌صدا</strong>.</li>
+<li><strong>پوشهٔ داده‌ها</strong> (فقط رایانه): <strong>باز کردن</strong> نشان می‌دهد Kova فایل‌هایش را کجا نگه می‌دارد.</li>
+<li><strong>خروج از Kova</strong> (فقط رایانه): اتصال را قطع می‌کند و پراکسی سیستم شما را برمی‌گرداند.</li>
+</ul>
+<h3 id="fa-servers">سرورها</h3>
+<ul>
+<li><strong>نشانی آزمایش تأخیر</strong>: پیش‌فرض <code>https://www.gstatic.com/generate_204</code>. باید با <code>http://</code> یا <code>https://</code> شروع شود. در آزمون‌های تأخیر و گروه‌های خودکار استفاده می‌شود؛ اگر آن نشانی مسدود است عوضش کنید. مانند تغییر قوانین اعمال می‌شود (<strong>نوار اعمال</strong> را ببینید).</li>
+<li><strong>پنهان کردن سرورهای این کشورها</strong>: کدهای کشور از نام سرورها خوانده می‌شوند. سرورهای پنهان از فهرست و گروه‌ها کنار گذاشته می‌شوند.</li>
+<li><strong>پنهان کردن پروتکل‌ها</strong>: همهٔ سرورهای یک پروتکل را کنار بگذارید، مثلاً همه‌چیز به‌جز VLESS را پنهان کنید.</li>
+</ul>
+<h3 id="fa-vpn-android-only">بخش VPN (فقط اندروید)</h3>
+<ul>
+<li><strong>برنامه‌ها از طریق VPN</strong>: <strong>همهٔ برنامه‌ها</strong> (پیش‌فرض)، <strong>فقط انتخاب‌شده‌ها</strong> یا <strong>همه به‌جز انتخاب‌شده‌ها</strong>، همراه جستجو، <strong>برنامه‌های سیستمی</strong>، <strong>کپی فهرست</strong> و <strong>چسباندن فهرست</strong> (نام بسته‌ها). ذخیره کردن دوباره وصل می‌کند.</li>
+<li><strong>سرور در دادهٔ همراه</strong>: سروری که Kova روی دادهٔ همراه استفاده می‌کند و روی Wi-Fi رهایش می‌کند. پیش‌فرض <strong>همانند Wi-Fi</strong>. برای شبکه‌هایی است که فقط سایت‌های فهرست سفید را اجازه می‌دهند.</li>
+<li><strong>VPN همیشه روشن و کلید قطع اضطراری</strong>: تنظیمات VPN در اندروید را باز می‌کند. «VPN همیشه روشن» و <strong>مسدود کردن اتصال‌های بدون VPN</strong> را روشن کنید تا وقتی Kova متصل نیست برنامه‌ها آفلاین بمانند.</li>
+<li><strong>تمام‌صفحه</strong> (نه در تلویزیون)، <strong>اجرا در پس‌زمینه</strong> (معافیت از صرفه‌جویی باتری)، <strong>اجرای خودکار</strong> (روی گوشی برخی سازندگان نمایش داده می‌شود) و <strong>کاشی تنظیمات سریع</strong> (دستورالعمل).</li>
+</ul>
+<h3 id="fa-tun-mode-desktop-only">حالت TUN (فقط رایانه)</h3>
+<p>کلید، TUN را روشن می‌کند. <strong>اتصال دوباره.</strong></p>
+<ul>
+<li><strong>پشتهٔ شبکه</strong>: <strong>ترکیبی</strong> (پیش‌فرض)، <strong>سیستم</strong>، <strong>gVisor</strong>.</li>
+<li><strong>تنظیم خودکار مسیرها</strong> (به‌طور پیش‌فرض روشن).</li>
+<li><strong>مسیر سخت‌گیرانه</strong> (به‌طور پیش‌فرض روشن): جلوی نشت DNS و ترافیک از کنار تونل را می‌گیرد.</li>
+<li><strong>سرویس Kova</strong> (ویندوز): نشان می‌دهد آیا در حال اجراست و نسخه‌اش چیست، یا اینکه وقتی حالت TUN به آن نیاز داشته باشد اجرا می‌شود. <strong>نصب</strong> آن را نصب می‌کند (یک بار تأیید مدیر). <strong>تعمیر یا به‌روزرسانی</strong> وقتی از نسخهٔ دیگری از Kova آمده باشد، یا اجرا نشود و Kova نتواند اجرایش کند، دوباره نصبش می‌کند. <strong>حذف</strong> آن را حذف نصب می‌کند.</li>
+<li>در لینوکس: <strong>دادن دسترسی</strong> یک بار به نسخهٔ Mihomo متعلق به Kova دسترسی شبکه می‌دهد (رمز عبورتان را می‌پرسد). پس از به‌روزرسانی Mihomo، <strong>دادن دوباره</strong>.</li>
+<li>در macOS: برای TUN باید Kova با <code>sudo</code> شروع شود. پراکسی سیستم بدون آن کار می‌کند.</li>
+</ul>
+<h3 id="fa-dns">DNS</h3>
+<ul>
+<li><strong>Fake-IP</strong> (به‌طور پیش‌فرض روشن): سریع‌ترین. اگر برنامه‌ای به پاسخ‌های IP واقعی نیاز دارد خاموشش کنید.</li>
+<li><strong>DNS برای ترافیک پراکسی</strong>: پیش‌فرض <code>https://1.1.1.1/dns-query</code>، <code>https://dns.google/dns-query</code>. با ویرگول جدا می‌شوند؛ حل‌کننده‌های رمزگذاری‌شده (https) جلوی خواندن درخواست‌ها توسط شبکهٔ شما را می‌گیرند.</li>
+<li><strong>DNS برای ترافیک مستقیم و نشانی سرورها</strong>: پیش‌فرض <code>https://common.dot.dns.yandex.net/dns-query</code>، <code>77.88.8.8</code>.</li>
+<li><strong>این تنظیمات برای پروفایل‌های Clash هم استفاده شود</strong> (به‌طور پیش‌فرض خاموش): وگرنه بخش DNS خود پروفایل Clash نگه داشته می‌شود.</li>
+</ul>
+<h3 id="fa-look">ظاهر</h3>
+<p>روی پوسته کشیده می‌شود. تغییرات فوراً دیده می‌شوند.</p>
+<ul>
+<li><strong>وارد کردن</strong> و <strong>خروجی</strong> یک فایل <code>.kovatheme</code> (رنگ‌ها، ظاهر، چیدمان‌ها، تصاویر، CSS شخصی؛ پروفایل‌ها و تنظیمات هرگز در آن نیستند). <strong>بازنشانی ظاهر</strong> همهٔ این بخش را پاک و تصاویر نگه‌داشته‌شده را حذف می‌کند.</li>
+<li><strong>رنگ‌ها</strong>: <strong>رنگ تأکیدی</strong>، <strong>پس‌زمینه</strong>، <strong>کارت‌ها</strong>، <strong>متن</strong>. کدی مانند <code>#1e90ff</code> را انتخاب یا تایپ کنید. اگر رنگ متن روی کارت‌ها خوانا نباشد، Kova به‌جای آن مشکی یا سفید به کار می‌برد.</li>
+<li><strong>قلم</strong>: Onest (پیش‌فرض)، <strong>قلم سیستم</strong>، Vazirmatn، JetBrains Mono، Pixelify Sans.</li>
+<li><strong>تراکم</strong>: <strong>راحت</strong> یا <strong>فشرده</strong>.</li>
+<li><strong>نمایش کشور به‌صورت</strong>: <strong>کد</strong> یا <strong>پرچم</strong>.</li>
+<li>لغزنده‌های <strong>اندازه</strong>، <strong>گوشه‌ها</strong>، <strong>شفافیت کارت‌ها</strong>.</li>
+<li><strong>تصاویر</strong>: جایی را انتخاب کنید (<strong>پشت همهٔ زبانه‌ها</strong>، <strong>نوار کناری</strong> (رایانه)، <strong>کارت اتصال</strong> یا پشت یک زبانه)، سپس <strong>انتخاب تصویر</strong>. PNG، JPG، WebP یا GIF متحرک تا 10 MB؛ Kova نسخهٔ خودش را نگه می‌دارد. <strong>جای‌گیری</strong> (<strong>پر کردن</strong>، <strong>کل تصویر</strong>، <strong>کاشی</strong>)، <strong>موقعیت</strong>، <strong>کم‌رنگ کردن</strong>، <strong>محو</strong> (فقط پس‌زمینه‌ها). <strong>ذخیرهٔ الگو</strong> (رایانه) یک تصویر راهنما ذخیره می‌کند.</li>
+<li><strong>CSS شخصی</strong> (پیشرفته): پس از <strong>اعمال</strong>، نواری با دکمهٔ <strong>نگه داشتن</strong> نمایان می‌شود؛ اگر آن را نزنید، تغییر پس از 15 ثانیه لغو می‌شود. در رایانه Ctrl+Shift+K آن را تا راه‌اندازی دوبارهٔ Kova خاموش می‌کند.</li>
+<li><strong>حاشیهٔ کارت‌ها</strong> (به‌طور پیش‌فرض روشن).</li>
+</ul>
+<h3 id="fa-support-kova">حمایت از Kova</h3>
+<p>پنجرهٔ کمک مالی و قدردانی‌ها. داوطلبانه.</p>
+<h3 id="fa-what-kova-connects-to">بخش «Kova به چه چیزهایی وصل می‌شود»</h3>
+<p>همهٔ نشانی‌های بیرونی را که Kova استفاده می‌کند فهرست می‌کند. بخش حریم خصوصی در پایین را ببینید.</p>
+<h2 id="fa-tray-desktop">سینی سیستم (رایانه)</h2>
+<p>برای باز کردن پنجره روی نماد سینی سیستم کلیک چپ کنید. منو شامل <strong>اتصال</strong> یا <strong>قطع اتصال</strong>، <strong>سرور</strong> (سرورهای گروه اصلی، تا 40 تا)، <strong>پروفایل</strong> (تا 40 تا)، <strong>حالت مسیریابی</strong> (<strong>قوانین</strong>، <strong>سراسری</strong>، <strong>مستقیم</strong>)، <strong>پراکسی سیستم</strong>، <strong>حالت TUN</strong>، <strong>باز کردن Kova</strong> و <strong>خروج از Kova</strong> است. راهنمای شناور می‌گوید Kova متصل است یا نه. اجرای Kova با <code>--minimized</code> یا روشن کردن <strong>شروع در سینی سیستم</strong> پنجره را پنهان نگه می‌دارد. تا وقتی پس از قطع اتصال، اتصال‌های مستقیم نگه داشته شده‌اند، منو گزینهٔ <strong>اکنون قطع شود</strong> را هم با تعداد آن‌ها دارد.</p>
+<h2 id="fa-the-kova-service-windows">سرویس Kova (ویندوز)</h2>
+<p>یک سرویس کوچک ویندوز (<code>KovaService</code>) که Mihomo را با دسترسی لازم برای TUN اجرا می‌کند، پس خود Kova هرگز با دسترسی مدیر اجرا نمی‌شود. فقط هنگام نیاز اجرا می‌شود: Kova آن را برای اتصال TUN اجرا می‌کند و سرویس پس از پنج دقیقه بدون اتصال (هسته‌ای که برای اتصال‌های مستقیم نگه داشته شده هم اتصال به حساب می‌آید) و بدون کار، خودش متوقف می‌شود. هنگام نصب به کاربران واردشده اجازه داده می‌شود آن را اجرا کنند و نه چیزی بیشتر؛ اگر ویندوز این را نپذیرد، سرویس همراه ویندوز شروع می‌شود و Kova این را اعلام می‌کند. فقط نسخهٔ خودش از Mihomo را اجرا می‌کند، وقتی برنامه‌ای که آن را شروع کرده خارج شود متوقفش می‌کند، و از آن فقط چیزهایی را می‌پذیرد که Kova لازم دارد. نصب، <strong>تعمیر یا به‌روزرسانی</strong> و <strong>حذف</strong> در تنظیمات، حالت TUN هستند. نصب‌کنندهٔ ویندوز آن را ثبت می‌کند. جزئیات: <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md#tun-mode-and-the-kova-service">how-it-works.md</a>.</p>
+<h2 id="fa-kill-switch-anti-dpi-smart-routing">کلید قطع اضطراری، ضد DPI، مسیریابی هوشمند</h2>
+<p>هر سه بتا و به‌طور پیش‌فرض خاموش‌اند. تنظیمات، شبکه و قوانین، مسیریابی هوشمند را در بالا ببینید.</p>
+<h2 id="fa-backup-and-restore">پشتیبان‌گیری و بازگردانی</h2>
+<p>تنظیمات، برنامه، <strong>نسخهٔ پشتیبان</strong>. <strong>ذخیره…</strong> یک فایل <code>.json</code> با همهٔ پروفایل‌ها و تنظیمات می‌نویسد. فایل اشتراک‌های شما را دارد: هر کسی که آن را داشته باشد می‌تواند از آن‌ها استفاده کند. یک رمز عبور اختیاری (دو بار پرسیده می‌شود) آن را رمزگذاری می‌کند. <strong>بازگردانی…</strong> فایل را باز می‌کند، در صورت نیاز رمز می‌پرسد، پروفایل‌های داخل آن و نسخه‌ای از Kova را که آن را ساخته نشان می‌دهد و <strong>تنظیمات را هم بازگردانی کن: پوسته، قوانین، DNS و بقیه</strong> را پیشنهاد می‌دهد. پروفایل‌هایی که از قبل وجود دارند رد می‌شوند. پشتیبانی که با نسخهٔ جدیدتری از Kova ساخته شده باشد پذیرفته نمی‌شود.</p>
+<h2 id="fa-languages-themes-pictures">زبان‌ها، پوسته‌ها، تصاویر</h2>
+<p>چهار زبان: انگلیسی، روسی، فارسی (راست به چپ) و چینی. دوازده پوسته به‌علاوهٔ <strong>مطابق سیستم</strong>. تصاویر و رنگ‌ها در تنظیمات، ظاهر هستند. یک فایل پوسته می‌تواند همهٔ آن‌ها را داشته باشد.</p>
+<h2 id="fa-what-kova-connects-to-1">نشانی‌هایی که Kova به آن‌ها وصل می‌شود</h2>
+<p>علاوه بر سرورهای شما:</p>
+<div class="table-scroll"><table>
+<thead><tr><th>نشانی</th><th>برای</th></tr></thead>
+<tbody>
+<tr><td><code>github.com</code></td><td>به‌روزرسانی‌های Kova، هسته‌ها، داده‌های مسیریابی</td></tr>
+<tr><td>نشانی اشتراک شما</td><td>به‌روزرسانی پروفایل. Kova یک شناسهٔ تصادفی دستگاه که برای همین نصب ساخته شده (نه شناسهٔ سخت‌افزاری) می‌فرستد؛ ارائه‌دهندگان از آن برای شمردن دستگاه‌ها استفاده می‌کنند</td></tr>
+<tr><td><code>www.gstatic.com</code> (یا <strong>نشانی آزمایش تأخیر</strong> شما)</td><td>آزمون‌های تأخیر و بررسی سلامت، از طریق سرورهای شما</td></tr>
+<tr><td><code>ipwho.is</code>، <code>ipinfo.io</code></td><td>کارت <strong>نقطهٔ خروج</strong></td></tr>
+<tr><td><code>ya.ru</code></td><td><strong>مشکل چیست؟</strong></td></tr>
+<tr><td><code>api.ipify.org</code></td><td><strong>بررسی حریم خصوصی</strong></td></tr>
+<tr><td><code>speed.cloudflare.com</code></td><td><strong>آزمون سرعت</strong></td></tr>
+<tr><td>سایت‌های <strong>بررسی سایت</strong></td><td>فقط وقتی خودتان اجرایش کنید</td></tr>
+</tbody>
+</table></div>
+<p>بدون حساب کاربری، تبلیغ یا تله‌متری.</p>
+</main>
+</div>
+
+<div class="wrap layout" data-l="zh" lang="zh" dir="ltr" hidden>
+<nav class="toc" aria-label="目录">
+<a class="l2" href="#window-and-title-bar">窗口和标题栏</a>
+<a class="l2" href="#dashboard">仪表盘</a>
+<a class="l3" href="#whats-wrong">出了什么问题？</a>
+<a class="l3" href="#connect-and-status">连接和状态</a>
+<a class="l3" href="#exit-point">出口</a>
+<a class="l3" href="#connection-quality">连接质量</a>
+<a class="l3" href="#traffic">流量</a>
+<a class="l3" href="#quick-switch">快速切换</a>
+<a class="l3" href="#session-numbers">会话数据</a>
+<a class="l3" href="#more-details">更多详情</a>
+<a class="l3" href="#routing-mode-and-core">路由模式与内核</a>
+<a class="l3" href="#layout-presets-and-edit-layout">布局预设和编辑布局</a>
+<a class="l2" href="#proxies">代理</a>
+<a class="l2" href="#profiles">配置</a>
+<a class="l3" href="#add-profile">添加配置</a>
+<a class="l3" href="#profile-list">配置列表</a>
+<a class="l3" href="#a-profiles-settings">单个配置的设置</a>
+<a class="l3" href="#all-profiles-combined-list">所有配置（合并列表）</a>
+<a class="l2" href="#connections">连接</a>
+<a class="l2" href="#rules">规则</a>
+<a class="l3" href="#routing-presets">路由预设</a>
+<a class="l3" href="#torrent-clients-new-in-030-desktop-only">种子客户端（0.3.0 新增，仅电脑）</a>
+<a class="l3" href="#your-rules">你的规则</a>
+<a class="l3" href="#smart-routing-beta">智能路由（测试版）</a>
+<a class="l2" href="#site-check">网站检测</a>
+<a class="l2" href="#logs">日志</a>
+<a class="l2" href="#settings">设置</a>
+<a class="l3" href="#network">网络</a>
+<a class="l3" href="#routing-data">路由数据</a>
+<a class="l3" href="#cores">内核</a>
+<a class="l3" href="#updates">更新</a>
+<a class="l3" href="#app">应用</a>
+<a class="l3" href="#servers">服务器</a>
+<a class="l3" href="#vpn-android-only">VPN（仅 Android）</a>
+<a class="l3" href="#tun-mode-desktop-only">TUN 模式（仅电脑）</a>
+<a class="l3" href="#dns">DNS</a>
+<a class="l3" href="#look">外观</a>
+<a class="l3" href="#support-kova">支持 Kova</a>
+<a class="l3" href="#what-kova-connects-to">Kova 会连接哪些地方</a>
+<a class="l2" href="#tray-desktop">托盘（电脑）</a>
+<a class="l2" href="#the-kova-service-windows">Kova 服务（Windows）</a>
+<a class="l2" href="#kill-switch-anti-dpi-smart-routing">断网保护、抗 DPI、智能路由</a>
+<a class="l2" href="#backup-and-restore">备份和恢复</a>
+<a class="l2" href="#languages-themes-pictures">语言、主题、图片</a>
+<a class="l2" href="#what-kova-connects-to-1">Kova 会连接哪些地方</a>
+</nav>
+<main>
+<h1 id="zh-kova-options-reference">Kova 选项参考</h1>
+<p>本页按侧边栏的顺序逐页列出你在 Kova 中能看到和修改的内容：仪表盘、代理、配置、连接、规则、网站检测、日志、设置。之后是托盘、Windows 服务，以及几项跨页面的功能。</p>
+<p>下面用到的标记：</p>
+<ul>
+<li><strong>默认值</strong> 是全新安装时的值。</li>
+<li><strong>仅电脑</strong> 和 <strong>仅 Android</strong> 是平台限制。没有说明的选项在所有平台都有。</li>
+<li><strong>重新连接</strong>：当更改需要时，Kova 会自行重启正在运行的连接。你什么都不用做。</li>
+<li><strong>（0.3.0 新增）</strong> 表示该功能尚未出现在已发布的版本中。</li>
+</ul>
+<p>粗体名称就是应用中的原文。这里使用中文界面的文字；应用也可以显示英语、俄语和波斯语。</p>
+<h2 id="zh-window-and-title-bar">窗口和标题栏</h2>
+<ul>
+<li><strong>编辑布局</strong>（标题栏中的铅笔）：开始编辑布局。见“仪表盘”下的“布局预设和编辑布局”。</li>
+<li><strong>捐赠</strong>：打开支持对话框。支持完全自愿。</li>
+<li><strong>常见问题</strong>（标题栏中的问号图标）：在浏览器中打开常见问题页面。</li>
+<li><strong>主题</strong>（月亮图标）：打开主题选择器（见“设置”中的“应用”）。</li>
+<li><strong>关闭到托盘</strong>（关闭按钮，仅电脑）：隐藏窗口。Kova 继续运行。要结束它请使用 <strong>退出 Kova</strong>。</li>
+<li><strong>菜单</strong>（Android 手机）：打开侧边栏。</li>
+</ul>
+<p>底部状态栏（电脑）显示六项：连接状态、<strong>端口</strong>、流量接管方式（TUN、系统代理或“仅代理端口”）、路由模式、下载速度和上传速度。编辑布局时可以逐项隐藏。</p>
+<h2 id="zh-dashboard">仪表盘</h2>
+<p>第一个页面。它由可以重新排序和隐藏的卡片组成。当当前订阅已过期、将在 3 天内结束或流量已用掉 90% 时，卡片上方的横幅会发出警告；如果订阅带有服务商公告，也会显示。</p>
+<h3 id="zh-whats-wrong">出了什么问题？</h3>
+<p>右上角的按钮（手机上是一个图标）。它逐步检查连接：是否有配置、内核是否已安装、不经 Kova 网络是否正常、Kova 是否已连接、服务器是否响应、域名能否解析、经 Kova 能否打开网站、应用流量是否经过 Kova，以及网站看到的是什么地址。每个失败的步骤在可能的情况下都有一个修复按钮（添加配置、打开设置、连接、选择服务器、使用规则模式、开启系统代理、开启 IPv6）。</p>
+<ul>
+<li><strong>复制报告</strong> 把文本报告放到剪贴板。报告内容见常见问题。</li>
+<li><strong>再次检查</strong> 重新执行检查。</li>
+<li>使用 <code>ya.ru</code> 检查网络本身是否正常。</li>
+</ul>
+<h3 id="zh-connect-and-status">连接和状态</h3>
+<ul>
+<li>大电源按钮用于连接和断开。在有配置之前它是禁用的。</li>
+<li><strong>状态</strong> 显示 <strong>已断开</strong>、<strong>连接中…</strong>、<strong>切换中…</strong>、<strong>已保护</strong> 或 <strong>仅代理</strong>。<strong>仅代理</strong> 表示 Kova 在运行，但没有任何东西接管你的应用（没有系统代理，也没有 TUN）。这时只有你手动让应用使用代理端口，应用才会用到 Kova。</li>
+<li>开启 <strong>断开后保留直连连接</strong> 时，断开后卡片显示 <strong>正在断开</strong> 和仍未关闭的直连数量。<strong>立即断开</strong> 会立刻停止一切；电源按钮重新连接。</li>
+<li>路由行显示一串分组，末端是正在使用的服务器及其协议和传输方式。</li>
+<li>标签显示正在使用的内核（<strong>Mihomo</strong>、<strong>Xray</strong> 或“Mihomo + Xray 桥接”）、启用时的 <strong>抗 DPI</strong>，以及已连接多久。</li>
+<li>警告也以标签显示：内核警告、“应用尚未被接管”，以及当配置中的服务器无法使用时的“跳过了 n 个节点”。</li>
+<li>在你有配置之前，卡片显示一段简短指南。<strong>你在哪里？</strong> 提供 <strong>俄罗斯</strong>、<strong>伊朗</strong>、<strong>中国</strong> 或 <strong>其他地区</strong>。它会开启对应的本地网站预设（见“规则”）。<strong>添加配置</strong> 打开导入对话框。</li>
+<li><strong>接管流量</strong>（仅电脑），两个开关：
+<ul>
+<li><strong>系统代理</strong>（默认开启）：把 Windows、macOS 或 Linux 的系统代理指向 Kova 的端口。覆盖浏览器和大多数应用。断开、退出以及崩溃之后，Kova 会恢复之前的代理设置。</li>
+<li><strong>TUN 模式</strong>（默认关闭）：接管所有应用、游戏和 UDP。在 Windows 上需要 Kova 服务（见“TUN 模式”）。重新连接。</li>
+</ul></li>
+<li>在 Android 上没有选择：由 VPN 接管流量。见“设置”中的“VPN（仅 Android）”。</li>
+</ul>
+<h3 id="zh-exit-point">出口</h3>
+<p>显示网站看到的公网 IP 地址、位置和网络，测量时是否经过代理，到正在使用的服务器的延迟，以及 DNS 模式（<strong>Fake-IP</strong> 或 <strong>Redir-host</strong>）和第一个解析器。</p>
+<ul>
+<li><strong>再次检查</strong> 重新查询。<strong>复制 IP</strong> 复制地址。</li>
+<li>使用 <code>ipwho.is</code>（或 <code>ipinfo.io</code>）。</li>
+</ul>
+<h3 id="zh-connection-quality">连接质量</h3>
+<p><strong>检查质量</strong> 先与延迟测试地址建立一个连接，再通过它发送十个请求。它显示 <strong>延迟</strong>（中位数和范围）、<strong>抖动</strong>、<strong>丢失</strong> 和 <strong>建立连接</strong> 时间。连接或断开时结果会清除。</p>
+<h3 id="zh-traffic">流量</h3>
+<p>下载和上传速度的实时图表。</p>
+<h3 id="zh-quick-switch">快速切换</h3>
+<p>一个不离开仪表盘就能选服务器的短列表：主组中的分组（最多 6 个），然后是你加星标的服务器（以小星标记），再是已测试过的最快服务器，总共最多五个服务器。加星标的服务器超过五个时，只列出加星标的，最多八个。</p>
+<ul>
+<li><strong>测试延迟</strong> 执行延迟测试。加星标的服务器在测试前就会列出并保持在顶部；有结果之前显示为暗色，没有响应的加星标服务器保持暗色。其他服务器只有测试过才出现，因为不做任何猜测。只要还没有测试过任何服务器，就会显示运行测试的提示。</li>
+<li>星标在服务器窗口或 <strong>代理</strong> 页面设置；卡片会立即跟随。</li>
+<li>只有当主组是手动选择组时，你点击的行才会被选中。如果该组是 <strong>最快的服务器</strong> 或 <strong>故障转移</strong>（自动组），卡片会说明它自己做选择。</li>
+<li><strong>全部 n 个服务器</strong> 打开服务器窗口（带搜索、<strong>排序</strong> 和 <strong>收藏</strong> 的完整列表；<strong>在“代理”中管理</strong> 跳到代理页面）。窗口会记住下次使用的 <strong>排序</strong> 选择和 <strong>收藏</strong> 过滤器，与代理页面分开记忆；搜索文字不会保留。</li>
+</ul>
+<h3 id="zh-session-numbers">会话数据</h3>
+<p>三个小块：本次会话下载和上传的字节数、当前打开的 <strong>连接</strong>，以及 <strong>内核内存</strong>（仅 Mihomo；Xray 不报告）。</p>
+<h3 id="zh-more-details">更多详情</h3>
+<p>一张分隔卡片。它下面的卡片藏在 <strong>出口、流量等</strong> 按钮后面（<strong>收起详情</strong> 可再次收起）。</p>
+<h3 id="zh-routing-mode-and-core">路由模式与内核</h3>
+<p>在电脑和手机的 <strong>标准</strong> 布局中隐藏；在 <strong>全部</strong> 中显示。</p>
+<ul>
+<li><strong>路由模式</strong>，默认 <strong>规则</strong>：
+<ul>
+<li><strong>规则</strong>：由你的规则、预设和配置自带的规则决定每个网站的走向。</li>
+<li><strong>全局</strong>：所有流量走代理；跳过规则。</li>
+<li><strong>直连</strong>：所有流量直连；跳过规则，不使用服务器。切换到它只结束经过服务器的连接；直连的连接保持打开（在 Android 上更改模式会重启内核并结束所有连接）。切换到 <strong>规则</strong> 或 <strong>全局</strong> 会结束所有打开的连接。</li>
+<li>重新连接。</li>
+</ul></li>
+<li><strong>内核</strong>（需要配置）：<strong>自动</strong>、<strong>Mihomo</strong> 或 <strong>Xray</strong>。与“配置”中的 <strong>运行内核</strong> 相同。它修改当前配置的内核。在 Android 上，除非配置已经使用 <strong>Xray</strong>，否则不提供该选项，因为 VPN 需要 Mihomo 作为前端。</li>
+</ul>
+<h3 id="zh-layout-presets-and-edit-layout">布局预设和编辑布局</h3>
+<p>也可在“设置”→“应用”→ <strong>布局</strong> 中找到。三个预设：</p>
+<div class="table-scroll"><table class="wide">
+<thead><tr><th>预设</th><th>标签页</th><th>仪表盘卡片</th></tr></thead>
+<tbody>
+<tr><td><strong>标准</strong>（默认）</td><td>全部</td><td>除 <strong>路由模式与内核</strong> 外的所有内容</td></tr>
+<tr><td><strong>简洁</strong></td><td>仅代理和配置（外加仪表盘和设置）</td><td>连接和状态、出口和快速切换。状态栏隐藏 <strong>端口</strong> 和路由模式；代理列表隐藏“哪些内核”一行</td></tr>
+<tr><td><strong>全部</strong></td><td>全部</td><td>所有卡片</td></tr>
+</tbody>
+</table></div>
+<p><strong>编辑布局</strong> 让你拖动手柄移动标签页或卡片，点击眼睛图标显示或隐藏它。底部状态栏项目也适用；标签页还可以在侧边栏中这样操作。<strong>连接和状态</strong> 和 <strong>更多详情</strong> 分隔卡不能隐藏。仪表盘和设置始终保留。更改会随时保存；<strong>完成</strong> 结束编辑。</p>
+<p>手机和电脑分别保存布局。隐藏的标签页仍可通过链接打开。布局包含在备份和主题文件中。</p>
+<h2 id="zh-proxies">代理</h2>
+<p>列出当前配置的分组和服务器。</p>
+<ul>
+<li>页头显示分组数和节点数。</li>
+<li><strong>搜索节点、国家、协议</strong> 按名称、协议、传输方式、服务器地址或国家代码过滤列表。</li>
+<li><strong>排序</strong>：<strong>配置顺序</strong>（默认）、<strong>按延迟排序</strong>、<strong>按名称排序</strong>。任何排序下加星标的服务器总是排在最前。选择会被记住。</li>
+<li><strong>收藏</strong>（0.3.0 新增）：只显示加星标的服务器。点击服务器上的星标即可添加或移除。星标属于正在使用的配置：另一个配置中同名的服务器是另一台服务器。星标随设置保存，并包含在备份中。</li>
+<li><strong>显示</strong> 菜单（随布局按设备保存）：
+<ul>
+<li><strong>紧凑行</strong>：每个服务器一行。在视觉上关闭下面四项。</li>
+<li><strong>协议</strong>（默认开启）。</li>
+<li><strong>传输与安全</strong>（默认开启）。</li>
+<li><strong>哪些内核可运行</strong>（默认开启）：显示 Mihomo 和 Xray 圆点；当服务器经桥接时显示“经 Xray 桥接”。</li>
+<li><strong>服务器地址</strong>（0.3.0 新增，默认关闭）：在每个服务器上显示 <code>host:port</code>。</li>
+</ul></li>
+<li><strong>测试延迟</strong>：使用“设置”→“服务器”中的 <strong>延迟测试地址</strong>，经由每台服务器测试所选分组中的所有服务器。</li>
+<li><strong>分组</strong> 在左侧（窄屏时在顶部）。每个分组显示类型标签和它最终落到的服务器。选择另一台服务器只结束经过该分组的连接；直连的连接保持打开（使用 Xray 内核时，切换会重启它并结束所有连接）。
+<ul>
+<li><strong>select</strong>：由你选择成员。点击服务器即可固定。</li>
+<li><strong>url-test</strong>（显示为 <strong>最快的服务器</strong>）：每隔几分钟重新测试，并切换到最快的成员。见 <strong>切换到更快的服务器</strong>。</li>
+<li><strong>fallback</strong>（<strong>故障转移</strong>）：使用第一个通过健康检查的成员。</li>
+<li><strong>load-balance</strong>：把连接分散到各成员。</li>
+<li><strong>relay</strong>：链式代理。</li>
+<li>自动组标记为 <strong>自动</strong>。在其中点击服务器只显示一条提示。</li>
+<li><strong>GLOBAL</strong> 组只在全局模式下列出。</li>
+</ul></li>
+<li>每个真实服务器旁有两个按钮：星标（<strong>加入收藏</strong>）和眼睛（<strong>查看配置</strong>，0.3.0 新增）。</li>
+<li><strong>查看配置</strong> 打开服务器的只读视图：协议、服务器、端口、传输方式、TLS 或 Reality 设置、flow 等，另有 <strong>原始配置</strong> 部分；有链接时还有 <strong>复制分享链接</strong>。机密内容（密码、UUID、密钥）在你点击该行的眼睛之前保持隐藏。任何看到它们的人都可以使用该服务器。</li>
+<li>没有延迟数据的服务器不显示数字。见常见问题。</li>
+</ul>
+<h2 id="zh-profiles">配置</h2>
+<p>一个配置是一个服务器来源：订阅地址或本地配置文件。</p>
+<h3 id="zh-add-profile">添加配置</h3>
+<p>对话框有以下标签页：</p>
+<ul>
+<li><strong>链接</strong>：粘贴订阅地址（<code>http://</code> 或 <code>https://</code>）或分享链接，每行一个。</li>
+<li><strong>剪贴板</strong>：Kova 读取剪贴板并告诉你找到了什么。<strong>再次检查</strong> 重新读取。</li>
+<li><strong>二维码</strong>（仅 Android 手机）：用相机扫描。</li>
+<li><strong>文件</strong>（仅电脑）：<code>.yaml</code>、<code>.yml</code>、<code>.json</code>、<code>.txt</code> 或 <code>.conf</code>；必须是不超过 8 MB 的普通本地文件。</li>
+<li><strong>其他设备</strong>：显示一个二维码和你局域网中的地址。同一 Wi-Fi 下的手机打开该页面、粘贴订阅，Kova 就会添加它。该页面只能用一次，有效期 10 分钟。在 Android TV 上它是默认标签页。</li>
+<li><strong>名称</strong>（可选）：留空则取自订阅。</li>
+</ul>
+<p>它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard <code>.conf</code>、base64 订阅，以及 <code>vless</code>、<code>vmess</code>、<code>trojan</code>、<code>ss</code>、<code>hysteria2</code>（<code>hy2</code>）、<code>tuic</code>、<code>wireguard</code>、<code>anytls</code>、<code>socks</code> 和 <code>naive+https</code> 分享链接。Kova 还能打开 <code>kova://</code> 链接，它会填好这个对话框；仍需你按 <strong>导入</strong>。</p>
+<p>订阅最大 20 MB。当它来自链接时，如果服务商给出了名称和更新间隔，Kova 会采用（默认 12 小时）。</p>
+<h3 id="zh-profile-list">配置列表</h3>
+<ul>
+<li><strong>全部更新</strong>（有订阅时显示）：更新所有订阅。</li>
+<li><strong>所有配置</strong>（有两个或更多配置时显示）：合并列表。配置旁的单选按钮让它成为 <strong>使用中</strong> 的那个。</li>
+<li>每行显示类型（<strong>订阅</strong> 或 <strong>本地</strong>）、格式、节点数、上次更新时间，以及服务商报告用量时的流量条。当 14 天内到期时会有标签提醒。</li>
+</ul>
+<h3 id="zh-a-profiles-settings">单个配置的设置</h3>
+<ul>
+<li><strong>名称</strong>。</li>
+<li><strong>订阅链接</strong>（仅订阅）。</li>
+<li><strong>运行内核</strong>（默认 <strong>自动</strong>）：<strong>自动</strong> 运行 Mihomo，并通过本地 Xray 桥接仅 Xray 支持的节点（如 XHTTP）。<strong>仅 Mihomo</strong> 和 <strong>仅 Xray</strong> 固定内核。“仅 Xray”没有实时连接列表，也没有 TUN。在 Android 上，除非已经设为 <strong>仅 Xray</strong>，否则该项隐藏。</li>
+<li><strong>自动更新</strong>（订阅；默认 12 小时，或服务商给的值）：<strong>关闭</strong>，每 1、3、6、12 或 24 小时，每 2 天，每 3 天。只有当连接所使用的内容发生变化时，更新才会改动正在运行的连接：服务器、规则、分组、配置文件内容中的其他设置，或某个提供者的服务器列表。服务器、规则和分组的变化会直接加载到正在运行的内核中：经过被删除或被修改的服务器的连接会被关闭，经过被删除或被修改的分组的连接也一样，直连的也不例外（Mihomo 还会关闭经过任何代理提供者服务器的连接）；如果规则有变化，新规则会改走别处的已打开连接（包括直连的）也会被关闭（见“规则”中的“应用栏”）。其他连接保持打开。当配置中的其他设置发生变化、由 Xray 或 Shoes 辅助内核运行的服务器发生变化、在 Android 上、以 Xray 作为前端内核时，或加载失败时，连接会重启，并结束所有打开的连接。在电脑上开启 TUN 时，或代理提供者（proxy provider）超过 64 个时，Kova 无法比较这些提供者的服务器列表，因此使用代理提供者的配置每次更新都会重新连接。<strong>立即更新</strong> 和 <strong>全部更新</strong> 的做法相同。更新失败后，自动更新会等待 15 分钟，之后每再失败一次，等待时间翻倍，最长 6 小时；如果更新间隔更短，则以更新间隔为上限。按下 <strong>连接</strong> 或编辑该配置会让等待重新计时。</li>
+<li><strong>通过代理更新</strong>（订阅；默认开启）：当 Kova 已连接时经 Kova 获取订阅。服务商网站被封锁时很有用。仅在连接时使用。一种方式失败时，Kova 会尝试另一种。</li>
+<li><strong>User-Agent</strong>（订阅；默认为空，即 <code>clash.meta</code>）：服务商据此决定输出格式。默认请求 Clash/Mihomo 配置。使用 Xray 应用的名称（如 <code>v2rayNG/1.10.0</code>）通常会返回 Xray JSON。列表建议 <code>v2rayNG/1.10.0</code>、<code>Happ/3.0.0</code>、<code>sing-box/1.12.0</code> 和 <code>clash.meta</code>。</li>
+<li><strong>额外请求头</strong>（订阅）：每行一个 <code>Name: value</code>，每次更新都会发送。仅在服务商要求时使用。这些值可能是访问密钥；它们加密保存。</li>
+<li><strong>来自服务商</strong>：服务商发送的公告。</li>
+<li><strong>n 个条目被跳过或修改</strong> 提示列出 Kova 无法读取或不得不修改的服务器条目。</li>
+<li>按钮：<strong>使用此配置</strong>、<strong>立即更新</strong>、<strong>复制链接</strong>、<strong>分享</strong>、<strong>编辑配置</strong>、<strong>服务商</strong>（服务商给出页面时打开它）、<strong>删除</strong>（会要求确认）。</li>
+<li><strong>分享</strong>：文本足够短（最多 2000 个字符）时显示二维码，并有复制按钮。配置文件（Clash、sing-box、Xray）只能以文本分享。<strong>警告：</strong> 任何拿到链接的人都可以使用该订阅及其流量。</li>
+<li><strong>编辑配置</strong>：编辑原始配置（<code>config.yaml</code>、<code>config.json</code>、<code>wireguard.conf</code> 或 <code>links.txt</code>）。Kova 在保存前用 Mihomo 检查。端口、控制器和 TUN 由 Kova 管理，会覆盖你的值。对于订阅，下一次更新会覆盖你的修改。</li>
+</ul>
+<h3 id="zh-all-profiles-combined-list">所有配置（合并列表）</h3>
+<p>把多个配置的服务器放进一个列表，使用 Kova 自己的分组和规则。勾选要包含的配置（至少要保留一个）。Clash 配置只提供其服务器。如果两台服务器重名，配置名称会加到第二个上。用 <strong>一起使用所有配置</strong> 来选择它。</p>
+<h2 id="zh-connections">连接</h2>
+<p>需要正在运行的连接和 Mihomo。仅 Xray 的配置下，页面会说明实时连接不可用。</p>
+<ul>
+<li><strong>按主机、应用或规则筛选</strong> 在表格中搜索。</li>
+<li><strong>显示</strong>：<strong>全部</strong>、<strong>代理</strong>、<strong>直连</strong>。</li>
+<li><strong>暂停</strong> 和 <strong>继续</strong> 停止和恢复刷新（每秒一次）。</li>
+<li><strong>全部关闭</strong> 关闭所有打开的连接。</li>
+<li>列：<strong>主机</strong>、<strong>应用</strong>、<strong>规则</strong>、<strong>路由</strong>、下载、上传、<strong>总计</strong>、<strong>时间</strong>。列表按当前速度排序。</li>
+<li>每行有：一个按钮 <strong>始终让 {host} 直连</strong> 或 <strong>走代理</strong>，它会在你的规则顶部添加一条规则并关闭该连接；以及一个用于关闭该连接的叉号。</li>
+</ul>
+<h2 id="zh-rules">规则</h2>
+<p>第一条匹配的规则决定流量去向。顺序是：你的规则、种子客户端、预设、局域网（直连），其余流量使用 <strong>Proxy</strong> 组（启用 <strong>仅被封锁的网站走代理</strong> 预设时使用 <strong>DIRECT</strong>）。<strong>全局</strong> 和 <strong>直连</strong> 模式跳过规则。</p>
+<p><strong>应用栏。</strong> 本页以及 <strong>为应用设置路由</strong> 中的修改会先挂起。出现带 <strong>应用</strong> 和 <strong>放弃</strong> 的提示栏。<strong>应用</strong> 一次性应用全部更改。在电脑上以 Mihomo 作为前端内核时，新规则无需重启即可加载到正在运行的内核中，新连接按新规则走。新规则会改走别处的已打开连接会被关闭，直连的也不例外：由最后的兜底规则决定路线的连接（只要规则有任何改动）、所匹配的规则被删除或现在指向别处的连接，以及被现在排在其规则之前的某条规则接管的连接。如果 Kova 无法判断这样的规则是否适用于某个连接（路由数据中的列表，例如广告拦截，或规则集），则关闭该连接，除非该规则把流量发往与该连接现在相同的去向。其他已打开的连接保持不变，例如有自己应用规则的游戏（经过代理提供者（proxy provider）服务器的连接会被关闭）。在 Android 上、使用 Xray 内核时、开启或关闭智能路由时，或无法用这种方式加载规则时，正在运行的连接会重启一次。</p>
+<h3 id="zh-routing-presets">路由预设</h3>
+<p>一组紧凑的卡片，窗口够宽时每行五个预设（窄窗口中每行更少）。收起的卡片只有一行：箭头、标题和末尾的开关。卡片的说明默认隐藏；点它的箭头（或标题）可显示或隐藏，只有该卡片会变高。每张卡片会在本设备上记住是否展开。<strong>种子客户端</strong>、<strong>应用于导入的 Clash 配置</strong>、<strong>智能路由</strong> 和 <strong>同时修正订阅的规则</strong> 也有同样的箭头。即使收起，警告和提示仍显示在对应卡片或行下方。</p>
+<p>开关。<strong>默认值</strong>：首次启动时 Kova 开启 <strong>拦截广告和跟踪器</strong>，并按系统语言开启本地预设：俄语对应 <strong>俄罗斯网站直连</strong>，中文对应 <strong>中国网站直连</strong>，波斯语对应 <strong>伊朗网站直连</strong>。其他语言不开启本地预设。</p>
+<ul>
+<li><strong>仅被封锁的网站走代理</strong>：在俄罗斯被封锁的网站走代理；其余直连。需要俄罗斯路由数据（“设置”→“路由数据”）；在此之前开关处于禁用状态（工具提示说明原因），通往设置的链接在卡片说明里。</li>
+<li><strong>俄罗斯网站直连</strong>：<code>.ru</code>、<code>.xn--p1ai</code>（.rf）、<code>.su</code>、俄罗斯服务和 IP 段不走代理。</li>
+<li><strong>拦截广告和跟踪器</strong>：拒绝 <code>category-ads-all</code> 列表。风险：依赖被拦截跟踪器的网站可能出问题。</li>
+<li><strong>中国网站直连</strong>：<code>geosite:cn</code> 和中国 IP 段直连。</li>
+<li><strong>伊朗网站直连</strong>：<code>.ir</code> 域名和伊朗 IP 段直连。</li>
+</ul>
+<h3 id="zh-torrent-clients-new-in-030-desktop-only">种子客户端（0.3.0 新增，仅电脑）</h3>
+<p>同一网格中的一张较宽卡片（空间够时占两列），仅电脑。在标题行中选择一项：<strong>未设置</strong>（默认）、<strong>走代理</strong>、<strong>直连</strong>、<strong>拦截</strong>（窗口较窄时选项移到标题下方）。它按名称匹配程序（qBittorrent、uTorrent、BitTorrent、Transmission、Deluge、KTorrent、rTorrent、PicoTorrent、Tribler 等）。只对流量经过 Kova 的程序有效：使用 TUN、使用系统代理，或程序指向了 Kova 的端口。警告：对于导入的 Clash 配置，需要开启 <strong>应用于导入的 Clash 配置</strong>；许多服务商禁止 BT 下载，因此选择 <strong>走代理</strong> 可能导致你的账号被封。</p>
+<h3 id="zh-your-rules">你的规则</h3>
+<p>标注为 <strong>优先于预设</strong>。用 <strong>匹配类型</strong>、<strong>值</strong> 和 <strong>发送到</strong> 添加规则，然后按 <strong>添加规则</strong>。新规则排在最上面。</p>
+<p>匹配类型：<strong>域名及子域名</strong>（<code>example.org</code>）、<strong>精确域名</strong>、<strong>域名包含</strong>、<strong>Geosite 列表</strong>（列表名，例如 <code>youtube</code>）、<strong>国家（GeoIP）</strong>（代码，例如 <code>DE</code>）、<strong>IP 段</strong>（CIDR，例如 <code>203.0.113.0/24</code>）和 <strong>应用（进程名）</strong>（<code>steam.exe</code>）。</p>
+<p>目标：<strong>代理（主组）</strong>、<strong>DIRECT</strong>、<strong>REJECT</strong>（拦截）、<strong>{country} 最快</strong>（你的服务器所在的每个国家各有一项），以及配置中的任意分组。</p>
+<p>拖动手柄或用方向键调整顺序；靠上的规则优先。叉号删除规则。</p>
+<ul>
+<li><strong>ChatGPT、Claude、Gemini 和其他 AI 服务经由</strong> 某个国家：一次点击即添加一条针对 <code>category-ai-!cn</code> 的 Geosite 规则，指向所选国家中最快的服务器。该规则不存在时才显示。</li>
+<li><strong>为应用设置路由…</strong>（仅电脑）：列出当前正在使用网络的程序、已设置路由的程序和其他正在运行的程序；<strong>选择程序…</strong> 从磁盘添加一个。每行有 <strong>代理</strong>、<strong>直连</strong> 和 <strong>拦截</strong>，以及用于移除的叉号。这些规则排在所有其他规则之上。使用系统代理时只影响使用它的程序；TUN 覆盖所有程序。在 Windows 上，程序有图标时每行会显示它；图标缓存在数据文件夹的 <code>icons</code> 文件夹中（最多 300 个文件），因此当前没有运行的程序会保留最后一次的图标。</li>
+<li><strong>应用于导入的 Clash 配置</strong>（默认开启）：把你的规则和预设放到导入的 Clash 配置自带规则之前。关闭后，Clash 配置只使用它自己的规则。</li>
+</ul>
+<h3 id="zh-smart-routing-beta">智能路由（测试版）</h3>
+<p>开关，默认关闭。Kova 会发现走常规路线失败的网站，分别直连和经代理检查，然后让每个网站走能用的路线。开启 TUN 时还会学习按 IP 地址连接的应用。学习到的网站保留 30 天。仅在 <strong>规则</strong> 模式下工作。在 TUN 模式下请保持 <strong>嗅探域名</strong> 或 <strong>Fake-IP</strong> 开启，让 Kova 能看到网站名称。使用 Clash 配置时还需要 <strong>应用于导入的 Clash 配置</strong>。</p>
+<ul>
+<li><strong>同时修正订阅的规则</strong>（Clash 配置；默认关闭）：同时修正订阅自带规则发错方向的网站。你自己的规则和预设永远不会被修改。</li>
+<li><strong>拒绝代理的网站改为直连</strong>（默认关闭）：允许 Kova 直连打开这类网站来测试。<strong>风险：</strong> 一旦改为直连，网站会看到你的真实地址。关闭时，Kova 只会把被封锁的网站移到代理。</li>
+<li><strong>建议</strong>：当你有意设置的规则把网站发到打不开的路线上时，Kova 会提供 <strong>添加例外</strong> 或 <strong>忽略</strong>。“规则”标签页上的角标显示待处理建议的数量。</li>
+<li>已学习网站列表：<strong>保留</strong> 把学习到的网站永久变成你的一条规则；叉号忘记它；<strong>全部忘记</strong> 清空列表。</li>
+</ul>
+<h2 id="zh-site-check">网站检测</h2>
+<p>检查经 Kova 和不经 Kova 时网站能否访问。</p>
+<ul>
+<li><strong>添加</strong> 自己的网站（<strong>你的网站</strong>）；<strong>全部检查</strong> 测试所有网站，每次六个。每个网站有刷新按钮，你自己的网站还有叉号。</li>
+<li>内置分组：<strong>基础</strong>、<strong>视频</strong>、<strong>社交</strong>、<strong>通讯</strong>、<strong>AI</strong>、<strong>其他</strong>。</li>
+<li>结果：<strong>可访问</strong>、<strong>Kova 已解锁</strong>、<strong>被封锁</strong>、<strong>地区限制</strong>（网站拒绝访问）、<strong>无法访问</strong>。失败时会说明发生了什么（超时、域名无法解析、连接被重置、安全连接损坏）。</li>
+<li>Kova 未连接时只检查直连访问。开启 TUN 时，“不经 Kova”也会经过 Kova，显示相同结果。</li>
+<li><strong>隐私检查</strong>：使用和不使用 Kova 时你的地址、DNS 查询是否加密、IPv6 泄露，以及是否所有应用都经过 Kova。使用 <code>api.ipify.org</code>。</li>
+<li><strong>测速</strong>：从 Cloudflare 下载测试文件几秒钟，分别经 Kova 和不经 Kova。使用 <code>speed.cloudflare.com</code>。</li>
+</ul>
+<h2 id="zh-logs">日志</h2>
+<ul>
+<li>连接期间来自内核和 Kova 的实时日志行。只显示当前这次运行；列表保留最新的行。</li>
+<li><strong>筛选消息</strong>、<strong>最低级别</strong>（<strong>调试</strong>、<strong>信息</strong>（默认）、<strong>警告</strong>、<strong>错误</strong>）、<strong>暂停</strong>/<strong>继续</strong>、<strong>清除</strong>。</li>
+<li><strong>复制报告</strong>：与 <strong>出了什么问题？</strong> 中相同的支持报告。</li>
+<li>要看调试日志，还需在设置中把 <strong>内核日志级别</strong> 设为 <strong>调试</strong>。</li>
+</ul>
+<h2 id="zh-settings">设置</h2>
+<p>更改立即生效。必要时会重启当前连接。每张卡片都可以折叠。</p>
+<h3 id="zh-network">网络</h3>
+<ul>
+<li><strong>代理端口（HTTP + SOCKS5）</strong>，默认 7890。允许 1024 到 65534。Xray 配置还会使用它的下一个端口，因此 65535 不可用。重新连接。</li>
+<li><strong>以下地址不走系统代理</strong>（仅电脑）：绕过系统代理的地址列表。默认包含 localhost、<code>127.*</code>、私有网段、<code>*.local</code> 和 <code>&lt;local&gt;</code>。</li>
+<li><strong>允许局域网连接</strong>（默认关闭）：把代理共享给其他设备。Kova 显示地址和密码；其他设备以 <code>kova</code> 登录。使用 Xray 内核时，局域网使用代理端口之上的两个端口（HTTP 和 SOCKS5）。<strong>风险：</strong> 网络中任何知道密码的人都可以使用你的连接。</li>
+<li><strong>节点失效时自动切换</strong>（默认开启）：当所选节点不再响应时，切换到可用的最快节点并提示。</li>
+<li><strong>切换到更快的服务器</strong>（0.3.0 新增）：默认 <strong>快 50 ms 以上时</strong>；选项为 <strong>快 10 ms 以上时</strong>、<strong>快 25 ms 以上时</strong>、<strong>快 50 ms 以上时</strong>、<strong>快 100 ms 以上时</strong>、<strong>快 200 ms 以上时</strong>、<strong>从不</strong>。<strong>最快的服务器</strong> 组会保持在当前服务器，除非另一个服务器快出的幅度超过此值。<strong>从不</strong> 会一直保持该服务器，直到它不再响应。值越小越贴近最快；值越大越少切换。</li>
+<li><strong>IPv6</strong>（默认开启）。关闭后，IPv6 流量可能绕过 TUN；隐私检查会对此发出警告。</li>
+<li><strong>嗅探域名</strong>（默认开启）：读取 TLS 和 HTTP 中的主机名，使域名规则对按 IP 建立的连接也生效。</li>
+<li><strong>断网保护</strong>（测试版，仅电脑，默认关闭）：如果连接意外中断，使用系统代理的应用会断网，而不会绕过 Kova，同时 Kova 会重新连接。<strong>断开连接</strong> 即可解除。在仅 TUN 模式下，Kova 只会重新连接。它管不住忽略系统代理的程序。</li>
+<li><strong>断开后保留直连连接</strong>（仅电脑，默认关闭）：断开连接时，直连的连接保持打开，直到它们结束或超过 <strong>时间限制</strong>（1、10（默认）或 60 分钟）。经过服务器或被拦截的连接立即关闭，内核中不再保留任何服务器和分组，系统代理照常还原。新连接直连，并且不会延长等待；开启 TUN 时，隧道保留到等待结束。退出 Kova、电脑睡眠、更改除模式以外的任何内核设置（例如 TUN 或局域网共享）或删除配置会立即结束等待，重新连接时会先停止它。仅当 Mihomo 作为前端内核时有效。</li>
+<li><strong>抗 DPI</strong>（测试版，默认关闭）：把每个连接的开头分成小块发送，让较简单的封锁设备无法识别。需要 Xray 内核。服务器连不上时有帮助；对白名单无效。重新连接。开启期间，每个服务器连接都通过本地 Xray 拨号。</li>
+</ul>
+<h3 id="zh-routing-data">路由数据</h3>
+<p>规则使用的 GeoIP 和 GeoSite 列表的来源。选择 <strong>标准</strong>（MetaCubeX 列表，每周更新，默认）、<strong>俄罗斯</strong>（加入在俄罗斯被封锁的网站，约 90 MB，每 12 小时更新；<strong>仅被封锁的网站走代理</strong> 需要它）或 <strong>自定义</strong>（两个直链，<strong>geoip.dat 地址</strong> 和 <strong>geosite.dat 地址</strong>，然后 <strong>下载并使用</strong>；Kova 会检查文件能否读取，但无法验证是谁发布的）。<strong>立即更新</strong> 刷新。如果新选择的来源无法下载，它仍保持选中，Kova 会显示错误并稍后重试，连接继续使用现有的数据。如果某项修改需要路由数据中没有的列表（开启某个预设、添加 GeoSite 或 GeoIP 规则，或选择缺少某个正在使用的列表的来源），该修改会被拒绝，什么都不会改变。如果来源的新数据缺少正在使用的列表，Kova 会保留之前的数据。卡片显示已安装的内容、校验和是否已验证，以及你的预设所需但缺失的列表。使用 <code>github.com</code>。</p>
+<h3 id="zh-cores">内核</h3>
+<p>显示 <strong>Mihomo</strong>、<strong>Xray</strong> 和 <strong>Shoes</strong> 及其已安装版本。<strong>检查更新</strong>（电脑）查找更新版本；<strong>安装</strong> 或 <strong>更新到 {version}</strong> 在 SHA-256 校验后安装。Shoes 在 Linux 和 macOS 上运行 NaiveProxy 服务器，当配置需要时安装。在 Android 上内核随应用提供。</p>
+<h3 id="zh-updates">更新</h3>
+<ul>
+<li><strong>启动时检查更新</strong>（默认开启）。发布版本是签名的；Kova 只安装用它的密钥签名的更新。</li>
+<li><strong>获取测试版</strong>（仅在测试版构建中默认开启）：更新到测试版和稳定版中较新的那个。</li>
+<li><strong>立即检查</strong>，然后 <strong>安装并重启</strong>（Windows 会要求管理员批准）或 <strong>下载更新</strong>（Android 会要求确认）。</li>
+</ul>
+<h3 id="zh-app">应用</h3>
+<ul>
+<li><strong>登录时启动</strong>（仅电脑，默认关闭）。</li>
+<li><strong>启动到托盘</strong>（仅电脑，默认关闭）。</li>
+<li><strong>启动时连接</strong>（默认关闭）。</li>
+<li><strong>备份</strong>：<strong>保存…</strong> 和 <strong>恢复…</strong>。见下文“备份和恢复”。</li>
+<li><strong>主题</strong>：<strong>跟随系统</strong>、<strong>深色</strong>（默认）、<strong>浅色</strong>、<strong>OLED 纯黑</strong>、<strong>暗淡</strong>、<strong>暖纸</strong>、<strong>高对比度</strong>、<strong>夜空</strong>、<strong>Nord</strong>、<strong>Catppuccin</strong>、<strong>Dracula</strong>、<strong>Gruvbox</strong>、<strong>Solarized</strong>。</li>
+<li><strong>布局</strong>：预设和 <strong>编辑布局</strong>（见“仪表盘”）。</li>
+<li><strong>语言</strong>：<strong>跟随系统</strong>（默认）、English、Русский、فارسی、中文。</li>
+<li><strong>内核日志级别</strong>（默认 <strong>信息</strong>）：<strong>调试</strong>、<strong>信息</strong>、<strong>警告</strong>、<strong>错误</strong>、<strong>静默</strong>。</li>
+<li><strong>数据文件夹</strong>（仅电脑）：<strong>打开</strong> 显示 Kova 保存文件的位置。</li>
+<li><strong>退出 Kova</strong>（仅电脑）：断开连接并恢复你的系统代理。</li>
+</ul>
+<h3 id="zh-servers">服务器</h3>
+<ul>
+<li><strong>延迟测试地址</strong>：默认 <code>https://www.gstatic.com/generate_204</code>。必须以 <code>http://</code> 或 <code>https://</code> 开头。用于延迟测试和自动组；如果该地址被封锁，请更换。按规则修改的方式应用（见 <strong>应用栏</strong>）。</li>
+<li><strong>隐藏这些国家的服务器</strong>：国家代码从服务器名称中读取。隐藏的服务器不会出现在列表和分组中。</li>
+<li><strong>隐藏协议</strong>：排除某个协议的所有服务器，例如隐藏除 VLESS 以外的全部。</li>
+</ul>
+<h3 id="zh-vpn-android-only">VPN（仅 Android）</h3>
+<ul>
+<li><strong>走 VPN 的应用</strong>：<strong>所有应用</strong>（默认）、<strong>仅选中的</strong> 或 <strong>除选中外</strong>，带搜索、<strong>系统应用</strong>、<strong>复制列表</strong> 和 <strong>粘贴列表</strong>（包名）。保存后会重新连接。</li>
+<li><strong>移动数据下的服务器</strong>：Kova 在移动数据下使用、在 Wi-Fi 下不用的服务器。默认 <strong>与 Wi-Fi 相同</strong>。适用于只放行白名单网站的网络。</li>
+<li><strong>始终开启的 VPN 和断网保护</strong>：打开 Android 的 VPN 设置。开启“始终开启的 VPN”和 <strong>屏蔽未使用 VPN 的连接</strong>，让应用在 Kova 未连接时保持断网。</li>
+<li><strong>全屏</strong>（电视上没有）、<strong>后台运行</strong>（电池优化豁免）、<strong>自启动</strong>（在部分厂商的手机上显示）和 <strong>快捷设置图块</strong>（使用说明）。</li>
+</ul>
+<h3 id="zh-tun-mode-desktop-only">TUN 模式（仅电脑）</h3>
+<p>开关用于开启 TUN。<strong>重新连接。</strong></p>
+<ul>
+<li><strong>网络栈</strong>：<strong>混合</strong>（默认）、<strong>系统</strong>、<strong>gVisor</strong>。</li>
+<li><strong>自动设置路由</strong>（默认开启）。</li>
+<li><strong>严格路由</strong>（默认开启）：防止 DNS 和流量绕过隧道泄露。</li>
+<li><strong>Kova 服务</strong>（Windows）：显示它是否在运行及其版本，或者它会在 TUN 模式需要时启动。<strong>安装</strong> 安装它（需要一次管理员批准）。当它来自另一个版本构建的 Kova，或没有运行而 Kova 无法启动它时，<strong>修复或更新</strong> 重新安装。<strong>移除</strong> 卸载它。</li>
+<li>Linux：<strong>授予权限</strong> 一次性给 Kova 的 Mihomo 副本授予网络权限（会要求输入密码）。Mihomo 更新后用 <strong>重新授予</strong>。</li>
+<li>macOS：TUN 需要用 <code>sudo</code> 启动 Kova。系统代理不需要。</li>
+</ul>
+<h3 id="zh-dns">DNS</h3>
+<ul>
+<li><strong>Fake-IP</strong>（默认开启）：最快。如果应用需要真实的 IP 解析结果，请关闭。</li>
+<li><strong>代理流量的 DNS</strong>：默认 <code>https://1.1.1.1/dns-query</code>、<code>https://dns.google/dns-query</code>。用逗号分隔；加密（https）解析器让你的网络读不到查询内容。</li>
+<li><strong>直连流量和服务器地址的 DNS</strong>：默认 <code>https://common.dot.dns.yandex.net/dns-query</code>、<code>77.88.8.8</code>。</li>
+<li><strong>Clash 配置也使用这些设置</strong>（默认关闭）：否则保留 Clash 配置自带的 DNS 部分。</li>
+</ul>
+<h3 id="zh-look">外观</h3>
+<p>叠加在主题之上。更改立即显示。</p>
+<ul>
+<li><strong>导入</strong> 和 <strong>导出</strong> <code>.kovatheme</code> 文件（颜色、外观、布局、图片、自定义 CSS；从不包含配置或设置）。<strong>重置外观</strong> 清除这里的全部内容并删除保存的图片。</li>
+<li><strong>颜色</strong>：<strong>强调色</strong>、<strong>背景</strong>、<strong>卡片</strong>、<strong>文字</strong>。选择或输入像 <code>#1e90ff</code> 这样的代码。如果文字颜色在卡片上看不清，Kova 会改用黑色或白色。</li>
+<li><strong>字体</strong>：Onest（默认）、<strong>系统字体</strong>、Vazirmatn、JetBrains Mono、Pixelify Sans。</li>
+<li><strong>密度</strong>：<strong>宽松</strong> 或 <strong>紧凑</strong>。</li>
+<li><strong>国家显示为</strong>：<strong>代码</strong> 或 <strong>旗帜</strong>。</li>
+<li><strong>大小</strong>、<strong>圆角</strong>、<strong>卡片透明度</strong> 滑块。</li>
+<li><strong>图片</strong>：选择位置（<strong>所有标签页的背景</strong>、<strong>侧边栏</strong>（电脑）、<strong>连接卡片</strong>，或某个标签页背景），然后 <strong>选择图片</strong>。支持 PNG、JPG、WebP 或动态 GIF，最大 10 MB；Kova 保存自己的副本。<strong>适应</strong>（<strong>填充</strong>、<strong>完整显示</strong>、<strong>平铺</strong>）、<strong>位置</strong>、<strong>淡化</strong>、<strong>模糊</strong>（仅背景）。<strong>保存模板</strong>（电脑）保存一张参考图。</li>
+<li><strong>自定义 CSS</strong>（高级）：按 <strong>应用</strong> 后，提示条会询问是否 <strong>保留</strong>，否则 15 秒后撤销。在电脑上按 Ctrl+Shift+K 可关闭它，直到 Kova 重启。</li>
+<li><strong>卡片边框</strong>（默认开启）。</li>
+</ul>
+<h3 id="zh-support-kova">支持 Kova</h3>
+<p>捐赠对话框和致谢。自愿。</p>
+<h3 id="zh-what-kova-connects-to">Kova 会连接哪些地方</h3>
+<p>列出 Kova 使用的所有外部地址。见下面的隐私部分。</p>
+<h2 id="zh-tray-desktop">托盘（电脑）</h2>
+<p>左键点击托盘图标打开窗口。菜单有 <strong>连接</strong> 或 <strong>断开连接</strong>、<strong>服务器</strong>（主组中的服务器，最多 40 个）、<strong>配置</strong>（最多 40 个）、<strong>路由模式</strong>（<strong>规则</strong>、<strong>全局</strong>、<strong>直连</strong>）、<strong>系统代理</strong>、<strong>TUN 模式</strong>、<strong>打开 Kova</strong> 和 <strong>退出 Kova</strong>。工具提示说明 Kova 是否已连接。用 <code>--minimized</code> 启动 Kova，或开启 <strong>启动到托盘</strong>，窗口会保持隐藏。断开后仍保留直连时，菜单中还有带数量的 <strong>立即断开</strong>。</p>
+<h2 id="zh-the-kova-service-windows">Kova 服务（Windows）</h2>
+<p>一个小型 Windows 服务（<code>KovaService</code>），以 TUN 所需的权限启动 Mihomo，因此 Kova 本身从不以管理员身份运行。它只在需要时运行：Kova 为 TUN 连接启动它；五分钟没有连接（为直连保留的核心也算作连接）且无事可做后，它会自行停止。安装时允许已登录的用户启动它，仅此而已；如果 Windows 拒绝这样设置，该服务改为随 Windows 启动，Kova 会告知。它只运行自己那份 Mihomo，当启动它的应用退出时停止它，并且只接受 Kova 需要的指令。安装、<strong>修复或更新</strong> 和 <strong>移除</strong> 在“设置”→“TUN 模式”中。Windows 安装程序会注册它。详情：<a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md#tun-mode-and-the-kova-service">how-it-works.md</a>。</p>
+<h2 id="zh-kill-switch-anti-dpi-smart-routing">断网保护、抗 DPI、智能路由</h2>
+<p>三项都是测试版，默认关闭。见上文“设置”→“网络”以及“规则”→“智能路由”。</p>
+<h2 id="zh-backup-and-restore">备份和恢复</h2>
+<p>“设置”→“应用”→ <strong>备份</strong>。<strong>保存…</strong> 写出一个包含所有配置和设置的 <code>.json</code> 文件。该文件包含你的订阅：任何拿到它的人都能使用它们。可选密码（需输入两次）会加密它。<strong>恢复…</strong> 打开文件，需要时询问密码，显示其中的配置和创建它的 Kova 版本，并提供 <strong>同时恢复设置：主题、规则、DNS 等</strong>。已存在的配置会跳过。来自更新版本 Kova 的备份会被拒绝。</p>
+<h2 id="zh-languages-themes-pictures">语言、主题、图片</h2>
+<p>四种语言：英语、俄语、波斯语（从右到左）和中文。十二个主题外加 <strong>跟随系统</strong>。图片和颜色在“设置”→“外观”中。主题文件可以包含它们全部。</p>
+<h2 id="zh-what-kova-connects-to-1">Kova 会连接哪些地方</h2>
+<p>除了你的服务器之外：</p>
+<div class="table-scroll"><table>
+<thead><tr><th>地址</th><th>用途</th></tr></thead>
+<tbody>
+<tr><td><code>github.com</code></td><td>Kova 更新、内核、路由数据</td></tr>
+<tr><td>你的订阅地址</td><td>更新配置。Kova 发送为本次安装生成的随机设备 ID（不是硬件 ID）；服务商用它统计设备数</td></tr>
+<tr><td><code>www.gstatic.com</code>（或你的 <strong>延迟测试地址</strong>）</td><td>经你的服务器进行延迟测试和健康检查</td></tr>
+<tr><td><code>ipwho.is</code>、<code>ipinfo.io</code></td><td><strong>出口</strong> 卡片</td></tr>
+<tr><td><code>ya.ru</code></td><td><strong>出了什么问题？</strong></td></tr>
+<tr><td><code>api.ipify.org</code></td><td><strong>隐私检查</strong></td></tr>
+<tr><td><code>speed.cloudflare.com</code></td><td><strong>测速</strong></td></tr>
+<tr><td><strong>网站检测</strong> 中的网站</td><td>仅在你运行时</td></tr>
+</tbody>
+</table></div>
+<p>无账户、无广告、无遥测。</p>
+</main>
+</div>
+
+<footer>
+  <div class="wrap"><a href="./">Kova</a> · <a href="guide.html" data-en="Guide" data-ru="Руководство" data-fa="راهنما" data-zh="指南">Guide</a> · <a href="faq.html" data-page="faq.html" data-en="FAQ" data-ru="Вопросы и ответы" data-fa="پرسش‌های متداول" data-zh="常见问题">FAQ</a> · <a href="reference.html" data-page="reference.html" data-en="Options reference" data-ru="Справочник параметров" data-fa="مرجع گزینه‌ها" data-zh="选项参考">Options reference</a> · <a href="https://github.com/scarletjess77/kova">GitHub</a></div>
+</footer>
+
+<script>
+  const TITLES = {"en":"Kova options reference","ru":"Kova: справочник параметров","fa":"مرجع گزینه‌های Kova","zh":"Kova 选项参考"};
+  const LANGS = ['en', 'ru', 'fa', 'zh'];
+  let lang = 'en';
+  function jump() {
+    let hash = location.hash.slice(1);
+    try { hash = decodeURIComponent(hash); } catch (e) { /* not encoded */ }
+    if (!hash) return;
+    const name = hash.replace(/^(ru|fa|zh)-/, '');
+    const el = document.getElementById(lang === 'en' ? name : lang + '-' + name) || document.getElementById(hash);
+    if (el) el.scrollIntoView();
+  }
+  function setLang(next, remember) {
+    lang = next;
+    document.documentElement.lang = next;
+    document.documentElement.dir = next === 'fa' ? 'rtl' : 'ltr';
+    for (const el of document.querySelectorAll('[data-l]')) el.hidden = el.dataset.l !== next;
+    for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === next));
+    for (const el of document.querySelectorAll('[data-en]')) el.textContent = el.dataset[next];
+    for (const a of document.querySelectorAll('[data-page]')) a.setAttribute('href', a.dataset.page + '?lang=' + next);
+    document.title = TITLES[next];
+    // Same key as the main page and the guide.
+    if (remember) { try { localStorage.setItem('kova-lang', next); } catch (e) { /* private window */ } }
+  }
+  for (const b of document.querySelectorAll('[data-lang]')) {
+    b.addEventListener('click', () => {
+      setLang(b.dataset.lang, true);
+      const url = new URL(location.href);
+      if (url.searchParams.has('lang')) {
+        url.searchParams.set('lang', b.dataset.lang);
+        history.replaceState(null, '', url);
+      }
+      jump();
+    });
+  }
+  for (const a of document.querySelectorAll('a[href^="#"]')) {
+    a.addEventListener('click', (e) => {
+      if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      history.pushState(null, '', a.getAttribute('href'));
+      jump();
+    });
+  }
+  addEventListener('hashchange', jump);
+  addEventListener('popstate', jump);
+  let saved = null;
+  try { saved = localStorage.getItem('kova-lang'); } catch (e) { /* storage blocked */ }
+  const asked = (new URLSearchParams(location.search).get('lang') || '').toLowerCase();
+  const browser = (navigator.language || '').toLowerCase();
+  setLang([asked, saved].find((l) => LANGS.includes(l)) || LANGS.find((l) => browser.startsWith(l)) || 'en', false);
+  jump();
+  addEventListener('load', jump);
+</script>
+</body>
+</html>

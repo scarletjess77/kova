@@ -38,6 +38,7 @@ Button at the top right (an icon on a phone). It checks the connection step by s
 
 - The big power button connects and disconnects. It is disabled until a profile exists.
 - **Status** shows **Disconnected**, **Connecting...**, **Switching...**, **Protected** or **Proxy only**. **Proxy only** means Kova runs but nothing captures your apps (no System proxy and no TUN). Apps then use Kova only if you point them at the proxy port by hand.
+- After a disconnect with **Keep direct connections alive after disconnecting** on, the card shows **Disconnecting** with the number of direct connections still open. **Disconnect now** stops everything at once; the power button connects again.
 - The route line shows the chain of groups ending at the server in use, with its protocol and transport.
 - Chips show the core in use (**Mihomo**, **Xray** or "Mihomo + Xray bridge"), **Anti-DPI** when it is active, and how long you have been connected.
 - Warnings appear as chips: a core warning, "Apps aren't routed yet", and "n nodes skipped" when servers in the profile could not be used.
@@ -86,7 +87,7 @@ Hidden in the **Standard** layout on desktop and phone; shown in **Everything**.
 - **Routing mode**, default **Rule**:
   - **Rule**: your rules, presets and the profile's rules decide for each site.
   - **Global**: everything goes through the proxy; rules are skipped.
-  - **Direct**: everything goes direct; rules are skipped, no server is used.
+  - **Direct**: everything goes direct; rules are skipped, no server is used. Switching to it ends only the connections that go through a server; direct ones stay open (on Android a mode change restarts the core and ends every connection). Switching to **Rule** or **Global** ends every open connection.
   - Reconnect.
 - **Core** (needs a profile): **Automatic**, **Mihomo** or **Xray**. Same as **Run on core** in Profiles. It changes the core of the active profile. On Android **Xray** is not offered unless the profile already uses it, because the VPN needs Mihomo in front.
 
@@ -119,7 +120,7 @@ Lists the groups and servers of the active profile.
   - **Which cores run it** (default on): shows Mihomo and Xray dots and "via Xray bridge" when the server is bridged.
   - **Server address** (new in 0.3.0, default off): shows `host:port` on each server.
 - **Test latency**: tests every server of the selected group, through each server, using the **Latency test address** from Settings, Servers.
-- **Groups** on the left (or the top on a narrow screen). Each shows its type chip and the server it ends on.
+- **Groups** on the left (or the top on a narrow screen). Each shows its type chip and the server it ends on. Choosing another server ends only the connections that go through that group; connections that go direct stay open (with the Xray core a switch restarts it and ends every connection).
   - **select**: you choose the member. Click a server to pin it.
   - **url-test** (shown as **Fastest server**): re-tests every few minutes and moves to the fastest member. See **Switch to a faster server**.
   - **fallback** (**Failover**): uses the first member that passes health checks.
@@ -161,7 +162,7 @@ A subscription must be at most 20 MB. When it comes from a link, Kova takes the 
 - **Name**.
 - **Subscription URL** (subscriptions only).
 - **Run on core** (default **Automatic**): **Automatic** runs Mihomo and bridges nodes only Xray supports (such as XHTTP) through a local Xray. **Mihomo only** and **Xray only** pin it. Xray only has no live connections list and no TUN. On Android **Xray only** is hidden unless already set.
-- **Auto-update** (subscriptions; default 12 hours, or the provider's value): **Off**, every 1, 3, 6, 12 or 24 hours, every 2 days, every 3 days.
+- **Auto-update** (subscriptions; default 12 hours, or the provider's value): **Off**, every 1, 3, 6, 12 or 24 hours, every 2 days, every 3 days. An update changes a running connection only when something the connection uses has changed: servers, rules, groups, other settings in the config, or a provider's server list. Changes to servers, rules and groups are loaded into the running core: connections through a server that was removed or changed are closed, as are those through a group that was removed or may now choose otherwise, direct ones too (Mihomo also closes those through any proxy provider's servers), and when the rules changed, so are the open connections, direct ones too, that the new rules would route otherwise (see Rules, Apply bar). The other connections stay open. The connection restarts, ending every open connection, when other settings in the config changed, when a server run by the Xray or Shoes helper changed, on Android, with the Xray core in front, or when loading fails. With TUN on a computer, or with more than 64 proxy providers, Kova cannot compare the providers' server lists, so every update of a profile that uses proxy providers reconnects. **Update now** and **Update all** work the same way. After a failed update, automatic updating waits 15 minutes, then twice as long after each further failure, up to 6 hours or the update interval if that is shorter. Pressing **Connect** or editing the profile starts the wait over.
 - **Update through the proxy** (subscriptions; default on): fetches the subscription through Kova when Kova is connected. It helps when the provider's site is blocked. Used only while connected. If one way fails, Kova tries the other.
 - **User-Agent** (subscriptions; default empty, meaning `clash.meta`): providers pick the output format from it. The default asks for a Clash/Mihomo config. An Xray app's name such as `v2rayNG/1.10.0` often returns Xray JSON. The list suggests `v2rayNG/1.10.0`, `Happ/3.0.0`, `sing-box/1.12.0` and `clash.meta`.
 - **Extra headers** (subscriptions): one `Name: value` per line, sent with every update. Only if the provider asks. Values can be access keys; they are stored sealed.
@@ -190,7 +191,7 @@ Needs a running connection and Mihomo. With an Xray-only profile the page says l
 
 The first matching rule decides where traffic goes. The order is: your rules, torrent clients, presets, the local network (direct), then everything else uses the **Proxy** group (or **DIRECT** with the **Only blocked sites through the proxy** preset). **Global** and **Direct** modes skip rules.
 
-**Apply bar.** Edits on this page and in **Route an app** wait. A bar appears with **Apply** and **Discard**. **Apply** applies everything at once and restarts a running connection once.
+**Apply bar.** Edits on this page and in **Route an app** wait. A bar appears with **Apply** and **Discard**. **Apply** applies everything at once. With Mihomo in front on a computer, the new rules are loaded into the running core without a restart, and new connections follow them. Open connections that the new rules would route otherwise are closed, direct ones too: those the final catch-all rule decided (whenever any rule changes), those whose rule was removed or now sends them elsewhere, and those that a rule now placed before theirs takes. Where Kova cannot tell whether such a rule covers a connection (a routing data list such as the ad block, a rule set), it closes the connection, unless that rule sends traffic the same way the connection already goes. The other open connections stay, for example a game that has its own app rule (connections through a proxy provider's servers are closed). On Android, with the Xray core, when smart routing turns on or off, or when the rules cannot be loaded this way, a running connection restarts once.
 
 ### Routing presets
 
@@ -263,11 +264,12 @@ Changes apply right away. A running connection restarts when needed. Each card c
 - **IPv6** (default on). With it off, IPv6 traffic can go around TUN; the privacy check warns about that.
 - **Sniff domains** (default on): reads TLS and HTTP hostnames so domain rules also work for connections made by IP.
 - **Kill switch** (beta, desktop only, default off): if the connection drops on its own, apps that use the system proxy go offline instead of around Kova, and Kova reconnects. **Disconnect** lifts it. In TUN-only mode Kova just reconnects. It does not hold programs that ignore the system proxy.
+- **Keep direct connections alive after disconnecting** (desktop only, default off): when you disconnect, connections that go direct stay open until they end or the **Time limit** passes (**1 minute**, **10 minutes** (default) or **60 minutes**). Everything that goes through a server, or is blocked, closes at once, the core is left with no servers or groups, and the system proxy is released as usual. New connections go direct and don't extend the wait; with TUN on, the tunnel stays until the wait ends. Quitting Kova, the computer sleeping, changing any core setting other than the mode (TUN or LAN sharing, for one) or removing a profile ends the wait at once, and connecting stops it first. Works only with Mihomo as the core in front.
 - **Anti-DPI** (beta, default off): sends the start of each connection in small pieces so simpler blocking equipment can't recognise it. Needs the Xray core. Helps when servers stop connecting; does not help against whitelists. Reconnect. Every server connection is dialled through a local Xray while it is on.
 
 ### Routing data
 
-Source of the GeoIP and GeoSite lists that rules use. Choose **Standard** (MetaCubeX lists, updated weekly, default), **Russia** (adds sites blocked in Russia, about 90 MB, updated every 12 hours; needed for **Only blocked sites through the proxy**) or **Custom** (two direct links, **geoip.dat address** and **geosite.dat address**, then **Download and use**; Kova checks the files can be read but cannot verify who published them). **Update now** refreshes. The card shows what is installed, whether the checksum was verified and any list your presets need that is missing. Uses `github.com`.
+Source of the GeoIP and GeoSite lists that rules use. Choose **Standard** (MetaCubeX lists, updated weekly, default), **Russia** (adds sites blocked in Russia, about 90 MB, updated every 12 hours; needed for **Only blocked sites through the proxy**) or **Custom** (two direct links, **geoip.dat address** and **geosite.dat address**, then **Download and use**; Kova checks the files can be read but cannot verify who published them). **Update now** refreshes. If a newly chosen source cannot be downloaded, it stays selected, Kova shows the error and tries again later, and the connection keeps using the data it has. A change that needs a list the routing data does not have (turning on a preset, adding a GeoSite or GeoIP rule, or choosing a source without a list in use) is refused and nothing changes. If newer data from a source lacks a list in use, Kova keeps the data from before. The card shows what is installed, whether the checksum was verified and any list your presets need that is missing. Uses `github.com`.
 
 ### Cores
 
@@ -294,7 +296,7 @@ Shows **Mihomo**, **Xray** and **Shoes** with their installed versions. **Check 
 
 ### Servers
 
-- **Latency test address**: default `https://www.gstatic.com/generate_204`. Must start with `http://` or `https://`. Used by latency tests and automatic groups; change it if that address is blocked. Reconnect.
+- **Latency test address**: default `https://www.gstatic.com/generate_204`. Must start with `http://` or `https://`. Used by latency tests and automatic groups; change it if that address is blocked. Applied like a rule change (see **Apply bar**).
 - **Hide servers in**: country codes read from server names. Hidden servers are left out of the list and of the groups.
 - **Hide protocols**: leave out all servers of a protocol, for example hide everything but VLESS.
 
@@ -312,7 +314,7 @@ The switch turns TUN on. **Reconnect.**
 - **Network stack**: **Mixed** (default), **System**, **gVisor**.
 - **Set up routes automatically** (default on).
 - **Strict route** (default on): stops DNS and traffic from leaking around the tunnel.
-- **Kova service** (Windows): shows whether it is running and its version. **Install** installs it (administrator approval once). **Repair or update** re-installs it when it is not running or comes from another Kova build. **Remove** uninstalls it.
+- **Kova service** (Windows): shows whether it is running and its version, or that it starts when TUN mode needs it. **Install** installs it (administrator approval once). **Repair or update** re-installs it when it comes from another Kova build, or when it is not running and Kova can’t start it. **Remove** uninstalls it.
 - Linux: **Give rights** grants network rights to Kova's copy of Mihomo once (asks for your password). **Give again** after a Mihomo update.
 - macOS: TUN needs Kova started with `sudo`. The system proxy works without it.
 
@@ -347,11 +349,11 @@ Lists every outside address Kova uses. See Privacy below.
 
 ## Tray (desktop)
 
-Left-click the tray icon to open the window. The menu has **Connect** or **Disconnect**, **Server** (the servers of the main group, up to 40), **Profile** (up to 40), **Routing mode** (**Rule**, **Global**, **Direct**), **System proxy**, **TUN mode**, **Open Kova** and **Quit Kova**. The tooltip says whether Kova is connected. Starting Kova with `--minimized` or turning on **Start in the tray** keeps the window hidden.
+Left-click the tray icon to open the window. The menu has **Connect** or **Disconnect**, **Server** (the servers of the main group, up to 40), **Profile** (up to 40), **Routing mode** (**Rule**, **Global**, **Direct**), **System proxy**, **TUN mode**, **Open Kova** and **Quit Kova**. The tooltip says whether Kova is connected. Starting Kova with `--minimized` or turning on **Start in the tray** keeps the window hidden. While direct connections are kept after a disconnect, the menu also has **Disconnect now** with their number.
 
 ## The Kova service (Windows)
 
-A small Windows service (`KovaService`, started automatically with Windows) that starts Mihomo with the rights TUN needs, so Kova itself never runs as administrator. It runs only its own copy of Mihomo, stops it when the app that started it exits, and accepts only what Kova needs from it. Install, **Repair or update** and **Remove** are in Settings, TUN mode. The Windows installer registers it. Details: [how-it-works.md](how-it-works.md#tun-mode-and-the-kova-service).
+A small Windows service (`KovaService`) that starts Mihomo with the rights TUN needs, so Kova itself never runs as administrator. It runs only when needed: Kova starts it for a TUN connection, and it stops itself after five minutes with no connection (a core kept for direct connections counts as one) and nothing to do. Installing lets signed-in users start it, and nothing else; if Windows refuses that, the service starts with Windows instead and Kova says so. It runs only its own copy of Mihomo, stops it when the app that started it exits, and accepts only what Kova needs from it. Install, **Repair or update** and **Remove** are in Settings, TUN mode. The Windows installer registers it. Details: [how-it-works.md](how-it-works.md#tun-mode-and-the-kova-service).
 
 ## Kill switch, Anti-DPI, smart routing
 
