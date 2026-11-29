@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kova_core::CoreKind;
-use kova_core::options::{PROXY, Rule, RuleKind};
+use kova_core::options::{Mode, PROXY, Preset, Rule, RuleKind, TorrentRoute};
 use kova_engine::{Engine, cores};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1260,4 +1260,460 @@ async fn combined_profiles_and_protocol_filter() {
     let _ = b;
     engine.stop().await.unwrap();
     let _ = server.kill().await;
+}
+
+/// A SOCKS5 server without a login: stands in for a remote server.
+async fn socks_server() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                s.read_exact(&mut head).await.ok()?;
+                let mut methods = vec![0u8; head[1] as usize];
+                s.read_exact(&mut methods).await.ok()?;
+                s.write_all(&[5, 0]).await.ok()?;
+                let mut request = [0u8; 4];
+                s.read_exact(&mut request).await.ok()?;
+                let host = match request[3] {
+                    1 => {
+                        let mut ip = [0u8; 4];
+                        s.read_exact(&mut ip).await.ok()?;
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    }
+                    3 => {
+                        let mut len = [0u8; 1];
+                        s.read_exact(&mut len).await.ok()?;
+                        let mut name = vec![0u8; len[0] as usize];
+                        s.read_exact(&mut name).await.ok()?;
+                        String::from_utf8(name).ok()?
+                    }
+                    _ => return None,
+                };
+                let mut target_port = [0u8; 2];
+                s.read_exact(&mut target_port).await.ok()?;
+                // `localhost` may mean ::1 here; the test targets listen on IPv4.
+                let host = if host == "localhost" { "127.0.0.1".to_string() } else { host };
+                let mut out = tokio::net::TcpStream::connect((host.as_str(), u16::from_be_bytes(target_port))).await.ok()?;
+                s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
+                tokio::io::copy_bidirectional(&mut s, &mut out).await.ok()
+            });
+        }
+    });
+    port
+}
+
+/// Sends back whatever it gets, for as long as the connection lasts.
+async fn echo_server() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        }
+    });
+    port
+}
+
+type Pages = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<&'static str, String>>>;
+
+/// A subscription's server, whose pages the test changes.
+async fn pages_server() -> (String, Pages) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    let pages = Pages::default();
+    let served = pages.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut buf = vec![0; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            // Through Kova's proxy the request line may carry the whole address.
+            let target = request.split_whitespace().nth(1).unwrap_or_default();
+            let path = target.strip_prefix("http://").and_then(|t| t.find('/').map(|i| &t[i..])).unwrap_or(target);
+            let body = served.lock().unwrap().get(path).cloned().unwrap_or_default();
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        }
+    });
+    (base, pages)
+}
+
+/// An open connection to `host:port` through the proxy port.
+async fn tunnel(proxy: u16, host: &str, port: u16) -> tokio::net::TcpStream {
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", proxy)).await.unwrap();
+    s.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        if s.read(&mut byte).await.unwrap_or(0) == 0 {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    s
+}
+
+/// Whether the connection still carries data both ways.
+async fn alive(s: &mut tokio::net::TcpStream) -> bool {
+    let ping = async {
+        s.write_all(b"ping").await.ok()?;
+        let mut back = [0u8; 4];
+        s.read_exact(&mut back).await.ok()?;
+        Some(&back == b"ping")
+    };
+    tokio::time::timeout(Duration::from_secs(3), ping).await.ok().flatten() == Some(true)
+}
+
+/// Whether `events` say a change was applied without reconnecting since the last look.
+fn applied_live(events: &mut tokio::sync::broadcast::Receiver<kova_engine::Event>) -> bool {
+    let mut applied = false;
+    loop {
+        match events.try_recv() {
+            Ok(kova_engine::Event::Log { source, message, .. }) => {
+                if source == "kova" {
+                    eprintln!("kova: {message}");
+                }
+                applied |= message == "the change was applied without reconnecting";
+            }
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty | tokio::sync::broadcast::error::TryRecvError::Closed) => return applied,
+            _ => {}
+        }
+    }
+}
+
+/// Rule changes and subscription updates reach a running Mihomo without a restart: new
+/// connections follow the new rules, and open ones stay unless their route is gone. Closed
+/// are those through a server that went away or changed and, when the rules changed, those
+/// the catch-all routed and those whose rule is gone or now comes after one that takes
+/// them. Mihomo itself closes those through a proxy provider's servers whenever it loads a
+/// config.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs real processes"]
+async fn rules_and_servers_change_without_a_restart() {
+    let cores_cache = cache_dir();
+    if cores::installed_version(&cores_cache, CoreKind::Mihomo).is_none() || !cores_cache.join("geosite.dat").exists() {
+        ensure_cores().await;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    for file in [cores::binary_name(CoreKind::Mihomo), "geoip.dat", "geosite.dat"] {
+        std::fs::copy(cores_cache.join(file), engine.paths.cores_dir().join(file)).unwrap();
+    }
+    let mut events = engine.subscribe();
+
+    let (first, second) = (socks_server().await, socks_server().await);
+    // Connections to `echo` as 127.0.0.1 go direct, as localhost through the profile's own
+    // server; those to `provided_echo` through a server of its proxy provider; those to
+    // `game` go direct by a rule of their own.
+    let (echo, provided_echo, game) = (echo_server().await, echo_server().await, echo_server().await);
+    let (base, pages) = pages_server().await;
+    let server = |name: &str, port: u16| format!("  - {{name: {name}, type: socks5, server: 127.0.0.1, port: {port}}}\n");
+    let config = |own: &str, rules: &str| {
+        format!("proxies:\n{own}proxy-providers:\n  Mine: {{type: http, url: '{base}/p', interval: 3600}}\nproxy-groups:\n  - {{name: Proxy, type: select, proxies: [I1, DIRECT]}}\n  - {{name: ViaProvider, type: select, use: [Mine]}}\n  - {{name: Other, type: select, proxies: [DIRECT, REJECT]}}\nrules:\n{rules}  - DOMAIN,localhost,Proxy\n  - DST-PORT,{game},DIRECT\n  - DST-PORT,{provided_echo},ViaProvider\n  - MATCH,DIRECT\n")
+    };
+    let set = |path: &'static str, body: String| {
+        pages.lock().unwrap().insert(path, body);
+    };
+    set("/sub", config(&server("I1", first), ""));
+    set("/p", format!("proxies:\n{}{}", server("S1", first), server("S2", second)));
+
+    let mut s = engine.settings();
+    s.system_proxy = false;
+    s.core.mixed_port = free_port();
+    s.core.presets.clear();
+    engine.update_settings(s.clone()).await.unwrap();
+    let profile = engine.add_profile(&format!("{base}/sub"), Some("live".into())).await.unwrap();
+    engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
+    engine.select("Other", "REJECT").await.unwrap();
+    let port = s.core.mixed_port;
+
+    let mut direct = tunnel(port, "127.0.0.1", echo).await;
+    let mut own = tunnel(port, "localhost", echo).await;
+    let mut provided = tunnel(port, "127.0.0.1", provided_echo).await;
+    let mut ruled = tunnel(port, "127.0.0.1", game).await;
+    assert!(alive(&mut direct).await && alive(&mut own).await && alive(&mut provided).await && alive(&mut ruled).await);
+    applied_live(&mut events);
+
+    // A rule of the user's own that matches none of them: loaded live. What the
+    // catch-all routed ends; connections whose rule stays do not.
+    s.core.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "blocked.example".into(), target: "REJECT".into() }];
+    engine.update_settings(s.clone()).await.unwrap();
+    assert!(applied_live(&mut events), "the rule change was not loaded live: {:?}", engine.status());
+    assert!(!alive(&mut direct).await, "a connection the catch-all routed stays");
+    assert!(alive(&mut ruled).await, "the direct connection with its own rule was cut");
+    assert!(alive(&mut own).await, "the proxied connection was cut");
+    eprintln!("through the provider's server after a reload: alive {}", alive(&mut provided).await);
+
+    // One that takes them: it ends them although their own rule is still there, and it
+    // decides new connections.
+    s.core.custom_rules = vec![Rule { kind: RuleKind::IpCidr, value: "127.0.0.1/32".into(), target: "REJECT".into() }];
+    engine.update_settings(s.clone()).await.unwrap();
+    assert!(applied_live(&mut events), "the rule change was not loaded live: {:?}", engine.status());
+    assert!(!alive(&mut ruled).await, "the new rule does not end the connection it takes");
+    assert!(!alive(&mut tunnel(port, "127.0.0.1", echo).await).await, "the new rule does not apply");
+    let other = engine.proxies().await.unwrap().groups.into_iter().find(|g| g.name == "Other").unwrap().now;
+    assert_eq!(other, "REJECT", "the chosen server is kept");
+
+    s.core.custom_rules.clear();
+    engine.update_settings(s.clone()).await.unwrap();
+    assert!(applied_live(&mut events));
+    assert!(alive(&mut tunnel(port, "127.0.0.1", echo).await).await, "the rule is still there");
+    let mut ruled = tunnel(port, "127.0.0.1", game).await;
+    let mut own = tunnel(port, "localhost", echo).await;
+    assert!(alive(&mut ruled).await && alive(&mut own).await);
+
+    // Presets (rules from the routing data, and their resolvers) and torrent rules.
+    s.core.presets = vec![Preset::DirectRu, Preset::BlockAds];
+    s.core.torrent = Some(TorrentRoute::Block);
+    s.core.auto_tolerance = 200;
+    engine.update_settings(s.clone()).await.unwrap();
+    assert!(applied_live(&mut events), "presets were not loaded live: {:?}", engine.status());
+    // The ad list can't be read from here, and it blocks: a connection with a name that
+    // it is now ahead of ends. One made to an address can't be in a list of names.
+    assert!(alive(&mut ruled).await, "the direct connection with its own rule was cut");
+    assert!(!alive(&mut own).await, "a connection a new block list may cover stays");
+
+    // After a mode change the rules still load live.
+    s.core.mode = Mode::Global;
+    engine.update_settings(s.clone()).await.unwrap();
+    s.core.mode = Mode::Rule;
+    engine.update_settings(s.clone()).await.unwrap();
+    let mut direct = tunnel(port, "127.0.0.1", echo).await;
+    let mut own = tunnel(port, "localhost", echo).await;
+    let mut ruled = tunnel(port, "127.0.0.1", game).await;
+    assert!(alive(&mut direct).await && alive(&mut own).await && alive(&mut ruled).await);
+    applied_live(&mut events);
+    // Rules taken away: the others keep their connections.
+    s.core.torrent = None;
+    engine.update_settings(s.clone()).await.unwrap();
+    assert!(applied_live(&mut events));
+    assert!(alive(&mut own).await && alive(&mut ruled).await);
+    assert!(!alive(&mut direct).await, "a connection the catch-all routed stays");
+
+    // An update that changes rules only, with one that takes neither.
+    set("/sub", config(&server("I1", first), "  - DOMAIN-SUFFIX,blocked.example,REJECT\n"));
+    engine.update_profile(&profile.id).await.unwrap();
+    assert!(applied_live(&mut events), "the update was not loaded live: {:?}", engine.status());
+    assert!(alive(&mut own).await && alive(&mut ruled).await);
+
+    // A new rule sends the name elsewhere: its connection ends, although its old rule
+    // is still there.
+    set("/sub", config(&server("I1", first), "  - DOMAIN,localhost,DIRECT\n"));
+    engine.update_profile(&profile.id).await.unwrap();
+    assert!(applied_live(&mut events), "the update was not loaded live: {:?}", engine.status());
+    assert!(!alive(&mut own).await, "a connection keeps a route the rules no longer give it");
+    assert!(alive(&mut ruled).await, "the direct connection with its own rule was cut");
+    set("/sub", config(&server("I1", first), ""));
+    engine.update_profile(&profile.id).await.unwrap();
+    assert!(applied_live(&mut events));
+    let mut own = tunnel(port, "localhost", echo).await;
+    let mut direct = tunnel(port, "127.0.0.1", echo).await;
+    assert!(alive(&mut own).await && alive(&mut direct).await);
+
+    // The same name, another server: its connections end, others stay. The rules are
+    // the same, so what the catch-all routed stays too.
+    set("/sub", config(&server("I1", second), ""));
+    engine.update_profile(&profile.id).await.unwrap();
+    assert!(applied_live(&mut events), "the update was not loaded live: {:?}", engine.status());
+    assert!(!alive(&mut own).await, "a connection stays on a server that changed");
+    assert!(alive(&mut direct).await && alive(&mut ruled).await, "a direct connection was cut");
+    assert!(alive(&mut tunnel(port, "localhost", echo).await).await, "no way through the changed server");
+
+    // The provider withdraws the server in use.
+    let mut provided = tunnel(port, "127.0.0.1", provided_echo).await;
+    assert!(alive(&mut provided).await);
+    set("/p", format!("proxies:\n{}", server("S2", second)));
+    engine.update_profile(&profile.id).await.unwrap();
+    assert!(applied_live(&mut events), "the update was not loaded live: {:?}", engine.status());
+    assert!(!alive(&mut provided).await, "a connection stays on a server that was removed");
+    assert!(alive(&mut direct).await, "the direct connection was cut");
+    assert!(alive(&mut tunnel(port, "127.0.0.1", provided_echo).await).await, "no way through the remaining server");
+
+    // A group defined otherwise: what goes through it ends, also where it exits direct.
+    // Direct connections that don't go through it stay.
+    engine.select("Proxy", "DIRECT").await.unwrap();
+    let mut grouped = tunnel(port, "localhost", echo).await;
+    assert!(alive(&mut grouped).await);
+    set("/sub", config(&server("I1", second), "").replace("proxies: [I1, DIRECT]", "proxies: [I1, DIRECT, REJECT]"));
+    engine.update_profile(&profile.id).await.unwrap();
+    assert!(applied_live(&mut events), "the update was not loaded live: {:?}", engine.status());
+    assert!(!alive(&mut grouped).await, "a connection stays on a group that was changed");
+    assert!(alive(&mut direct).await && alive(&mut ruled).await, "a direct connection was cut");
+    engine.select("Proxy", "I1").await.unwrap();
+
+    // Anything else starts the core over.
+    let mut changed = s.clone();
+    changed.core.mixed_port = free_port();
+    engine.update_settings(changed.clone()).await.unwrap();
+    assert!(!applied_live(&mut events));
+    assert!(engine.status().running);
+    assert!(!alive(&mut direct).await);
+    let port = changed.core.mixed_port;
+    assert!(alive(&mut tunnel(port, "127.0.0.1", echo).await).await);
+
+    // A config Mihomo refuses is not left half applied: Kova reconnects, which reports it.
+    set("/sub", config(&server("I1", second), "  - GEOSITE,no-such-list,REJECT\n"));
+    let refused = engine.update_profile(&profile.id).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(!applied_live(&mut events));
+    assert!(!engine.status().running);
+    engine.stop().await.unwrap();
+}
+
+/// Counts the connections made to the server on `port`, which it passes on to it.
+async fn counted(port: u16) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = l.local_addr().unwrap().port();
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = l.accept().await {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(mut out) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return };
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+            });
+        }
+    });
+    (front, count)
+}
+
+/// Disconnecting with "keep direct connections alive": the core stays in Direct mode for
+/// the connections that already went direct, also through a group, the proxied ones end at
+/// once, nothing contacts the server any more (health checks, the profile's own listener,
+/// tunnel and resolvers included), and the core stops when the direct ones do. Stopping or
+/// connecting meanwhile starts clean.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs real processes"]
+async fn direct_connections_survive_a_disconnect() {
+    let cores_cache = cache_dir();
+    if cores::installed_version(&cores_cache, CoreKind::Mihomo).is_none() || !cores_cache.join("geosite.dat").exists() {
+        ensure_cores().await;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    for file in [cores::binary_name(CoreKind::Mihomo), "geoip.dat", "geosite.dat"] {
+        std::fs::copy(cores_cache.join(file), engine.paths.cores_dir().join(file)).unwrap();
+    }
+    let (server, contacts) = counted(socks_server().await).await;
+    let contacts = move || contacts.load(std::sync::atomic::Ordering::SeqCst);
+    // `game` is routed through a group that is set to DIRECT.
+    let (echo, game) = (echo_server().await, echo_server().await);
+    let (base, pages) = pages_server().await;
+    let (own_listener, own_tunnel, dns) = (free_port(), free_port(), free_port());
+    pages.lock().unwrap().insert("/sub", format!("proxies:
+  - {{name: S, type: socks5, server: 127.0.0.1, port: {server}}}
+proxy-groups:
+  - {{name: Proxy, type: select, proxies: [S]}}
+  - {{name: Games, type: select, proxies: [DIRECT, S]}}
+  - {{name: Checked, type: url-test, proxies: [S], url: '{base}/check', interval: 1, lazy: false}}
+  - {{name: Outer, type: fallback, proxies: [Checked, Middle], url: '{base}/check', interval: 1, lazy: false}}
+  - {{name: Middle, type: load-balance, proxies: [Checked], use: [Mine], url: '{base}/check', interval: 1, lazy: false}}
+  - {{name: Last, type: url-test, proxies: [Outer, Middle, Games], use: [Mine], url: '{base}/check', interval: 1, lazy: false}}
+proxy-providers:
+  Mine: {{type: http, url: '{base}/p', interval: 3600, health-check: {{enable: true, url: '{base}/check', interval: 1, lazy: false}}}}
+listeners:
+  - {{name: via, type: mixed, port: {own_listener}, proxy: S}}
+tunnels:
+  - tcp,127.0.0.1:{own_tunnel},127.0.0.1:{echo},Proxy
+dns:
+  enable: true
+  listen: 127.0.0.1:{dns}
+  default-nameserver: ['127.0.0.1:1']
+  nameserver: ['tcp://127.0.0.1:1#Proxy']
+  nameserver-policy: {{'rule-set:list': 'tcp://127.0.0.1:1#Games'}}
+rule-providers:
+  list: {{type: inline, behavior: domain, payload: [list.invalid]}}
+rules:
+  - DST-PORT,{game},Games
+  - DOMAIN,localhost,Proxy
+  - MATCH,DIRECT
+"));
+    // Kova downloads the provider's list itself; the core reads it from a file.
+    pages.lock().unwrap().insert("/p", format!("proxies:\n  - {{name: P, type: socks5, server: 127.0.0.1, port: {server}}}\n"));
+    let mut s = engine.settings();
+    s.system_proxy = false;
+    s.keep_direct = true;
+    s.core.mixed_port = free_port();
+    s.core.presets.clear();
+    engine.update_settings(s.clone()).await.unwrap();
+    engine.add_profile(&format!("{base}/sub"), Some("drain".into())).await.unwrap();
+    engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
+    let port = s.core.mixed_port;
+
+    let mut direct = tunnel(port, "127.0.0.1", echo).await;
+    let mut grouped = tunnel(port, "127.0.0.1", game).await;
+    let mut proxied = tunnel(port, "localhost", echo).await;
+    let mut listened = tunnel(own_listener, "127.0.0.1", echo).await;
+    let mut tunnelled = tokio::net::TcpStream::connect(("127.0.0.1", own_tunnel)).await.unwrap();
+    assert!(alive(&mut direct).await && alive(&mut grouped).await && alive(&mut proxied).await);
+    assert!(alive(&mut listened).await && alive(&mut tunnelled).await);
+    let chains = engine.mihomo().await.unwrap().connections().await.unwrap().connections.into_iter().map(|c| c.chains).collect::<Vec<_>>();
+    assert!(chains.contains(&vec!["Games".to_string(), "DIRECT".to_string()]), "{chains:?}");
+    // The url-test group checks its server every second.
+    let before = contacts();
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(contacts() > before, "no health checks to stop");
+
+    engine.disconnect().await.unwrap();
+    let st = engine.status();
+    assert!(!st.running && st.core.is_none() && st.draining == Some(2), "{st:?}");
+    assert!(engine.proxy_url().is_none());
+    assert!(alive(&mut direct).await, "the direct connection was cut");
+    assert!(alive(&mut grouped).await, "the direct connection through a removed group was cut");
+    for (what, s) in [("the server", &mut proxied), ("the profile's listener", &mut listened), ("the profile's tunnel", &mut tunnelled)] {
+        assert!(!alive(s).await, "a connection through {what} survived the disconnect");
+    }
+    // A check under way may still arrive; then nothing more does, whatever the nesting.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = contacts();
+    // What connects now goes direct too (Direct mode), also by the profile's own listener
+    // and tunnel, which stay, and doesn't extend the wait.
+    let mut later = tunnel(port, "localhost", echo).await;
+    assert!(alive(&mut later).await);
+    assert!(alive(&mut tunnel(own_listener, "127.0.0.1", echo).await).await, "the profile's listener is gone");
+    assert!(alive(&mut tokio::net::TcpStream::connect(("127.0.0.1", own_tunnel)).await.unwrap()).await, "the profile's tunnel is gone");
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", dns)).await.is_ok(), "DNS no longer listens");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(engine.status().draining, Some(2));
+    assert_eq!(contacts(), after, "the server was contacted after the disconnect");
+    assert!(alive(&mut direct).await && alive(&mut grouped).await);
+
+    // The direct connections end: the core stops, although the later one is open.
+    drop(grouped);
+    drop(direct);
+    let mut waited = 0;
+    while engine.status().draining.is_some() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        waited += 1;
+        assert!(waited < 80, "the core stays: {:?}", engine.status());
+    }
+    assert!(!alive(&mut later).await);
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "the core still listens");
+
+    // Connecting while it stays stops the old core first and connects normally.
+    engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
+    let mut direct = tunnel(port, "127.0.0.1", echo).await;
+    assert!(alive(&mut direct).await);
+    engine.disconnect().await.unwrap();
+    assert_eq!(engine.status().draining, Some(1));
+    engine.start().await.unwrap_or_else(|e| panic!("start during the wait failed: {e}"));
+    assert!(engine.status().running && engine.status().draining.is_none());
+    assert!(!alive(&mut direct).await);
+    assert!(alive(&mut tunnel(port, "localhost", echo).await).await, "the new connection works through the server");
+
+    // "Disconnect now".
+    let mut direct = tunnel(port, "127.0.0.1", echo).await;
+    assert!(alive(&mut direct).await);
+    engine.disconnect().await.unwrap();
+    assert_eq!(engine.status().draining, Some(1));
+    engine.disconnect().await.unwrap();
+    assert!(engine.status().draining.is_none());
+    assert!(!alive(&mut direct).await);
 }

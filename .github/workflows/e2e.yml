@@ -26,7 +26,7 @@ jobs:
       # The cores come from GitHub's releases; runners share its limit for anonymous requests.
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -38,3 +38,5 @@ jobs:
       - run: cargo test -p kova-engine --test e2e -- --ignored --nocapture
       # Uses the cores the step above installed.
       - run: cargo test -p kova-service --test service_e2e -- --ignored --nocapture
+      # A changed config goes to a running Mihomo through the service.
+      - run: cargo test -p kova-service --test reload_e2e -- --ignored --nocapture

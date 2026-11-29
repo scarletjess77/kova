@@ -1,15 +1,17 @@
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kova_core::{CoreKind, gen_mihomo};
+use kova_core::gen_mihomo::Controller;
 use kova_engine::process::CoreProcess;
 use kova_engine::service::{PIPE_CLIENT_ACCESS, PIPE_NAME, PROTOCOL_VERSION, Request, Response};
 use kova_engine::{cores, geodata};
 
-use crate::{EXIT_COPY, EXIT_NO_ADMIN, EXIT_REGISTER, EXIT_REMOVE, EXIT_START, EXIT_UNSAFE_PATH, Failure, gate, protected_path};
+use crate::{EXIT_ALWAYS_ON, EXIT_COPY, EXIT_NO_ADMIN, EXIT_REGISTER, EXIT_REMOVE, EXIT_START, EXIT_UNSAFE_PATH, Failure, access, gate, protected_path};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::Mutex;
@@ -25,7 +27,7 @@ use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescripto
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-pub const SERVICE_NAME: &str = "KovaService";
+pub use kova_engine::service::SERVICE_NAME;
 const DISPLAY_NAME: &str = "Kova TUN service";
 /// A start request carries the config and the providers' server lists.
 const MAX_REQUEST: u64 = 64 * 1024 * 1024;
@@ -39,6 +41,11 @@ const MAX_LOG_LINES: usize = 2000;
 /// would let any program running as the user replace the SYSTEM service's binary.
 pub fn service_home() -> PathBuf {
     program_files().join("Kova Service")
+}
+
+/// The installed copy of Kova that Windows runs as the service.
+pub fn installed_binary() -> PathBuf {
+    service_home().join("kova-service.exe")
 }
 
 fn program_files() -> PathBuf {
@@ -85,20 +92,109 @@ struct Logs {
 
 struct Service {
     home: PathBuf,
-    /// Start requests are handled one at a time.
+    /// Run by Windows as the installed service, with system rights (see `service_main`);
+    /// not a console run for development or tests.
+    installed: bool,
+    /// Start and Reload requests are handled one at a time.
     starting: Mutex<()>,
-    /// Held for the short moment a Start stores the core it made, and by a Stop while it
-    /// bumps `stops` and cleans up, so the two can't interleave.
+    /// Held while a Start stores the core it made, by whoever ends the running core (a
+    /// Stop, the owner watcher, Status), and by a Reload from its check that Mihomo runs
+    /// until Mihomo has answered: nothing ends it, and frees its port, under a Reload.
     commit: Mutex<()>,
-    /// Counts Stop requests. A Start that began before one gives up instead of storing
-    /// the core it made: its app disconnected (hung up) while it was still working.
-    stops: std::sync::atomic::AtomicU64,
+    /// Counts Stop requests, before they wait for `commit`. A Start that began before one
+    /// gives up instead of storing the core it made: its app disconnected (hung up) while
+    /// it was still working. A Reload under way gives up at once.
+    stops: tokio::sync::watch::Sender<u64>,
     core: Mutex<Option<CoreProcess>>,
     owner: Mutex<Option<Owner>>,
+    /// What a Reload needs to know of the running core.
+    session: Mutex<Option<Session>>,
     /// The gate in front of Mihomo's controller (see [`crate::gate`]), while it runs.
     gate: Mutex<Option<tokio::task::JoinHandle<()>>>,
     exit: StdMutex<Option<String>>,
     logs: Arc<StdMutex<Logs>>,
+    /// Connections being served.
+    requests: AtomicUsize,
+}
+
+/// How long a service that starts on demand waits with nothing to do before it stops.
+const IDLE_STOP: Duration = Duration::from_secs(5 * 60);
+/// How often that is looked at.
+const IDLE_LOOK: Duration = Duration::from_secs(5);
+
+/// What the service has on its hands.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Work {
+    /// Connections being served.
+    requests: usize,
+    /// A Start, a Reload, a Stop or the owner watcher is in the middle of its work.
+    changing: bool,
+    /// There is a core: of a connection, or kept for direct connections after one.
+    core: bool,
+    /// An app's exit is being watched for.
+    owner: bool,
+    /// Routing data is being downloaded.
+    refreshing: bool,
+}
+
+/// Since when there has been nothing to do.
+struct IdleClock {
+    since: Instant,
+    after: Duration,
+}
+
+impl IdleClock {
+    /// Whether there has been nothing to do for long enough, given what there is `now`.
+    fn due(&mut self, work: Work, now: Instant) -> bool {
+        if work != Work::default() {
+            self.since = now;
+        }
+        now.saturating_duration_since(self.since) >= self.after
+    }
+}
+
+/// When a service that starts on demand stops itself.
+struct Idle {
+    after: Duration,
+    look: Duration,
+    /// Asked once there has been nothing to do for `after`: whether to stop now. The
+    /// installed service says here that it is stopping, before its pipe closes.
+    leave: Box<dyn FnMut() -> bool + Send>,
+}
+
+/// What a Start fixed for the core it made, and a Reload must keep.
+#[derive(Clone)]
+struct Session {
+    /// The app that started it: only it may change the config.
+    owner_pid: u32,
+    /// The controller Kova asked for, which the gate answers on with Kova's secret.
+    asked: Controller,
+    /// Where Mihomo's controller really listens, and its secret.
+    inner_port: u16,
+    inner_secret: String,
+    /// The routing data source of the Start, whose files the run folder links.
+    source: kova_core::options::GeoSource,
+}
+
+/// What every config from the app goes through before the service's Mihomo gets it, at a
+/// Start and at a Reload alike: sanitised, given the service's own routing data address,
+/// then moved onto the service's own controller port and secret. Also returns the
+/// controller the app asked for.
+fn prepare(config: &str, source: &kova_core::options::GeoSource, inner_port: u16, inner_secret: &str) -> Result<(String, Controller), String> {
+    let config = gen_mihomo::sanitize_for_service(config).and_then(|c| gen_mihomo::set_geox_url(&c, source)).map_err(|e| e.to_string())?;
+    gen_mihomo::move_controller(&config, inner_port, inner_secret).map_err(|e| e.to_string())
+}
+
+/// Write the providers' lists (as [`prepare_provider_files`] returns them) and the config
+/// into Mihomo's folder.
+fn write_run_files(run: &Path, config: &str, files: &[(&str, String)]) -> Result<(), String> {
+    if !files.is_empty() {
+        std::fs::create_dir_all(run.join("providers")).map_err(|e| e.to_string())?;
+    }
+    for (name, text) in files {
+        std::fs::write(run.join(name), text).map_err(|e| format!("could not keep a provider's servers: {e}"))?;
+    }
+    std::fs::write(run.join("config.yaml"), config).map_err(|e| e.to_string())
 }
 
 /// Validate every attachment before the service creates or updates a run.
@@ -126,9 +222,62 @@ impl Service {
         self.home.join("run")
     }
 
+    /// Looked at without waiting: a lock someone holds counts as work.
+    fn work(&self) -> Work {
+        Work {
+            requests: self.requests.load(Ordering::SeqCst),
+            changing: self.starting.try_lock().is_err() || self.commit.try_lock().is_err(),
+            core: self.core.try_lock().map_or(true, |c| c.is_some()),
+            owner: self.owner.try_lock().map_or(true, |o| o.is_some()),
+            refreshing: REFRESHING.load(Ordering::SeqCst),
+        }
+    }
+
+    fn stop_count(&self) -> u64 {
+        *self.stops.borrow()
+    }
+
     /// A Stop came in since `seen` was read.
     fn stopped_since(&self, seen: u64) -> bool {
-        self.stops.load(std::sync::atomic::Ordering::SeqCst) != seen
+        self.stop_count() != seen
+    }
+
+    /// A Stop: whatever is under way gives up, and the running core ends.
+    async fn stop_all(&self) {
+        self.stops.send_modify(|n| *n += 1);
+        let _commit = self.commit.lock().await;
+        self.stop_core(None).await;
+    }
+
+    /// The app that started Mihomo is gone: so is Mihomo.
+    async fn stop_if_orphaned(&self) {
+        let orphaned = async || self.owner.lock().await.as_ref().is_some_and(Owner::exited);
+        if !orphaned().await {
+            return;
+        }
+        let _commit = self.commit.lock().await;
+        // Another Start may have taken over while this waited.
+        if orphaned().await {
+            self.stop_core(Some("Kova closed, so the service stopped Mihomo")).await;
+        }
+    }
+
+    /// Let go of a core that ended on its own, keeping why.
+    async fn reap(&self) {
+        if !self.core.lock().await.as_mut().is_some_and(|c| c.exited().is_some()) {
+            return;
+        }
+        let _commit = self.commit.lock().await;
+        let mut core = self.core.lock().await;
+        // Looked at again: another core may be there by now.
+        if let Some(msg) = core.as_mut().and_then(|c| c.exited()) {
+            core.take();
+            // Nothing is left for the owner's exit to stop.
+            *self.owner.lock().await = None;
+            *self.session.lock().await = None;
+            self.close_gate().await;
+            *self.exit.lock().unwrap() = Some(msg);
+        }
     }
 
     fn log(&self, line: &str) {
@@ -143,6 +292,7 @@ impl Service {
 
     async fn stop_core(&self, reason: Option<&str>) {
         *self.owner.lock().await = None;
+        *self.session.lock().await = None;
         self.close_gate().await;
         if let Some(c) = self.core.lock().await.take() {
             c.stop().await;
@@ -173,22 +323,19 @@ impl Service {
                 Ok(()) => Response { running: true, ..Response::ok() },
                 Err(e) => Response::err(e),
             },
+            Request::Reload { config, owner_pid, files } => match self.reload(&config, owner_pid, &files).await {
+                Ok(()) => Response { running: true, ..Response::ok() },
+                Err(e) => Response::err(e),
+            },
             Request::Stop => {
-                let _commit = self.commit.lock().await;
-                self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                self.stop_core(None).await;
+                self.stop_all().await;
                 Response::ok()
             }
             Request::Status => {
-                let mut core = self.core.lock().await;
-                let exited = core.as_mut().and_then(|c| c.exited());
-                if let Some(msg) = exited {
-                    core.take();
-                    self.close_gate().await;
-                    *self.exit.lock().unwrap() = Some(msg);
-                }
+                self.reap().await;
+                let running = self.core.lock().await.is_some();
                 let log_seq = self.logs.lock().unwrap().seq;
-                Response { running: core.is_some(), exit: self.exit.lock().unwrap().clone(), log_seq, ..Response::ok() }
+                Response { running, exit: self.exit.lock().unwrap().clone(), log_seq, ..Response::ok() }
             }
             Request::Logs { since } => {
                 let logs = self.logs.lock().unwrap();
@@ -198,14 +345,74 @@ impl Service {
     }
 
     async fn start_one(&self, config: &str, source: &kova_core::options::GeoSource, owner_pid: u32, files: &[(String, String)]) -> Result<(), String> {
-        let seen = self.stops.load(std::sync::atomic::Ordering::SeqCst);
+        let seen = self.stop_count();
         let _one_at_a_time = self.starting.lock().await;
         self.start(config, source, owner_pid, files, seen).await
     }
 
-    async fn start(&self, config: &str, source: &kova_core::options::GeoSource, owner_pid: u32, files: &[(String, String)], seen: u64) -> Result<(), String> {
+    /// Load a new config into the running Mihomo: the same checks and changes as a
+    /// Start's, the same controller port and secret (so the gate stays as it is), and
+    /// the same folder. The routing data stays as the Start linked it.
+    async fn reload(&self, config: &str, owner_pid: u32, files: &[(String, String)]) -> Result<(), String> {
+        // A Stop from here on ends this Reload.
+        let mut stops = self.stops.subscribe();
+        let seen = *stops.borrow_and_update();
+        // Not alongside a Start, which changes the folder and the core.
+        let _one_at_a_time = self.starting.lock().await;
         let files = prepare_provider_files(files)?;
-        let config = gen_mihomo::sanitize_for_service(config).and_then(|c| gen_mihomo::set_geox_url(&c, source)).map_err(|e| e.to_string())?;
+        // Held to the end: a port Mihomo frees is any program's, and what is sent there
+        // carries the servers' keys and the controller's secret.
+        let _commit = self.commit.lock().await;
+        let session = self.session.lock().await.clone().ok_or("Mihomo is not running")?;
+        if session.owner_pid != owner_pid {
+            return Err("only the app that started Mihomo may change its config".into());
+        }
+        let (config, asked) = prepare(config, &session.source, session.inner_port, &session.inner_secret)?;
+        if asked != session.asked {
+            return Err("the config asks for another controller; start Mihomo again".into());
+        }
+        let api = kova_engine::mihomo_api::Mihomo::new(session.inner_port, &session.inner_secret);
+        let run = self.run_dir();
+        if self.installed {
+            lock_down(&run).map_err(|e| format!("could not protect Mihomo's folder: {e}"))?;
+        }
+        // What this Reload brings in anew, taken out again if it fails.
+        let new: Vec<PathBuf> = files.iter().map(|(name, _)| run.join(name)).filter(|file| !file.exists()).collect();
+        let loaded = async {
+            write_run_files(&run, &config, &files)?;
+            // A Mihomo that has exited leaves its port to whoever takes it: the config
+            // goes only to a running one.
+            let running = self.core.lock().await.as_mut().is_some_and(|c| c.exited().is_none());
+            if self.stopped_since(seen) || !running {
+                return Err("Mihomo is not running".to_string());
+            }
+            tokio::select! {
+                done = api.reload(&config) => done.map_err(|e| e.to_string()),
+                // The Stop waits for `commit`, and ends Mihomo once it has it.
+                _ = stops.changed() => Err("Mihomo is not running".to_string()),
+            }
+        }
+        .await;
+        if let Err(e) = loaded {
+            for file in new {
+                let _ = std::fs::remove_file(file);
+            }
+            return Err(e);
+        }
+        // Lists the new config doesn't read are of no use now.
+        let kept: HashSet<&str> = files.iter().map(|(name, _)| *name).collect();
+        for entry in std::fs::read_dir(run.join("providers")).into_iter().flatten().flatten() {
+            let name = format!("providers/{}", entry.file_name().to_string_lossy());
+            if !kept.contains(name.as_str()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
+
+    async fn start(&self, config: &str, source: &kova_core::options::GeoSource, owner_pid: u32, files: &[(String, String)], seen: u64) -> Result<(), String> {
+        // Checked and sanitised before anything is touched.
+        let files = prepare_provider_files(files)?;
         // Mihomo's controller gets a port and a secret of the service's own; Kova's are
         // answered by the gate, which passes on only what Kova needs (see `gate`).
         let inner_secret = kova_engine::service::random_secret();
@@ -213,7 +420,7 @@ impl Service {
         // a moment ago, and Windows may hand that very one out here.
         let free = || std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| Ok((l.local_addr()?.port(), l))).map_err(|e| format!("no free port for Mihomo's controller: {e}"));
         let ((first, held), (second, also_held)) = (free()?, free()?);
-        let moved = |port| gen_mihomo::move_controller(&config, port, &inner_secret).map_err(|e| e.to_string());
+        let moved = |port| prepare(config, source, port, &inner_secret);
         let (inner_port, (config, asked)) = match moved(first)? {
             (_, asked) if asked.port == first => (second, moved(second)?),
             done => (first, done),
@@ -245,8 +452,8 @@ impl Service {
         *self.exit.lock().unwrap() = None;
         let run = self.run_dir();
         std::fs::create_dir_all(&run).map_err(|e| e.to_string())?;
-        // The installed service's folder; a console run elsewhere keeps its own rights.
-        if self.home == service_home() {
+        // The installed service's folder; a console run's keeps its own rights.
+        if self.installed {
             lock_down(&run).map_err(|e| format!("could not protect Mihomo's folder: {e}"))?;
         }
         geodata::seed_mihomo_home(&cores_dir, &run);
@@ -258,16 +465,11 @@ impl Service {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("could not clear the provider files: {e}")),
         }
-        if !files.is_empty() {
-            std::fs::create_dir_all(&providers).map_err(|e| e.to_string())?;
-        }
-        for (name, text) in files {
-            std::fs::write(run.join(name), text).map_err(|e| format!("could not keep a provider's servers: {e}"))?;
-        }
+        write_run_files(&run, &config, &files)?;
         let cfg = run.join("config.yaml");
-        std::fs::write(&cfg, config).map_err(|e| e.to_string())?;
         // Before Mihomo starts: if the port Kova chose can't be had, nothing runs.
         let listener = gate::bind(asked.port).await.map_err(|e| format!("could not open the controller port {}: {e}", asked.port))?;
+        let session = Session { owner_pid, asked: asked.clone(), inner_port, inner_secret: inner_secret.clone(), source: source.clone() };
         let keys = gate::Keys { client_secret: asked.secret, upstream_port: inner_port, upstream_secret: inner_secret };
         let logs = self.logs.clone();
         let sink: kova_engine::process::LineSink = Arc::new(move |_core: &str, line: &str| push_log(&logs, line));
@@ -280,7 +482,7 @@ impl Service {
         if let Some(msg) = proc.exited() {
             return Err(msg);
         }
-        self.commit_start(seen, proc, tokio::spawn(gate::serve(listener, Arc::new(keys))), owner).await?;
+        self.commit_start(seen, proc, tokio::spawn(gate::serve(listener, Arc::new(keys))), owner, session).await?;
         // Now that the new core is up: a refresh downloads outside any tunnel of the old one.
         refresh_geodata_later(cores_dir, source.clone(), self.logs.clone());
         Ok(())
@@ -288,8 +490,9 @@ impl Service {
 
     /// Keep the core a Start made, unless a Stop came in since `seen` (the app hung up and
     /// sent Stop while this was working, and that Stop found no core yet): then it is
-    /// ended instead. The check and the stores are under `commit`, which a Stop also holds.
-    async fn commit_start(&self, seen: u64, proc: CoreProcess, gate: tokio::task::JoinHandle<()>, owner: Owner) -> Result<(), String> {
+    /// ended instead. The check and the stores are under `commit`, which a Stop also
+    /// takes, after counting itself.
+    async fn commit_start(&self, seen: u64, proc: CoreProcess, gate: tokio::task::JoinHandle<()>, owner: Owner, session: Session) -> Result<(), String> {
         let _commit = self.commit.lock().await;
         if self.stopped_since(seen) {
             gate.abort();
@@ -299,12 +502,16 @@ impl Service {
         *self.core.lock().await = Some(proc);
         *self.gate.lock().await = Some(gate);
         *self.owner.lock().await = Some(owner);
+        *self.session.lock().await = Some(session);
         Ok(())
     }
 }
 
 /// Held while the routing data is changed or linked into a run folder.
 static GEO: Mutex<()> = Mutex::const_new(());
+
+/// A background refresh of the routing data is under way.
+static REFRESHING: AtomicBool = AtomicBool::new(false);
 
 /// When the routing data is older than its source allows, download it again in the
 /// background: no lock is held and nothing waits for it, so neither a Start nor a Stop is
@@ -313,19 +520,18 @@ static GEO: Mutex<()> = Mutex::const_new(());
 /// `seed_mihomo_home` links the current files into its folder. One refresh at a time, and
 /// after a failed one the next try is an hour later.
 fn refresh_geodata_later(cores_dir: PathBuf, source: kova_core::options::GeoSource, logs: Arc<StdMutex<Logs>>) {
-    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-    static BUSY: AtomicBool = AtomicBool::new(false);
+    use std::sync::atomic::AtomicI64;
     static LAST_TRY: AtomicI64 = AtomicI64::new(0);
     let now = kova_engine::store::now();
     let due = geodata::marker(&cores_dir).is_some_and(|m| m.source == source.id() && now - m.updated_at > geodata::max_age(&source));
-    if !due || now - LAST_TRY.load(Ordering::SeqCst) < 3600 || BUSY.swap(true, Ordering::SeqCst) {
+    if !due || now - LAST_TRY.load(Ordering::SeqCst) < 3600 || REFRESHING.swap(true, Ordering::SeqCst) {
         return;
     }
     LAST_TRY.store(now, Ordering::SeqCst);
     tokio::spawn(async move {
         // Downloaded outside the lock; installed under it, and only if this is still the
         // source in use (a Start may have switched it meanwhile). Given up after 30 minutes
-        // so BUSY can't stay set.
+        // so REFRESHING can't stay set.
         let refresh = async {
             geodata::download(&cores_dir, &source, None).await?;
             let _geo = GEO.lock().await;
@@ -336,7 +542,7 @@ fn refresh_geodata_later(cores_dir: PathBuf, source: kova_core::options::GeoSour
             }
         };
         let done = tokio::time::timeout(Duration::from_secs(30 * 60), refresh).await;
-        BUSY.store(false, Ordering::SeqCst);
+        REFRESHING.store(false, Ordering::SeqCst);
         match done {
             Ok(Ok(true)) => push_log(&logs, "Refreshed the routing data for the Kova service; it applies from the next start"),
             Ok(Ok(false)) => push_log(&logs, "The routing data source changed meanwhile; the refresh was dropped"),
@@ -388,11 +594,19 @@ fn push_log(logs: &StdMutex<Logs>, line: &str) {
     }
 }
 
+/// The pipe's access list: SYSTEM and administrators, and interactively logged-on users
+/// to talk to it. The installed service's users may not add instances of the pipe
+/// (`GENERIC_WRITE` includes that right): another signed-in account could answer in the
+/// service's place with one, and be sent the config with the servers' keys in it. A
+/// console run is that user's own, which must make its further instances itself.
+fn pipe_access(installed: bool) -> String {
+    let users = if installed { format!("{:#x}", PIPE_CLIENT_ACCESS) } else { "GRGW".into() };
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{users};;;IU)")
+}
+
 /// A pipe instance only SYSTEM, administrators and interactively logged-on users may open.
 fn create_pipe(name: &str, first: bool, installed: bool) -> std::io::Result<NamedPipeServer> {
-    let client = if installed { format!("{PIPE_CLIENT_ACCESS:#x}") } else { "GRGW".into() };
-    let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;{client};;;IU)");
-    create_pipe_with(name, first, &sddl)
+    create_pipe_with(name, first, &pipe_access(installed))
 }
 
 fn create_pipe_with(name: &str, first: bool, sddl: &str) -> std::io::Result<NamedPipeServer> {
@@ -422,6 +636,7 @@ fn enrolled_client(home: &Path, image: &Path) -> bool {
     std::fs::read_to_string(enrollment).is_ok_and(|allowed| {
         protected_path::file(image).is_ok_and(|identity| identity == allowed)
     })
+
 }
 
 fn allowed_client(home: &Path, pid: Option<u32>) -> bool {
@@ -438,12 +653,22 @@ fn same_path(a: &str, b: &str) -> bool {
     plain(a) == plain(b)
 }
 
+/// The process at the other end of `pipe`, as Windows knows it (not as it says).
 fn client_pid(pipe: &NamedPipeServer) -> Option<u32> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     let mut pid = 0u32;
     // SAFETY: a live pipe handle and a u32 to write to.
-    (unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) } != 0).then_some(pid)
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle() as HANDLE, &mut pid) } != 0;
+    ok.then_some(pid)
+}
+
+/// Whether a Start from the process `client` may name `owner_pid` as the process whose
+/// exit stops Mihomo. Every Kova names itself; naming another could keep Mihomo running
+/// after the app that asked for it is gone. Only the installed service holds callers to
+/// this: a console run takes their word (the tests name a short-lived process).
+fn may_own(owner_pid: u32, client: Option<u32>, installed: bool) -> bool {
+    !installed || client == Some(owner_pid)
 }
 
 /// The full path of the program at the other end of the pipe.
@@ -466,9 +691,8 @@ fn client_image(pid: u32) -> Option<OsString> {
 
 async fn serve_connection(mut conn: NamedPipeServer, svc: Arc<Service>) {
     let pid = client_pid(&conn);
-    let installed = svc.home == service_home();
     if !allowed_client(&svc.home, pid) {
-        let message = if installed {
+        let message = if svc.installed {
             "The Kova service requires a verified Kova installation. Repair it in Settings, TUN mode."
         } else {
             "Only Kova may use the Kova service"
@@ -487,9 +711,14 @@ async fn serve_connection(mut conn: NamedPipeServer, svc: Arc<Service>) {
     let resp = match read {
         Err(_) | Ok(Ok(0)) | Ok(Err(_)) => return,
         Ok(Ok(_)) => match serde_json::from_str::<Request>(&line) {
-            Ok(Request::Start { owner_pid, .. }) if installed && pid != Some(owner_pid) => {
+            Ok(Request::Start { owner_pid, .. }) if !may_own(owner_pid, pid, svc.installed) => {
                 svc.log("refused a start that named another process as its owner");
                 Response::err("The Kova service only watches the app that asks it to start")
+            }
+            // `reload` also holds the owner named here to the one the running core has.
+            Ok(Request::Reload { owner_pid, .. }) if !may_own(owner_pid, pid, svc.installed) => {
+                svc.log("refused a reload that named another process as its owner");
+                Response::err("The Kova service only takes a new config from the app that started Mihomo")
             }
             Ok(req) => {
                 started = matches!(req, Request::Start { .. });
@@ -509,58 +738,94 @@ async fn serve_connection(mut conn: NamedPipeServer, svc: Arc<Service>) {
     }
 }
 
-/// Serve requests on `pipe` until `shutdown` resolves, then stop Mihomo.
+/// Serve requests on `pipe` until `shutdown` resolves, then stop Mihomo. For a console
+/// run and tests; the installed service starts in `service_main`.
 pub async fn serve(pipe: String, home: PathBuf, shutdown: impl std::future::Future<Output = ()>) -> std::io::Result<()> {
-    let pipe = pipe.as_str();
+    serve_as(pipe, home, None, shutdown).await
+}
+
+async fn serve_as(pipe: String, home: PathBuf, idle: Option<Idle>, shutdown: impl std::future::Future<Output = ()>) -> std::io::Result<()> {
+    // Only the installed service's own folder gets its rules: enrolled callers, who may
+    // not add pipe instances or name another process, and a locked run folder.
     let installed = home == service_home();
     std::fs::create_dir_all(&home)?;
     let svc = Arc::new(Service {
         home,
+        installed,
         starting: Mutex::new(()),
         commit: Mutex::new(()),
         stops: Default::default(),
         core: Mutex::new(None),
         owner: Mutex::new(None),
+        session: Mutex::new(None),
         gate: Mutex::new(None),
         exit: StdMutex::new(None),
         logs: Default::default(),
+        requests: Default::default(),
     });
+    serve_on(svc, &pipe, idle, shutdown).await
+}
 
+/// Serve requests until `shutdown` resolves or, with `idle`, until there has been nothing
+/// to do for a while.
+async fn serve_on(svc: Arc<Service>, pipe: &str, mut idle: Option<Idle>, shutdown: impl std::future::Future<Output = ()>) -> std::io::Result<()> {
     // Stop Mihomo when the app that started it goes away.
     let watcher = {
         let svc = svc.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                let gone = svc.owner.lock().await.as_ref().is_some_and(Owner::exited);
-                if gone {
-                    svc.stop_core(Some("Kova closed, so the service stopped Mihomo")).await;
-                }
+                svc.stop_if_orphaned().await;
             }
         })
     };
 
     // Failing to create the very first instance means we can't serve at all. After that,
     // a single bad connection or a transient error must never stop the service.
-    let mut server = create_pipe(pipe, true, installed)?;
+    let mut server = create_pipe(pipe, true, svc.installed)?;
     tokio::pin!(shutdown);
+    let mut clock = IdleClock { since: Instant::now(), after: idle.as_ref().map_or(Duration::MAX, |i| i.after) };
+    let mut look = tokio::time::interval(idle.as_ref().map_or(IDLE_LOOK, |i| i.look));
+    look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        // In this order, so a caller that has arrived is served before it is decided that
+        // there is nothing to do.
         tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
             r = server.connect() => {
-                let next = next_instance(pipe, installed).await;
+                clock.since = Instant::now();
+                let next = next_instance(pipe, svc.installed).await;
                 let conn = std::mem::replace(&mut server, next);
                 match r {
                     Ok(()) => {
-                        tokio::spawn(serve_connection(conn, svc.clone()));
+                        let svc = svc.clone();
+                        // Counted here, where idleness is decided, not in the task.
+                        svc.requests.fetch_add(1, Ordering::SeqCst);
+                        tokio::spawn(async move {
+                            serve_connection(conn, svc.clone()).await;
+                            svc.requests.fetch_sub(1, Ordering::SeqCst);
+                        });
                     }
                     Err(e) => svc.log(&format!("pipe connection failed: {e}")),
                 }
             }
-            _ = &mut shutdown => break,
+            _ = look.tick(), if idle.is_some() => {
+                let now = Instant::now();
+                if clock.due(svc.work(), now) {
+                    if idle.as_mut().is_some_and(|i| (i.leave)()) {
+                        break;
+                    }
+                    // Not to be stopped: asked again after another quiet while.
+                    clock.since = now;
+                }
+            }
         }
     }
+    // Closed first: a caller that came too late gets no answer, and starts the service again.
+    drop(server);
     watcher.abort();
-    svc.stop_core(None).await;
+    svc.stop_all().await;
     Ok(())
 }
 
@@ -582,6 +847,17 @@ pub fn run_as_service() -> windows_service::Result<()> {
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
 }
 
+/// Whether Windows starts the installed service on demand. Only then does it stop itself:
+/// one set to start with Windows could not be started again by the app.
+fn starts_on_demand() -> bool {
+    ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|m| m.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG))
+        .and_then(|s| s.query_config())
+        .is_ok_and(|c| c.start_type == ServiceStartType::OnDemand)
+}
+
+// The arguments of the start are never looked at: whoever may start the service can pass
+// any, and nothing of theirs may reach what runs with system rights.
 fn service_main(_args: Vec<OsString>) {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let handler = move |control| match control {
@@ -593,7 +869,7 @@ fn service_main(_args: Vec<OsString>) {
         _ => ServiceControlHandlerResult::NotImplemented,
     };
     let Ok(status) = service_control_handler::register(SERVICE_NAME, handler) else { return };
-    let set = |state: ServiceState, code: u32| {
+    let set = move |state: ServiceState, code: u32| {
         let _ = status.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
@@ -607,9 +883,23 @@ fn service_main(_args: Vec<OsString>) {
     set(ServiceState::Running, 0);
     let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
     let mut rx = stop_rx;
-    let result = runtime.block_on(serve(PIPE_NAME.to_string(), service_home(), async move {
+    let idle = Idle {
+        after: IDLE_STOP,
+        look: IDLE_LOOK,
+        leave: Box::new(move || {
+            let leave = starts_on_demand();
+            // Said before the pipe closes, so an app that finds it gone waits and starts it.
+            if leave {
+                set(ServiceState::StopPending, 0);
+            }
+            leave
+        }),
+    };
+    let result = runtime.block_on(serve_as(PIPE_NAME.to_string(), service_home(), Some(idle), async move {
         let _ = rx.wait_for(|stop| *stop).await;
     }));
+    // Closes what is left of the pipe before Windows may start the next one.
+    drop(runtime);
     set(ServiceState::Stopped, u32::from(result.is_err()));
 }
 
@@ -648,6 +938,26 @@ fn current_installation() -> Result<(PathBuf, String), Failure> {
     Ok((exe, identity))
 }
 
+/// Let signed-in users start the service, then have Windows start it only when asked.
+/// In that order, so a service nobody could start is never left on demand.
+fn on_demand(manager: &ServiceManager, svc: &windows_service::service::Service, mut info: ServiceInfo) -> Result<(), String> {
+    let list = manager.open_service(SERVICE_NAME, ServiceAccess::READ_CONTROL | ServiceAccess::WRITE_DAC).map_err(|e| e.to_string())?;
+    access::allow_interactive_start(&list).map_err(|e| e.to_string())?;
+    info.start_type = ServiceStartType::OnDemand;
+    svc.change_config(&info).map_err(|e| e.to_string())
+}
+
+/// Runs what it holds when dropped, unless that was taken out.
+struct Restore<F: FnMut()>(Option<F>);
+
+impl<F: FnMut()> Drop for Restore<F> {
+    fn drop(&mut self) {
+        if let Some(f) = &mut self.0 {
+            f();
+        }
+    }
+}
+
 /// Copy this executable into the protected service folder, register the service and
 /// start it. Needs administrator rights; safe to run again to update.
 pub fn install() -> Result<(), Failure> {
@@ -663,10 +973,35 @@ pub fn install() -> Result<(), Failure> {
         Err(e) => return Err(Failure(EXIT_COPY, format!("could not create {}: {e}", home.display()))),
     }
     protected_path::tree(&home).map_err(unsafe_path)?;
-    let target = home.join("kova-service.exe");
-    let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::CHANGE_CONFIG;
+    let target = installed_binary();
+    let access = ServiceAccess::QUERY_STATUS | ServiceAccess::QUERY_CONFIG | ServiceAccess::STOP | ServiceAccess::START | ServiceAccess::CHANGE_CONFIG;
     let existing = manager.open_service(SERVICE_NAME, access).ok();
+    let info = |start_type| ServiceInfo {
+        name: OsString::from(SERVICE_NAME),
+        display_name: OsString::from(DISPLAY_NAME),
+        service_type: ServiceType::OWN_PROCESS,
+        start_type,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: target.clone(),
+        launch_arguments: vec![OsString::from("--service-run")],
+        dependencies: vec![],
+        account_name: None,
+        account_password: None,
+    };
+    // Signed-in users may start the service: while its program is replaced it is
+    // disabled, so a start can't hold the file. Put back if setup ends before the
+    // service is registered anew.
+    let mut disabled = None;
     if let Some(svc) = &existing {
+        if let Ok(was) = svc.query_config()
+            && was.start_type != ServiceStartType::Disabled
+            && svc.change_config(&info(ServiceStartType::Disabled)).is_ok()
+        {
+            let info = info(was.start_type);
+            disabled = Some(Restore(Some(move || {
+                let _ = svc.change_config(&info);
+            })));
+        }
         let _ = svc.stop();
         wait_stopped(svc);
     }
@@ -714,23 +1049,17 @@ pub fn install() -> Result<(), Failure> {
         }
     }
 
-    let info = ServiceInfo {
-        name: OsString::from(SERVICE_NAME),
-        display_name: OsString::from(DISPLAY_NAME),
-        service_type: ServiceType::OWN_PROCESS,
-        start_type: ServiceStartType::AutoStart,
-        error_control: ServiceErrorControl::Normal,
-        executable_path: target,
-        launch_arguments: vec![OsString::from("--service-run")],
-        dependencies: vec![],
-        account_name: None,
-        account_password: None,
-    };
+    let info = info(ServiceStartType::AutoStart);
+    if let Some(svc) = &existing {
+        svc.change_config(&info).map_err(|e| Failure(EXIT_REGISTER, e.to_string()))?;
+    }
+    // Registered anew: nothing to put back.
+    if let Some(restore) = &mut disabled {
+        restore.0 = None;
+    }
+    drop(disabled);
     let svc = match existing {
-        Some(svc) => {
-            svc.change_config(&info).map_err(|e| Failure(EXIT_REGISTER, e.to_string()))?;
-            svc
-        }
+        Some(svc) => svc,
         None => manager.create_service(&info, access).map_err(|e| Failure(EXIT_REGISTER, e.to_string()))?,
     };
     let _ = svc.set_description("Runs Mihomo with the rights Kova's TUN mode needs.");
@@ -741,7 +1070,16 @@ pub fn install() -> Result<(), Failure> {
         actions: Some(vec![ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(5) }; 3]),
     });
     firewall(true);
-    svc.start(&[] as &[&OsStr]).map_err(|e| Failure(EXIT_START, format!("the service was installed but did not start: {e}")))
+    // Registered to start with Windows above, and left so if this fails: TUN still works.
+    let on_demand = on_demand(&manager, &svc, info);
+    // Started now either way, which also shows that it can.
+    match svc.start(&[] as &[&OsStr]) {
+        // ERROR_SERVICE_ALREADY_RUNNING: on a reinstall, an app that lost the old one may
+        // have started the new one already.
+        Err(windows_service::Error::Winapi(e)) if e.raw_os_error() == Some(1056) => {}
+        done => done.map_err(|e| Failure(EXIT_START, format!("the service was installed but did not start: {e}")))?,
+    }
+    on_demand.map_err(|e| Failure(EXIT_ALWAYS_ON, format!("the service stays running all the time, because it could not be set to start only when needed: {e}")))
 }
 
 /// The Windows Firewall rule for the service's Mihomo.
@@ -921,15 +1259,25 @@ mod tests {
     fn service(home: &Path) -> Service {
         Service {
             home: home.to_path_buf(),
+            installed: false,
             starting: Mutex::new(()),
             commit: Mutex::new(()),
             stops: Default::default(),
             core: Mutex::new(None),
             owner: Mutex::new(None),
+            session: Mutex::new(None),
             gate: Mutex::new(None),
             exit: StdMutex::new(None),
             logs: Default::default(),
+            requests: Default::default(),
         }
+    }
+
+    const KOVAS_SECRET: &str = "0123456789abcdef0123456789abcdef";
+    const LIST: &str = "proxies: [{name: Example, type: socks5, server: example.org, port: 1080}]\n";
+
+    fn session(inner_port: u16) -> Session {
+        Session { owner_pid: std::process::id(), asked: Controller { port: 19097, secret: KOVAS_SECRET.into() }, inner_port, inner_secret: "the-services-own-secret".into(), source: Default::default() }
     }
 
     /// A harmless program that keeps running until it is ended.
@@ -946,19 +1294,177 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let svc = service(home.path());
         let owner = || Owner::open(std::process::id()).unwrap();
+        let session = || session(1);
 
-        let seen = svc.stops.load(std::sync::atomic::Ordering::SeqCst);
+        let seen = svc.stop_count();
         assert!(svc.handle(Request::Stop).await.ok);
-        let err = svc.commit_start(seen, idle_core(home.path()), tokio::spawn(async {}), owner()).await.unwrap_err();
+        let err = svc.commit_start(seen, idle_core(home.path()), tokio::spawn(async {}), owner(), session()).await.unwrap_err();
         assert!(err.contains("stopped"), "{err}");
-        assert!(svc.core.lock().await.is_none() && svc.owner.lock().await.is_none() && svc.gate.lock().await.is_none());
+        assert!(svc.core.lock().await.is_none() && svc.owner.lock().await.is_none() && svc.gate.lock().await.is_none() && svc.session.lock().await.is_none());
 
         // A Start that read the counter after that Stop is kept.
-        let seen = svc.stops.load(std::sync::atomic::Ordering::SeqCst);
-        svc.commit_start(seen, idle_core(home.path()), tokio::spawn(async {}), owner()).await.unwrap();
+        let seen = svc.stop_count();
+        svc.commit_start(seen, idle_core(home.path()), tokio::spawn(async {}), owner(), session()).await.unwrap();
         assert!(svc.core.lock().await.is_some() && svc.owner.lock().await.is_some());
         svc.stop_core(None).await;
+        assert!(svc.core.lock().await.is_none() && svc.session.lock().await.is_none());
+    }
+
+    /// Stands in for Mihomo's controller: keeps each request whole and answers `status`.
+    async fn controller(status: &'static str) -> (u16, Arc<StdMutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut data = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    data.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&data).to_string();
+                    let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                        let length = head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()));
+                        body.len() >= length.unwrap_or(0)
+                    });
+                    if whole || n == 0 {
+                        break;
+                    }
+                }
+                log.lock().unwrap().push(String::from_utf8_lossy(&data).to_string());
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await;
+            }
+        });
+        (port, seen)
+    }
+
+    fn app_config(extra: &str) -> String {
+        format!("external-controller: 127.0.0.1:19097\nsecret: {KOVAS_SECRET}\n{extra}rules:\n  - MATCH,DIRECT\n")
+    }
+
+    /// A Reload changes the config of the core a Start made, for its owner only, and the
+    /// config goes through what a Start's goes through.
+    #[tokio::test]
+    async fn a_reload_is_the_owners_and_sanitised_like_a_start() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("run").join("providers")).unwrap();
+        let stale = home.path().join("run").join("providers").join("kova-00000000000000aa.yaml");
+        std::fs::write(&stale, "old").unwrap();
+        let svc = service(home.path());
+        let (port, seen) = controller("204 No Content").await;
+        let me = std::process::id();
+        let list = ("providers/kova-0123456789abcdef.yaml".to_string(), format!("{LIST}x-extra: 1\n"));
+        let reload = |config: String, owner_pid: u32, files: Vec<(String, String)>| Request::Reload { config, owner_pid, files };
+
+        let none = svc.handle(reload(app_config(""), me, Vec::new())).await;
+        assert!(none.error.unwrap().contains("not running"));
+        let seen_stops = svc.stop_count();
+        svc.commit_start(seen_stops, idle_core(home.path()), tokio::spawn(async {}), Owner::open(me).unwrap(), session(port)).await.unwrap();
+
+        for (request, why) in [
+            (reload(app_config(""), me + 4, Vec::new()), "only the app that started"),
+            (reload(app_config(""), me, vec![("providers/../config.yaml".into(), "x".into())]), "does not keep a file"),
+            (reload(app_config(""), me, vec![list.clone(), list.clone()]), "twice"),
+            (reload(app_config(""), me, vec![(list.0.clone(), "proxies: []\n".into())]), "invalid provider"),
+            (reload(app_config("").replace("127.0.0.1:19097", "0.0.0.0:19097"), me, Vec::new()), "127.0.0.1"),
+            (reload(app_config("").replace(KOVAS_SECRET, "short"), me, Vec::new()), "secret"),
+            (reload(app_config("").replace("19097", "19098"), me, Vec::new()), "another controller"),
+            (reload(app_config("").replace(KOVAS_SECRET, "ffffffffffffffffffffffffffffffff"), me, Vec::new()), "another controller"),
+        ] {
+            let answer = svc.handle(request).await;
+            assert!(!answer.ok && answer.error.as_deref().is_some_and(|e| e.contains(why)), "{why}: {:?}", answer.error);
+        }
+        assert!(seen.lock().unwrap().is_empty(), "Mihomo was asked anyway");
+        assert!(!home.path().join("run").join("config.yaml").exists());
+
+        let config = app_config("external-ui: C:/Windows\nexternal-controller-pipe: x\nntp: {enable: true, write-to-system: true}\n");
+        let answer = svc.handle(reload(config, me, vec![list.clone()])).await;
+        assert!(answer.ok, "{:?}", answer.error);
+        let request = seen.lock().unwrap()[0].clone();
+        assert!(request.starts_with("PUT /configs?force=true "), "{request}");
+        assert!(request.contains("Bearer the-services-own-secret") && !request.contains(KOVAS_SECRET), "{request}");
+        assert!(request.contains(&format!("127.0.0.1:{port}")) && request.contains("write-to-system: false"), "{request}");
+        assert!(request.contains("geox-url"), "{request}");
+        assert!(!request.contains("external-ui") && !request.contains("external-controller-pipe"), "{request}");
+        let kept = std::fs::read_to_string(home.path().join("run").join(&list.0)).unwrap();
+        assert_eq!(kept, gen_mihomo::sanitize_provider_for_service(&list.1).unwrap());
+        assert!(kept.contains("example.org") && !kept.contains("x-extra"), "{kept}");
+        assert!(!stale.exists(), "a list the new config doesn't read stays");
+        assert!(svc.core.lock().await.is_some(), "the same core goes on");
+
+        // A config Mihomo refuses is reported, so the app starts it over; what the
+        // Reload brought in anew goes again.
+        let (refusing, _) = controller("400 Bad Request").await;
+        *svc.session.lock().await = Some(session(refusing));
+        let other = ("providers/kova-00000000000000bb.yaml".to_string(), LIST.to_string());
+        let answer = svc.handle(reload(app_config(""), me, vec![list.clone(), other.clone()])).await;
+        assert!(!answer.ok && answer.error.unwrap().contains("did not take"));
+        let run = home.path().join("run");
+        assert!(run.join(&list.0).exists() && !run.join(&other.0).exists());
+
+        assert!(svc.handle(Request::Stop).await.ok);
+        let after = svc.handle(reload(app_config(""), me, Vec::new())).await;
+        assert!(after.error.unwrap().contains("not running"));
+    }
+
+    /// While a Reload is sending the config, nothing ends Mihomo and frees its port; a
+    /// Stop ends the Reload first instead of waiting for Mihomo's answer.
+    #[tokio::test]
+    async fn the_core_is_not_ended_under_a_reload() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join("run")).unwrap();
+        let svc = Arc::new(service(home.path()));
+        // A controller that takes the request and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let me = std::process::id();
+        svc.commit_start(svc.stop_count(), idle_core(home.path()), tokio::spawn(async {}), Owner::open(me).unwrap(), session(port)).await.unwrap();
+        let list = ("providers/kova-0123456789abcdef.yaml".to_string(), LIST.to_string());
+        let request = Request::Reload { config: app_config(""), owner_pid: me, files: vec![list.clone()] };
+        let reloading = {
+            let svc = svc.clone();
+            tokio::spawn(async move { svc.handle(request).await })
+        };
+        let _held = listener.accept().await.unwrap();
+
+        // The app that started Mihomo exits: the watcher waits for the Reload.
+        let mut gone = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let owner = Owner::open(gone.id()).unwrap();
+        gone.wait().unwrap();
+        *svc.owner.lock().await = Some(owner);
+        assert!(tokio::time::timeout(Duration::from_millis(500), svc.stop_if_orphaned()).await.is_err());
+        assert!(svc.core.lock().await.is_some() && !reloading.is_finished());
+
+        let stopped = tokio::time::timeout(Duration::from_secs(5), svc.handle(Request::Stop)).await.expect("a Stop waited for the Reload");
+        assert!(stopped.ok);
+        let answer = reloading.await.unwrap();
+        assert!(!answer.ok && answer.error.as_deref().is_some_and(|e| e.contains("not running")), "{:?}", answer.error);
         assert!(svc.core.lock().await.is_none());
+        assert!(!home.path().join("run").join(&list.0).exists());
+    }
+
+    /// What the installed service's pipe gives signed-in users: enough to talk to it as
+    /// Kova does, and not to add instances of it. Tried with the users' entry alone, given
+    /// to everyone here, so that an administrator running the tests proves the same.
+    #[tokio::test]
+    async fn the_installed_pipe_lets_users_talk_but_not_serve() {
+        let only_users = |installed| pipe_access(installed).replace("(A;;GA;;;BA)", "").replace(";;;IU)", ";;;WD)");
+
+        let name = format!(r"\\.\pipe\kova-access-test-{}", std::process::id());
+        let first = create_pipe_with(&name, true, &only_users(true)).unwrap();
+        let refused = create_pipe_with(&name, false, &only_users(true)).expect_err("a user added an instance");
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied, "{refused}");
+        let client = kova_engine::service::open_pipe(&name).expect("Kova can talk to it");
+        first.connect().await.unwrap();
+        drop((client, first));
+
+        // The access a service installed by an older Kova gives: instances can be added,
+        // and Kova's way of opening it works there too.
+        let name = format!(r"\\.\pipe\kova-access-test-old-{}", std::process::id());
+        let _first = create_pipe_with(&name, true, &only_users(false)).unwrap();
+        let _added = create_pipe_with(&name, false, &only_users(false)).expect("an older pipe let users add instances");
+        kova_engine::service::open_pipe(&name).expect("Kova can talk to an older service");
     }
 
     #[tokio::test]
@@ -976,6 +1482,24 @@ mod tests {
 
         std::fs::write(home.path().join(CLIENTS), r"C:\Program Files\Kova\kova.exe").unwrap();
         assert!(!allowed_client(home.path(), pid), "any other program is refused");
+    }
+
+    /// The installed service lets nobody in without a verified enrollment.
+    #[tokio::test]
+    async fn the_installed_service_refuses_everyone_without_its_enrollment() {
+        let name = format!(r"\\.\pipe\kova-enrolled-test-{}", std::process::id());
+        let (server, _client) = connected(&name).await;
+        let home = tempfile::tempdir().unwrap();
+        let me = std::env::current_exe().unwrap();
+        assert!(allowed_client(home.path(), client_pid(&server)), "a console run elsewhere: as the pipe allows");
+        assert!(!enrolled_client(home.path(), &me), "no enrollment: refused");
+        std::fs::write(home.path().join(ENROLLMENT), "").unwrap();
+        assert!(!enrolled_client(home.path(), &me), "an empty enrollment names nobody");
+        std::fs::write(home.path().join(CLIENTS), me.display().to_string()).unwrap();
+        assert!(!enrolled_client(home.path(), &me), "the old text list does not count");
+        std::fs::write(home.path().join(CLIENTS), "").unwrap();
+        assert!(!allowed_client(home.path(), client_pid(&server)), "an empty list names nobody");
+        assert!(!allowed_client(&service_home(), None), "a caller that can't be identified");
     }
 
     #[test]
@@ -1011,6 +1535,185 @@ mod tests {
         server.write_all(b"world").await.unwrap();
         client.read_exact(&mut message).await.unwrap();
         assert_eq!(&message, b"world");
+    }
+
+    /// The installed service takes as a Start's owner only the process that sent it.
+    #[tokio::test]
+    async fn a_start_may_only_name_its_sender_as_owner() {
+        let name = format!(r"\\.\pipe\kova-owner-test-{}", std::process::id());
+        let (server, _client) = connected(&name).await;
+        let me = std::process::id();
+        assert_eq!(client_pid(&server), Some(me), "Windows names this process as the caller");
+
+        assert!(may_own(me, client_pid(&server), true));
+        assert!(!may_own(4, client_pid(&server), true), "another process, here the System one");
+        assert!(!may_own(me, None, true), "a caller that can't be identified");
+        assert!(may_own(4, client_pid(&server), false), "a console run");
+    }
+
+    /// The same over whole requests, as the installed service answers them.
+    #[tokio::test]
+    async fn the_installed_service_refuses_a_start_naming_another_owner() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(CLIENTS), std::env::current_exe().unwrap().display().to_string()).unwrap();
+        let svc = Arc::new(Service { installed: true, ..service(home.path()) });
+        let ask = |owner_pid: u32| {
+            let svc = svc.clone();
+            async move {
+                let name = format!(r"\\.\pipe\kova-start-test-{}-{owner_pid}", std::process::id());
+                let (server, mut client) = connected(&name).await;
+                let served = tokio::spawn(serve_connection(server, svc));
+                // A file name the service never keeps ends an accepted Start at once.
+                let start = Request::Start { config: String::new(), geodata: Default::default(), owner_pid, files: vec![("x".into(), "x".into())] };
+                client.write_all(format!("{}\n", serde_json::to_string(&start).unwrap()).as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                BufReader::new(&mut client).read_line(&mut reply).await.unwrap();
+                served.await.unwrap();
+                serde_json::from_str::<Response>(&reply).unwrap().error.unwrap()
+            }
+        };
+        let other = ask(4).await;
+        assert!(other.contains("only watches the app"), "{other}");
+        let own = ask(std::process::id()).await;
+        assert!(own.contains("does not keep a file"), "{own}");
+
+        // The same for a Reload; and a request a service doesn't know (as an older one
+        // doesn't know Reload) is answered with an error, not ignored.
+        let say = |line: String, tag: &'static str| {
+            let svc = svc.clone();
+            async move {
+                let name = format!(r"\\.\pipe\kova-reload-test-{}-{tag}", std::process::id());
+                let (server, mut client) = connected(&name).await;
+                let served = tokio::spawn(serve_connection(server, svc));
+                client.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                BufReader::new(&mut client).read_line(&mut reply).await.unwrap();
+                served.await.unwrap();
+                serde_json::from_str::<Response>(&reply).unwrap().error.unwrap()
+            }
+        };
+        let reload = |owner_pid: u32| serde_json::to_string(&Request::Reload { config: String::new(), owner_pid, files: Vec::new() }).unwrap();
+        let other = say(reload(4), "other").await;
+        assert!(other.contains("only takes a new config"), "{other}");
+        let own = say(reload(std::process::id()), "own").await;
+        assert!(own.contains("not running"), "{own}");
+        let unknown = say(r#"{"op":"from_a_newer_kova"}"#.to_string(), "unknown").await;
+        assert!(unknown.starts_with("bad request"), "{unknown}");
+    }
+
+    /// The service stops only after a whole quiet while with nothing at all to do.
+    #[test]
+    fn idleness_is_a_while_with_nothing_to_do() {
+        let start = Instant::now();
+        let at = |s: u64| start + Duration::from_secs(s);
+        let mut clock = IdleClock { since: start, after: Duration::from_secs(300) };
+        let nothing = Work::default();
+        assert!(!clock.due(nothing, at(299)));
+        assert!(clock.due(nothing, at(300)));
+        for work in [
+            Work { requests: 1, ..nothing },
+            Work { changing: true, ..nothing },
+            Work { core: true, ..nothing },
+            Work { owner: true, ..nothing },
+            Work { refreshing: true, ..nothing },
+        ] {
+            let mut clock = IdleClock { since: start, after: Duration::from_secs(300) };
+            assert!(!clock.due(work, at(10_000)), "{work:?}");
+            // The while counts from when that was over.
+            assert!(!clock.due(nothing, at(10_299)), "{work:?}");
+            assert!(clock.due(nothing, at(10_300)), "{work:?}");
+        }
+    }
+
+    /// A running core (connected, or kept for direct connections) and its owner count as
+    /// work, and so does anything holding the service's locks.
+    #[tokio::test]
+    async fn a_core_is_never_idle() {
+        let home = tempfile::tempdir().unwrap();
+        let svc = service(home.path());
+        let idle = |w: Work| w == Work { refreshing: w.refreshing, ..Work::default() };
+        assert!(idle(svc.work()));
+        svc.commit_start(svc.stop_count(), idle_core(home.path()), tokio::spawn(async {}), Owner::open(std::process::id()).unwrap(), session(1)).await.unwrap();
+        let work = svc.work();
+        assert!(work.core && work.owner, "{work:?}");
+        let held = svc.commit.lock().await;
+        assert!(svc.work().changing);
+        drop(held);
+        let held = svc.starting.lock().await;
+        assert!(svc.work().changing);
+        drop(held);
+        svc.stop_core(None).await;
+        assert!(idle(svc.work()), "{:?}", svc.work());
+
+        // A core that ended on its own leaves nothing once it is let go.
+        svc.commit_start(svc.stop_count(), idle_core(home.path()), tokio::spawn(async {}), Owner::open(std::process::id()).unwrap(), session(1)).await.unwrap();
+        svc.core.lock().await.take().unwrap().stop().await;
+        let cmd = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+        let ended = CoreProcess::spawn("mihomo", &cmd, &["/c", "exit"], home.path(), &[], Arc::new(|_, _| {})).unwrap();
+        *svc.core.lock().await = Some(ended);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        svc.reap().await;
+        assert!(idle(svc.work()), "{:?}", svc.work());
+    }
+
+    /// Over the pipe: the service stays while a core runs or a caller is connected, then
+    /// stops by itself; one that must not stop keeps serving.
+    #[tokio::test]
+    async fn an_idle_service_stops_itself() {
+        let home = tempfile::tempdir().unwrap();
+        let name = format!(r"\\.\pipe\kova-idle-test-{}", std::process::id());
+        let svc = Arc::new(service(home.path()));
+        svc.commit_start(svc.stop_count(), idle_core(home.path()), tokio::spawn(async {}), Owner::open(std::process::id()).unwrap(), session(1)).await.unwrap();
+        let idle = |leave: bool, asked: Arc<AtomicUsize>| Idle {
+            after: Duration::from_millis(200),
+            look: Duration::from_millis(20),
+            leave: Box::new(move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                leave
+            }),
+        };
+        let asked = Arc::new(AtomicUsize::new(0));
+        let serving = {
+            let (svc, name, idle) = (svc.clone(), name.clone(), idle(true, asked.clone()));
+            tokio::spawn(async move { serve_on(svc, &name, Some(idle), std::future::pending()).await })
+        };
+        let connect = async || loop {
+            match ClientOptions::new().open(&name) {
+                Ok(c) => return c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!serving.is_finished() && asked.load(Ordering::SeqCst) == 0, "stopped under a running core");
+
+        // A caller that has connected and not yet asked anything holds it too.
+        let mut client = connect().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        svc.stop_core(None).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!serving.is_finished(), "stopped under a request");
+        client.write_all(b"{\"op\":\"status\"}\n").await.unwrap();
+        let mut reply = String::new();
+        BufReader::new(&mut client).read_line(&mut reply).await.unwrap();
+        assert!(serde_json::from_str::<Response>(&reply).unwrap().ok);
+        drop(client);
+
+        tokio::time::timeout(Duration::from_secs(5), serving).await.expect("the idle service stops").unwrap().unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert!(ClientOptions::new().open(&name).is_err(), "its pipe is gone");
+
+        // One that starts with Windows is asked, says no, and keeps serving.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let name = format!(r"\\.\pipe\kova-stays-test-{}", std::process::id());
+        let serving = {
+            let (svc, name, idle) = (svc.clone(), name.clone(), idle(false, asked.clone()));
+            tokio::spawn(async move { serve_on(svc, &name, Some(idle), std::future::pending()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let times = asked.load(Ordering::SeqCst);
+        assert!((1..=4).contains(&times), "asked {times} times, once per quiet while");
+        assert!(!serving.is_finished() && ClientOptions::new().open(&name).is_ok());
+        serving.abort();
     }
 
     /// Mihomo's folder and what is already in it end up open to SYSTEM and administrators

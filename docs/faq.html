@@ -1,0 +1,847 @@
+<!doctype html>
+<!-- Made by scripts/build-docs.mjs from docs/faq*.md. Do not edit by hand. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kova FAQ</title>
+<meta name="description" content="Kova FAQ. Short answers about Kova.">
+<link rel="icon" href="icon.png">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="Kova">
+<meta property="og:title" content="Kova FAQ">
+<meta property="og:description" content="Kova FAQ. Short answers about Kova.">
+<meta property="og:url" content="https://scarletjess77.github.io/kova/faq.html">
+<meta property="og:image" content="https://scarletjess77.github.io/kova/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Onest:wght@400;500;600&family=Unbounded:wght@500&family=Vazirmatn:wght@400;500;600;700&display=swap">
+<style>
+:root {
+  --bg: #09090a; --panel: #17171a; --sunk: #0c0c0e; --line: #242428; --line-2: #323238;
+  --fg: #ededef; --muted: #9b9ba3; --faint: #6c6c75;
+  --accent: #f2f2f4; --accent-fg: #111113; --accent-soft: #232327;
+  --head-bg: rgb(9 9 10 / .82);
+  --f-display: 'Unbounded', 'Vazirmatn', 'Segoe UI', system-ui, sans-serif;
+  --f-ui: 'Onest', 'Vazirmatn', 'Segoe UI', system-ui, sans-serif;
+  --f-mono: 'JetBrains Mono', ui-monospace, Consolas, monospace;
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f4f4f6; --panel: #ffffff; --sunk: #f0f0f2; --line: #e1e1e5; --line-2: #c8c8ce;
+    --fg: #141416; --muted: #5d5d65; --faint: #85858d;
+    --accent: #17171a; --accent-fg: #ffffff; --accent-soft: #e9e9ec;
+    --head-bg: rgb(244 244 246 / .84);
+    color-scheme: light;
+  }
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.65 var(--f-ui); -webkit-font-smoothing: antialiased; }
+a { color: inherit; }
+[hidden] { display: none !important; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.wrap { max-width: 1060px; margin: 0 auto; padding: 0 16px; }
+
+.top { position: sticky; top: 0; z-index: 5; background: var(--head-bg); backdrop-filter: blur(12px); border-bottom: 1px solid var(--line); }
+.top-in { display: flex; align-items: center; gap: 12px; height: 60px; }
+.brand { display: flex; align-items: center; gap: 8px; font: 500 17px var(--f-display); text-decoration: none; }
+.brand img { width: 26px; height: 26px; border-radius: 7px; }
+.spacer { flex: 1; }
+.seg { display: inline-flex; background: var(--sunk); border: 1px solid var(--line); border-radius: 9px; padding: 4px; gap: 2px; }
+.seg button { border: 0; background: none; color: var(--muted); font: 500 13px var(--f-ui); padding: 4px 10px; border-radius: 6px; cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--panel); color: var(--fg); }
+.btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border-radius: 9px; border: 1px solid var(--line-2); text-decoration: none; font-size: 14px; font-weight: 500; }
+.btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+@media (max-width: 420px) { .top-in { gap: 8px; } .seg button { padding: 4px 7px; } .btn { padding: 8px; } }
+
+.layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); gap: 40px; padding: 40px 16px 80px; }
+.toc { position: sticky; top: 84px; align-self: start; max-height: calc(100vh - 100px); overflow-y: auto; display: flex; flex-direction: column; gap: 2px; font-size: 14px; line-height: 1.45; }
+.toc a { color: var(--muted); text-decoration: none; padding: 4px 10px; border-radius: 8px; }
+.toc a:hover { color: var(--fg); background: var(--accent-soft); }
+.toc a.l2 { color: var(--fg); font-weight: 500; margin-top: 6px; }
+.toc a.l3 { padding-inline-start: 22px; font-size: 13px; }
+/* On a phone the contents list the main sections only, so the text starts soon. */
+@media (max-width: 820px) { .layout { grid-template-columns: minmax(0, 1fr); gap: 24px; padding-top: 24px; } .toc { position: static; max-height: none; } .toc a.l3 { display: none; } .toc a.l2 { margin-top: 0; } }
+
+main { min-width: 0; overflow-wrap: break-word; }
+h1 { font: 500 clamp(26px, 5vw, 40px)/1.2 var(--f-display); margin: 0 0 16px; letter-spacing: -.5px; }
+h2 { font: 500 21px/1.35 var(--f-display); margin: 40px 0 12px; scroll-margin-top: 76px; }
+h3 { font-size: 17px; line-height: 1.45; margin: 24px 0 6px; scroll-margin-top: 76px; }
+p, ul { max-width: 720px; }
+ul { padding-inline-start: 24px; }
+li { margin: 4px 0; }
+strong { font-weight: 600; }
+code { font: .9em var(--f-mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 5px; padding: 1px 4px; direction: ltr; unicode-bidi: isolate; }
+.table-scroll { overflow-x: auto; max-width: 760px; margin: 12px 0; }
+table { border-collapse: collapse; width: 100%; font-size: 15px; }
+table.wide { min-width: 520px; }
+th, td { text-align: start; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { color: var(--muted); font-weight: 500; font-size: 14px; }
+footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px; padding: 24px 0 40px; }
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="wrap top-in">
+    <a class="brand" href="./"><img src="icon.png" alt="">Kova</a>
+    <span class="spacer"></span>
+    <div class="seg" role="group" aria-label="Language">
+      <button type="button" data-lang="en" aria-pressed="true">EN</button>
+      <button type="button" data-lang="ru" aria-pressed="false">RU</button>
+      <button type="button" data-lang="fa" aria-pressed="false" lang="fa">FA</button>
+      <button type="button" data-lang="zh" aria-pressed="false" lang="zh">ZH</button>
+    </div>
+    <a class="btn primary" href="./#download" data-en="Download" data-ru="Скачать" data-fa="دانلود" data-zh="下载">Download</a>
+  </div>
+</header>
+
+<div class="wrap layout" data-l="en" lang="en" dir="ltr">
+<nav class="toc" aria-label="Contents">
+<a class="l2" href="#getting-started">Getting started</a>
+<a class="l3" href="#what-is-kova">What is Kova?</a>
+<a class="l3" href="#is-kova-free-does-it-collect-data">Is Kova free? Does it collect data?</a>
+<a class="l3" href="#how-do-i-start">How do I start?</a>
+<a class="l3" href="#how-do-i-import-from-another-app">How do I import from another app?</a>
+<a class="l3" href="#github-is-blocked-where-i-live-can-i-still-use-kova">GitHub is blocked where I live. Can I still use Kova?</a>
+<a class="l3" href="#which-ports-does-kova-use">Which ports does Kova use?</a>
+<a class="l2" href="#connecting">Connecting</a>
+<a class="l3" href="#what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">What is the difference between System proxy, TUN and the kill switch?</a>
+<a class="l3" href="#the-dashboard-says-proxy-only-what-does-it-mean">The Dashboard says &quot;Proxy only&quot;. What does it mean?</a>
+<a class="l3" href="#why-does-a-server-show-no-latency">Why does a server show no latency?</a>
+<a class="l3" href="#why-does-fastest-server-not-switch-at-once">Why does &quot;Fastest server&quot; not switch at once?</a>
+<a class="l3" href="#what-happens-if-my-server-stops-working">What happens if my server stops working?</a>
+<a class="l3" href="#how-do-i-choose-a-server">How do I choose a server?</a>
+<a class="l3" href="#does-switching-server-drop-connections-that-go-direct">Does switching server drop connections that go direct?</a>
+<a class="l3" href="#can-a-game-stay-connected-when-i-disconnect">Can a game stay connected when I disconnect?</a>
+<a class="l2" href="#subscriptions-and-profiles">Subscriptions and profiles</a>
+<a class="l3" href="#does-kova-allow-http-subscriptions">Does Kova allow http:// subscriptions?</a>
+<a class="l3" href="#why-is-my-subscription-refused-or-empty">Why is my subscription refused or empty?</a>
+<a class="l3" href="#how-often-do-subscriptions-update">How often do subscriptions update?</a>
+<a class="l3" href="#can-i-use-several-profiles-at-once">Can I use several profiles at once?</a>
+<a class="l3" href="#can-i-edit-a-profile">Can I edit a profile?</a>
+<a class="l3" href="#why-can-one-profile-run-on-both-mihomo-and-xray">Why can one profile run on both Mihomo and Xray?</a>
+<a class="l3" href="#what-are-mihomo-xray-and-shoes">What are Mihomo, Xray and Shoes?</a>
+<a class="l3" href="#does-kova-support-xhttp-and-reality">Does Kova support XHTTP and Reality?</a>
+<a class="l2" href="#routing-and-rules">Routing and rules</a>
+<a class="l3" href="#how-do-i-route-only-one-app">How do I route only one app?</a>
+<a class="l3" href="#how-do-i-block-or-route-torrents">How do I block or route torrents?</a>
+<a class="l3" href="#why-does-my-rule-not-work">Why does my rule not work?</a>
+<a class="l3" href="#how-do-i-send-ai-services-through-another-country">How do I send AI services through another country?</a>
+<a class="l3" href="#what-is-smart-routing">What is smart routing?</a>
+<a class="l2" href="#tun-and-the-kova-service">TUN and the Kova service</a>
+<a class="l3" href="#why-does-the-kova-service-exist-and-when-does-it-run">Why does the Kova service exist, and when does it run?</a>
+<a class="l3" href="#what-does-repair-or-update-do">What does &quot;Repair or update&quot; do?</a>
+<a class="l3" href="#how-do-i-use-tun-on-linux-and-macos">How do I use TUN on Linux and macOS?</a>
+<a class="l2" href="#privacy-and-security">Privacy and security</a>
+<a class="l3" href="#is-kova-signed-how-do-i-verify-it">Is Kova signed? How do I verify it?</a>
+<a class="l3" href="#where-are-my-profiles-and-logs-stored">Where are my profiles and logs stored?</a>
+<a class="l3" href="#what-does-the-report-from-whats-wrong-contain">What does the report from &quot;What's wrong?&quot; contain?</a>
+<a class="l3" href="#where-do-i-report-a-bug">Where do I report a bug?</a>
+<a class="l3" href="#is-the-kill-switch-enough-to-avoid-leaks">Is the kill switch enough to avoid leaks?</a>
+<a class="l2" href="#troubleshooting">Troubleshooting</a>
+<a class="l3" href="#connected-but-nothing-opens-what-do-i-check">Connected, but nothing opens. What do I check?</a>
+<a class="l3" href="#port-is-already-used">&quot;Port is already used&quot;.</a>
+<a class="l3" href="#anti-dpi-how-does-it-work-and-when-does-it-not-help">Anti-DPI: how does it work and when does it not help?</a>
+<a class="l3" href="#can-i-run-two-copies-of-kova">Can I run two copies of Kova?</a>
+<a class="l2" href="#android">Android</a>
+<a class="l3" href="#how-do-i-choose-which-apps-use-the-vpn">How do I choose which apps use the VPN?</a>
+<a class="l3" href="#how-do-i-use-a-different-server-on-mobile-data">How do I use a different server on mobile data?</a>
+<a class="l3" href="#kova-stops-in-the-background">Kova stops in the background.</a>
+<a class="l3" href="#how-do-i-connect-from-the-quick-settings">How do I connect from the quick settings?</a>
+<a class="l2" href="#updates-and-backups">Updates and backups</a>
+<a class="l3" href="#how-do-i-update-kova-and-the-cores">How do I update Kova and the cores?</a>
+<a class="l3" href="#how-do-i-back-up-and-restore">How do I back up and restore?</a>
+<a class="l3" href="#how-do-i-reset-kova">How do I reset Kova?</a>
+<a class="l3" href="#how-do-i-uninstall">How do I uninstall?</a>
+</nav>
+<main>
+<h1 id="kova-faq">Kova FAQ</h1>
+<p>Short answers about Kova. For every option see <a href="reference.html?lang=en">Kova options reference</a>. For how the parts work see <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md">how-it-works.md</a>. Names in bold are the exact texts in the app.</p>
+<h2 id="getting-started">Getting started</h2>
+<h3 id="what-is-kova">What is Kova?</h3>
+<p>A free VPN client for Windows, macOS, Linux and Android (phones and TV). It runs the Mihomo and Xray cores for you. You add servers from your provider and press the power button. Kova does not sell servers.</p>
+<h3 id="is-kova-free-does-it-collect-data">Is Kova free? Does it collect data?</h3>
+<p>It is free (GPL-3.0-or-later). It has no accounts, ads or telemetry. It contacts only the addresses listed under <strong>Settings → What Kova connects to</strong>: GitHub for updates, your subscription address, and a few services for features you run yourself (exit address, privacy check, speed test, Site check). Subscription updates carry a random device ID made once per install, not a hardware ID.</p>
+<h3 id="how-do-i-start">How do I start?</h3>
+<p>Open <strong>Profiles</strong>, press <strong>Add profile</strong>, paste your subscription link or share links, press <strong>Import</strong>. Then press the power button on the <strong>Dashboard</strong>. On a first start the Dashboard asks <strong>Where are you?</strong> so local sites can go direct.</p>
+<h3 id="how-do-i-import-from-another-app">How do I import from another app?</h3>
+<p>Copy the subscription link or the share links from that app and paste them into <strong>Add profile → Link</strong> (or use <strong>Clipboard</strong>). Kova reads Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard <code>.conf</code>, base64 lists and <code>vless</code>, <code>vmess</code>, <code>trojan</code>, <code>ss</code>, <code>hysteria2</code>, <code>tuic</code>, <code>wireguard</code>, <code>anytls</code>, <code>socks</code> and <code>naive+https</code> links. From a phone, use <strong>QR code</strong> or <strong>Another device</strong>.</p>
+<h3 id="github-is-blocked-where-i-live-can-i-still-use-kova">GitHub is blocked where I live. Can I still use Kova?</h3>
+<p>Yes. The installers carry the cores and the standard routing data. If the routing data cannot be downloaded, Kova connects without the rules that need it, downloads the data through the server, then restarts the connection with every rule. A profile can also be fetched through the proxy (<strong>Update through the proxy</strong>).</p>
+<h3 id="which-ports-does-kova-use">Which ports does Kova use?</h3>
+<p>The proxy port (HTTP and SOCKS5) is <strong>7890</strong> by default; change it in <strong>Settings → Network</strong> (1024 to 65534). Xray profiles also use the port above it, and with <strong>Allow connections from LAN</strong> and Xray the two ports above that. Kova opens other local ports on localhost for its own use (the core controller and helpers); these are picked free at each start.</p>
+<h2 id="connecting">Connecting</h2>
+<h3 id="what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">What is the difference between System proxy, TUN and the kill switch?</h3>
+<ul>
+<li><strong>System proxy</strong> sets the system's proxy to Kova's port. Browsers and most apps follow it. Games and programs that ignore it do not.</li>
+<li><strong>TUN mode</strong> adds a virtual network adapter that captures every app, including games and UDP.</li>
+<li><strong>Kill switch</strong> (beta, desktop) is a safety net: if the connection drops by itself, apps that use the system proxy go offline instead of going out directly, and Kova reconnects. It does not hold programs that ignore the system proxy.</li>
+</ul>
+<h3 id="the-dashboard-says-proxy-only-what-does-it-mean">The Dashboard says &quot;Proxy only&quot;. What does it mean?</h3>
+<p>Kova runs but neither the system proxy nor TUN is on, so apps are not sent through it. Turn on <strong>System proxy</strong> or <strong>TUN mode</strong>, or point an app at the proxy port by hand.</p>
+<h3 id="why-does-a-server-show-no-latency">Why does a server show no latency?</h3>
+<p>It has not been tested yet (press <strong>Test latency</strong> in Proxies or on the Dashboard), the test is running, or it did not answer (shown with a &quot;No answer&quot; hint). Tests go through each server to the <strong>Latency test address</strong> in <strong>Settings → Servers</strong>; if that address is blocked, change it.</p>
+<h3 id="why-does-fastest-server-not-switch-at-once">Why does &quot;Fastest server&quot; not switch at once?</h3>
+<p>It switches only when another server is faster by more than a tolerance, 50 ms by default, to avoid constant moving. Change it with <strong>Switch to a faster server</strong> in <strong>Settings → Network</strong> (the options read <strong>if faster by 10 ms</strong> up to <strong>if faster by 200 ms</strong>, or <strong>Never</strong>; new in 0.3.0). Press <strong>Test latency</strong> to refresh the numbers it uses. A group of this type chooses by itself, so you cannot pin a server in it; use a select group for that.</p>
+<h3 id="what-happens-if-my-server-stops-working">What happens if my server stops working?</h3>
+<p>With <strong>Switch away from a dead node</strong> (on by default) Kova moves to the fastest working server and tells you.</p>
+<h3 id="how-do-i-choose-a-server">How do I choose a server?</h3>
+<p>On the <strong>Dashboard</strong>, <strong>Quick switch</strong>, or on <strong>Proxies</strong> click a server in a select group. Star servers you use often (new in 0.3.0) and press <strong>Favorites</strong> to see only those.</p>
+<h3 id="does-switching-server-drop-connections-that-go-direct">Does switching server drop connections that go direct?</h3>
+<p>No. Switching the server (also the automatic move away from a dead node) ends only the connections that go through the proxy, so they continue on the new server. A program that your rules send <strong>Direct</strong>, such as a game, keeps its connection, with TUN or the system proxy. This holds when Mihomo is the core in front; with the Xray core, Kova restarts it for each switch and every connection ends. Changing the routing mode to <strong>Direct</strong> also keeps them, while <strong>Rule</strong> and <strong>Global</strong> end every open connection, because a direct one may have to move to the proxy; on Android every mode change restarts the core and ends every connection. With Mihomo in front on a computer, changing rules (your rules, presets, torrent clients) does not restart the connection, and new connections follow the new rules. Open connections that the new rules would route otherwise are closed, direct ones too: those the final catch-all rule decided, those whose rule was removed or now sends them elsewhere, and those that a rule now placed before theirs takes, or may take and send another way (the ad block, for one). The rest stay, so give a game its own app rule to keep it connected through rule changes. <strong>Switch to a faster server</strong> and the latency test address change no rules, so none of these are closed for them. Connections through servers from a proxy provider are the exception: Mihomo closes them whenever it loads a new config. Other settings, and any rule change on Android or with the Xray core, still restart the connection, which ends every open connection; <strong>Disconnect</strong> ends them too, unless you keep direct connections alive (next question). With TUN on Windows, an older Kova service also makes Kova restart the connection.</p>
+<h3 id="can-a-game-stay-connected-when-i-disconnect">Can a game stay connected when I disconnect?</h3>
+<p>Yes, if it goes <strong>Direct</strong>. Turn on <strong>Settings &gt; Network &gt; Keep direct connections alive after disconnecting</strong> and choose a <strong>Time limit</strong>. After you disconnect, connections through a server close at once, and Kova keeps its core only for the direct ones that were open, until they end or the time runs out. <strong>Disconnect now</strong> ends them sooner. It is off by default, needs Mihomo in front and is not on Android.</p>
+<h2 id="subscriptions-and-profiles">Subscriptions and profiles</h2>
+<h3 id="does-kova-allow-http-subscriptions">Does Kova allow http:// subscriptions?</h3>
+<p>Yes, both <code>http://</code> and <code>https://</code> addresses are accepted for the subscription itself. Use https where you can, because an http link travels unencrypted. Separately, if a Clash profile points one of its server or rule providers at this computer (localhost, 127.0.0.1 and similar), Kova skips that provider, unless it is on the same host as the subscription.</p>
+<h3 id="why-is-my-subscription-refused-or-empty">Why is my subscription refused or empty?</h3>
+<p>Kova shows the reason. Common ones: &quot;The server refused access (401 or 403). The subscription may have expired&quot;; &quot;Nothing found at that address (404)&quot;; &quot;The server took too long to answer&quot;; &quot;The server sent something that is not a subscription&quot;; &quot;No servers found in it&quot;. A subscription larger than 20 MB is refused. Providers choose the format by User-Agent; if you get the wrong format, try another <strong>User-Agent</strong> in the profile (for example <code>v2rayNG/1.10.0</code>). A provider may also need <strong>Extra headers</strong>.</p>
+<h3 id="how-often-do-subscriptions-update">How often do subscriptions update?</h3>
+<p>The profile's <strong>Auto-update</strong> setting: off, or every 1 hour up to every 3 days. New subscriptions use the provider's interval, or 12 hours. <strong>Update now</strong> and <strong>Update all</strong> run it by hand. An update changes a running connection only when something the connection uses has changed: servers, rules, groups, other settings in the config, or a provider's server list. Changes to servers, rules and groups are loaded into the running core: connections through a server that was removed or changed are closed, as are those through a group that was removed or may now choose otherwise, direct ones too (Mihomo also closes those through any proxy provider's servers), and when the rules changed, so are the open connections, direct ones too, that the new rules would route otherwise (see <strong>Does switching server drop connections that go direct?</strong>). The other connections stay open. The connection restarts, ending every open connection, when other settings in the config changed, when a server run by the Xray or Shoes helper changed, on Android, with the Xray core in front, or when loading fails. With TUN on a computer, or with more than 64 proxy providers, Kova cannot compare the providers' server lists, so every update of a profile that uses proxy providers reconnects. <strong>Update now</strong> and <strong>Update all</strong> work the same way. After a failed update, automatic updating waits 15 minutes, then twice as long after each further failure, up to 6 hours or the update interval if that is shorter. Pressing <strong>Connect</strong> or editing the profile starts the wait over.</p>
+<h3 id="can-i-use-several-profiles-at-once">Can I use several profiles at once?</h3>
+<p>Yes: <strong>Profiles → All profiles → Use all profiles together</strong> merges their servers into one list. Tick which profiles to include.</p>
+<h3 id="can-i-edit-a-profile">Can I edit a profile?</h3>
+<p><strong>Edit config</strong> edits the raw config, checked with Mihomo before saving. For a subscription the next update replaces your edits. Ports, controller and TUN are always managed by Kova.</p>
+<h3 id="why-can-one-profile-run-on-both-mihomo-and-xray">Why can one profile run on both Mihomo and Xray?</h3>
+<p>Mihomo runs in front and handles rules, groups and TUN. Servers only Xray can run (VLESS over XHTTP, Xray's mux, MASQUE) are bridged through a local Xray automatically. <strong>Run on core</strong> can pin a profile to <strong>Mihomo only</strong> or <strong>Xray only</strong>; <strong>Automatic</strong> is the default. Xray only has no live Connections list and no TUN.</p>
+<h3 id="what-are-mihomo-xray-and-shoes">What are Mihomo, Xray and Shoes?</h3>
+<p>Mihomo and Xray are the open source proxy cores Kova drives. Shoes runs NaiveProxy servers, which neither core supports, on Linux and macOS; Kova installs it when a profile needs it.</p>
+<h3 id="does-kova-support-xhttp-and-reality">Does Kova support XHTTP and Reality?</h3>
+<p>Yes. VLESS over XHTTP is run through Xray, and Kova's server details show Reality public key and short ID fields. Kova picks the core for you.</p>
+<h2 id="routing-and-rules">Routing and rules</h2>
+<h3 id="how-do-i-route-only-one-app">How do I route only one app?</h3>
+<p><strong>Rules → Your rules → Route an app...</strong> (desktop), choose the program and press <strong>Proxy</strong>, <strong>Direct</strong> or <strong>Block</strong>, then <strong>Apply</strong>. With the system proxy only programs that use it are affected; <strong>TUN mode</strong> covers all programs. You can also add an <strong>App (process name)</strong> rule, such as <code>steam.exe</code>.</p>
+<h3 id="how-do-i-block-or-route-torrents">How do I block or route torrents?</h3>
+<p><strong>Rules → Torrent clients</strong> (desktop; new in 0.3.0): <strong>Through the proxy</strong>, <strong>Direct</strong> or <strong>Block</strong>. It matches known programs by name (qBittorrent, uTorrent, Transmission, Deluge and others) and only works for traffic that goes through Kova. Many providers forbid torrents; <strong>Through the proxy</strong> can get your account blocked.</p>
+<h3 id="why-does-my-rule-not-work">Why does my rule not work?</h3>
+<p>Rules are checked from the top; the first match wins, and your rules come before presets. Check that <strong>Apply</strong> was pressed, that the mode is <strong>Rule</strong> (<strong>Global</strong> and <strong>Direct</strong> skip rules), and that for an imported Clash profile <strong>Apply to imported Clash profiles</strong> is on. A rule by app only affects traffic that reaches Kova.</p>
+<h3 id="how-do-i-send-ai-services-through-another-country">How do I send AI services through another country?</h3>
+<p>In <strong>Rules → Your rules</strong>, use <strong>ChatGPT, Claude, Gemini and other AI services through</strong> and pick a country.</p>
+<h3 id="what-is-smart-routing">What is smart routing?</h3>
+<p>A beta feature (<strong>Rules → Smart routing</strong>, off by default) that learns sites that fail on their usual path and sends them the way that works. Learned sites expire after 30 days unless you press <strong>Keep</strong>. See <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md#smart-routing-beta">how-it-works.md</a>.</p>
+<h2 id="tun-and-the-kova-service">TUN and the Kova service</h2>
+<h3 id="why-does-the-kova-service-exist-and-when-does-it-run">Why does the Kova service exist, and when does it run?</h3>
+<p>TUN needs system rights. Instead of running the whole app as administrator, Kova installs a small Windows service that only runs Mihomo. It does not run all the time: Kova starts it when a TUN connection needs it, and it stops itself after about five minutes with no connection and nothing to do. Opening Kova or its Settings does not start it. For this, installing lets users signed in at the computer start the service, but not stop or change it. A service installed by an older Kova starts with Windows and goes on doing so until it is installed again, as updating Kova normally does. Setting it up requires Kova to be in a folder only administrators can change, such as Program Files, and the Windows installer refuses any other. If an update says it cannot verify this, uninstall Kova keeping its data and install the new version into Program Files. You can remove the service in <strong>Settings → TUN mode → Remove</strong>.</p>
+<h3 id="what-does-repair-or-update-do">What does &quot;Repair or update&quot; do?</h3>
+<p>It re-installs the service. It appears when the service was installed by another Kova build, or is not running and Kova can’t start it (it is disabled, or an older Kova installed it). Windows asks for administrator approval once.</p>
+<h3 id="how-do-i-use-tun-on-linux-and-macos">How do I use TUN on Linux and macOS?</h3>
+<p>Linux: <strong>Settings → TUN mode → Give rights</strong> (asks for your password once). macOS: TUN needs Kova started with <code>sudo</code> for now; the system proxy works without it.</p>
+<h2 id="privacy-and-security">Privacy and security</h2>
+<h3 id="is-kova-signed-how-do-i-verify-it">Is Kova signed? How do I verify it?</h3>
+<p>Updates are signed, and Kova installs only updates signed with its key. Cores are checked by SHA-256 before installing. The Windows installer is not code-signed yet, so SmartScreen may warn. Downloads come from the repository's Releases page. Whether you can verify a downloaded installer by hand is not confirmed here.</p>
+<h3 id="where-are-my-profiles-and-logs-stored">Where are my profiles and logs stored?</h3>
+<p>In the data folder: <code>%APPDATA%\app.kova.client</code> on Windows (open it with <strong>Settings → App → Data folder</strong>). Set the environment variable <code>KOVA_DATA_DIR</code> to use another folder. Subscriptions are stored encrypted on Windows and readable only by you on Linux and macOS. Log files are in the <code>logs</code> folder: <code>kova.log</code>, the previous one <code>kova.log.1</code>, and <code>crash.log</code>. The Windows service keeps its log only in memory. Core output on the <strong>Logs</strong> page shows only the current run. On Windows the <code>icons</code> folder keeps small pictures of the programs shown in <strong>Route an app</strong>, which also records their names; you can delete it at any time.</p>
+<h3 id="what-does-the-report-from-whats-wrong-contain">What does the report from &quot;What's wrong?&quot; contain?</h3>
+<p><strong>Copy report</strong> (also on the <strong>Logs</strong> page) copies text with the Kova version and system, connection status and any error, main settings (mode, system proxy, TUN, DNS and routing switches, preset names, number of own rules), the active profile's format, node count and core, the check results, the last crash if there was one, and the last 200 log lines. Before copying, Kova replaces links, UUIDs, long tokens, Kova's own secrets and device ID, the names and addresses of your servers, and public IP addresses with placeholders. Read it once before posting.</p>
+<h3 id="where-do-i-report-a-bug">Where do I report a bug?</h3>
+<p>Open an issue on the repository's Issues page and paste the report text from <strong>What's wrong? → Copy report</strong>, with your Kova version and steps. Never post subscription links, server addresses or keys. For a security problem use the private reporting described in <a href="https://github.com/scarletjess77/kova/blob/main/SECURITY.md">SECURITY.md</a>.</p>
+<h3 id="is-the-kill-switch-enough-to-avoid-leaks">Is the kill switch enough to avoid leaks?</h3>
+<p>It holds only the system proxy. Use <strong>TUN mode</strong> to capture all apps, and check <strong>Site check → Privacy check</strong> for DNS and IPv6 leaks. On Android turn on Always-on VPN and <strong>Block connections without VPN</strong>.</p>
+<h2 id="troubleshooting">Troubleshooting</h2>
+<h3 id="connected-but-nothing-opens-what-do-i-check">Connected, but nothing opens. What do I check?</h3>
+<p>Press <strong>What's wrong?</strong> on the Dashboard; it names the failing step and offers a fix. Also try another server, check <strong>System proxy</strong> or <strong>TUN mode</strong> is on, and test the site in <strong>Site check</strong>.</p>
+<h3 id="port-is-already-used">&quot;Port is already used&quot;.</h3>
+<p>Another program uses Kova's port. Close it or choose another <strong>Proxy port</strong> in <strong>Settings → Network</strong>.</p>
+<h3 id="anti-dpi-how-does-it-work-and-when-does-it-not-help">Anti-DPI: how does it work and when does it not help?</h3>
+<p><strong>Anti-DPI</strong> (beta, needs Xray) sends the start of each connection to the server in small pieces, and starts UDP connections (Hysteria2, TUIC) with random bytes, so simpler blocking equipment cannot recognise them. It does not help against whitelists, or against blocking of the server's address.</p>
+<h3 id="can-i-run-two-copies-of-kova">Can I run two copies of Kova?</h3>
+<p>Not on desktop: starting Kova again brings up the window of the one already running. <code>KOVA_DATA_DIR</code> only changes where one copy keeps its data (used in development). If you want a second proxy at the same time, a different <strong>Proxy port</strong> is needed, but running two copies side by side is not confirmed.</p>
+<h2 id="android">Android</h2>
+<h3 id="how-do-i-choose-which-apps-use-the-vpn">How do I choose which apps use the VPN?</h3>
+<p><strong>Settings → VPN → Apps through the VPN</strong>: <strong>All apps</strong>, <strong>Only chosen</strong> or <strong>All but chosen</strong>. Saving reconnects.</p>
+<h3 id="how-do-i-use-a-different-server-on-mobile-data">How do I use a different server on mobile data?</h3>
+<p><strong>Settings → VPN → Server on mobile data</strong>. Kova switches to it on mobile data and back on Wi-Fi.</p>
+<h3 id="kova-stops-in-the-background">Kova stops in the background.</h3>
+<p>Allow it under <strong>Keep running in the background</strong> (<strong>Allow</strong>). Some makers also need Autostart turned on; Settings shows a button on those phones. Android may otherwise stop Kova to save battery.</p>
+<h3 id="how-do-i-connect-from-the-quick-settings">How do I connect from the quick settings?</h3>
+<p>Swipe down twice, tap the pencil and drag the Kova tile in.</p>
+<h2 id="updates-and-backups">Updates and backups</h2>
+<h3 id="how-do-i-update-kova-and-the-cores">How do I update Kova and the cores?</h3>
+<p><strong>Settings → Updates → Check now</strong>, then <strong>Install and restart</strong> (Android: <strong>Download update</strong>). Cores: <strong>Settings → Cores → Check for updates</strong>, then <strong>Update to...</strong> (on Android cores update with the app). Turn on <strong>Get beta versions</strong> for pre-releases.</p>
+<h3 id="how-do-i-back-up-and-restore">How do I back up and restore?</h3>
+<p><strong>Settings → App → Backup → Save...</strong> writes all profiles and settings to one file; add a password to encrypt it. <strong>Restore...</strong> reads it back, on this or another device. The file contains your subscriptions, so keep it private.</p>
+<h3 id="how-do-i-reset-kova">How do I reset Kova?</h3>
+<p>Quit Kova and delete the data folder (see where above). It then starts as new. To undo only appearance, use <strong>Settings → Look → Reset look</strong>. Not confirmed: a single in-app reset button.</p>
+<h3 id="how-do-i-uninstall">How do I uninstall?</h3>
+<p>Use the system's uninstall (Windows installed apps, Android app info, your package manager). Uninstalling Kova removes the Windows service. Whether the data folder is deleted too is not confirmed; delete it by hand to remove all data. If the system proxy is left set after a crash, Kova restores it at the next start.</p>
+</main>
+</div>
+
+<div class="wrap layout" data-l="ru" lang="ru" dir="ltr" hidden>
+<nav class="toc" aria-label="Содержание">
+<a class="l2" href="#getting-started">Начало работы</a>
+<a class="l3" href="#what-is-kova">Что такое Kova?</a>
+<a class="l3" href="#is-kova-free-does-it-collect-data">Kova бесплатна? Она собирает данные?</a>
+<a class="l3" href="#how-do-i-start">С чего начать?</a>
+<a class="l3" href="#how-do-i-import-from-another-app">Как перенести настройки из другого приложения?</a>
+<a class="l3" href="#github-is-blocked-where-i-live-can-i-still-use-kova">У меня заблокирован GitHub. Смогу ли я пользоваться Kova?</a>
+<a class="l3" href="#which-ports-does-kova-use">Какие порты использует Kova?</a>
+<a class="l2" href="#connecting">Подключение</a>
+<a class="l3" href="#what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">В чём разница между системным прокси, TUN и защитой от утечек?</a>
+<a class="l3" href="#the-dashboard-says-proxy-only-what-does-it-mean">На Главной написано «Только прокси». Что это значит?</a>
+<a class="l3" href="#why-does-a-server-show-no-latency">Почему у сервера не показана задержка?</a>
+<a class="l3" href="#why-does-fastest-server-not-switch-at-once">Почему «Самый быстрый сервер» не переключается сразу?</a>
+<a class="l3" href="#what-happens-if-my-server-stops-working">Что будет, если мой сервер перестанет работать?</a>
+<a class="l3" href="#how-do-i-choose-a-server">Как выбрать сервер?</a>
+<a class="l3" href="#does-switching-server-drop-connections-that-go-direct">Обрываются ли при смене сервера соединения, идущие напрямую?</a>
+<a class="l3" href="#can-a-game-stay-connected-when-i-disconnect">Может ли игра остаться на связи, когда я отключаюсь?</a>
+<a class="l2" href="#subscriptions-and-profiles">Подписки и профили</a>
+<a class="l3" href="#does-kova-allow-http-subscriptions">Принимает ли Kova подписки по http://?</a>
+<a class="l3" href="#why-is-my-subscription-refused-or-empty">Почему мою подписку не принимают или она пустая?</a>
+<a class="l3" href="#how-often-do-subscriptions-update">Как часто обновляются подписки?</a>
+<a class="l3" href="#can-i-use-several-profiles-at-once">Можно ли пользоваться несколькими профилями сразу?</a>
+<a class="l3" href="#can-i-edit-a-profile">Можно ли редактировать профиль?</a>
+<a class="l3" href="#why-can-one-profile-run-on-both-mihomo-and-xray">Почему один профиль может работать и на Mihomo, и на Xray?</a>
+<a class="l3" href="#what-are-mihomo-xray-and-shoes">Что такое Mihomo, Xray и Shoes?</a>
+<a class="l3" href="#does-kova-support-xhttp-and-reality">Поддерживает ли Kova XHTTP и Reality?</a>
+<a class="l2" href="#routing-and-rules">Маршрутизация и правила</a>
+<a class="l3" href="#how-do-i-route-only-one-app">Как направить отдельно только одну программу?</a>
+<a class="l3" href="#how-do-i-block-or-route-torrents">Как заблокировать или направить торренты?</a>
+<a class="l3" href="#why-does-my-rule-not-work">Почему не работает моё правило?</a>
+<a class="l3" href="#how-do-i-send-ai-services-through-another-country">Как направить ИИ-сервисы через другую страну?</a>
+<a class="l3" href="#what-is-smart-routing">Что такое умная маршрутизация?</a>
+<a class="l2" href="#tun-and-the-kova-service">TUN и служба Kova</a>
+<a class="l3" href="#why-does-the-kova-service-exist-and-when-does-it-run">Зачем нужна служба Kova и когда она работает?</a>
+<a class="l3" href="#what-does-repair-or-update-do">Что делает «Исправить или обновить»?</a>
+<a class="l3" href="#how-do-i-use-tun-on-linux-and-macos">Как пользоваться TUN в Linux и macOS?</a>
+<a class="l2" href="#privacy-and-security">Приватность и безопасность</a>
+<a class="l3" href="#is-kova-signed-how-do-i-verify-it">Подписана ли Kova? Как это проверить?</a>
+<a class="l3" href="#where-are-my-profiles-and-logs-stored">Где хранятся мои профили и журналы?</a>
+<a class="l3" href="#what-does-the-report-from-whats-wrong-contain">Что содержит отчёт из «Что не так?»?</a>
+<a class="l3" href="#where-do-i-report-a-bug">Куда сообщить об ошибке?</a>
+<a class="l3" href="#is-the-kill-switch-enough-to-avoid-leaks">Хватит ли одной защиты от утечек?</a>
+<a class="l2" href="#troubleshooting">Решение проблем</a>
+<a class="l3" href="#connected-but-nothing-opens-what-do-i-check">Подключено, но ничего не открывается. Что проверить?</a>
+<a class="l3" href="#port-is-already-used">«Порт уже занят».</a>
+<a class="l3" href="#anti-dpi-how-does-it-work-and-when-does-it-not-help">Анти-DPI: как он работает и когда не помогает?</a>
+<a class="l3" href="#can-i-run-two-copies-of-kova">Можно ли запустить две копии Kova?</a>
+<a class="l2" href="#android">Android</a>
+<a class="l3" href="#how-do-i-choose-which-apps-use-the-vpn">Как выбрать, какие приложения используют VPN?</a>
+<a class="l3" href="#how-do-i-use-a-different-server-on-mobile-data">Как использовать другой сервер в мобильной сети?</a>
+<a class="l3" href="#kova-stops-in-the-background">Kova останавливается в фоне.</a>
+<a class="l3" href="#how-do-i-connect-from-the-quick-settings">Как подключаться из быстрых настроек?</a>
+<a class="l2" href="#updates-and-backups">Обновления и резервные копии</a>
+<a class="l3" href="#how-do-i-update-kova-and-the-cores">Как обновить Kova и ядра?</a>
+<a class="l3" href="#how-do-i-back-up-and-restore">Как сделать резервную копию и восстановить?</a>
+<a class="l3" href="#how-do-i-reset-kova">Как сбросить Kova?</a>
+<a class="l3" href="#how-do-i-uninstall">Как удалить Kova?</a>
+</nav>
+<main>
+<h1 id="ru-kova-faq">Kova: вопросы и ответы</h1>
+<p>Краткие ответы о Kova. Все параметры описаны в <a href="reference.html?lang=ru">справочнике параметров</a>. О том, как устроены части приложения, рассказано в <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md">how-it-works.md</a> (на английском). Названия, выделенные жирным, — это точные надписи в приложении.</p>
+<h2 id="ru-getting-started">Начало работы</h2>
+<h3 id="ru-what-is-kova">Что такое Kova?</h3>
+<p>Бесплатный VPN-клиент для Windows, macOS, Linux и Android (телефоны и ТВ). Он сам запускает ядра Mihomo и Xray. Вы добавляете серверы от своего VPN-сервиса и нажимаете кнопку питания. Kova не продаёт серверы.</p>
+<h3 id="ru-is-kova-free-does-it-collect-data">Kova бесплатна? Она собирает данные?</h3>
+<p>Она бесплатна (GPL-3.0-or-later). В ней нет аккаунтов, рекламы и телеметрии. Она обращается только по адресам, перечисленным в <strong>Настройки → Куда подключается Kova</strong>: к GitHub за обновлениями, по адресу вашей подписки и к нескольким сервисам для функций, которые вы запускаете сами (выходной адрес, проверка приватности, тест скорости, проверка сайтов). При обновлении подписки передаётся случайный идентификатор устройства, создаваемый один раз при установке, а не аппаратный идентификатор.</p>
+<h3 id="ru-how-do-i-start">С чего начать?</h3>
+<p>Откройте <strong>Профили</strong>, нажмите <strong>Добавить профиль</strong>, вставьте ссылку на подписку или ссылки на серверы и нажмите <strong>Импортировать</strong>. Затем нажмите кнопку питания на странице <strong>Главная</strong>. При первом запуске там появляется вопрос <strong>Где вы находитесь?</strong>, чтобы местные сайты могли идти напрямую.</p>
+<h3 id="ru-how-do-i-import-from-another-app">Как перенести настройки из другого приложения?</h3>
+<p>Скопируйте в том приложении ссылку на подписку или ссылки на серверы и вставьте их в <strong>Добавить профиль → Ссылка</strong> (или используйте <strong>Буфер обмена</strong>). Kova читает Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard <code>.conf</code>, списки в base64 и ссылки <code>vless</code>, <code>vmess</code>, <code>trojan</code>, <code>ss</code>, <code>hysteria2</code>, <code>tuic</code>, <code>wireguard</code>, <code>anytls</code>, <code>socks</code> и <code>naive+https</code>. С телефона используйте <strong>QR-код</strong> или <strong>Другое устройство</strong>.</p>
+<h3 id="ru-github-is-blocked-where-i-live-can-i-still-use-kova">У меня заблокирован GitHub. Смогу ли я пользоваться Kova?</h3>
+<p>Да. Установщики содержат ядра и стандартные данные маршрутизации. Если данные маршрутизации не удаётся скачать, Kova подключается без правил, которым они нужны, скачивает данные через сервер и перезапускает подключение уже со всеми правилами. Профиль тоже можно получать через прокси (<strong>Обновлять через прокси</strong>).</p>
+<h3 id="ru-which-ports-does-kova-use">Какие порты использует Kova?</h3>
+<p>Порт прокси (HTTP и SOCKS5) по умолчанию <strong>7890</strong>; изменить его можно в разделе <strong>Настройки → Сеть</strong> (от 1024 до 65534). Профили Xray занимают и следующий за ним порт, а при включённом параметре <strong>Разрешить подключения из локальной сети</strong> с Xray — два следующих порта. Для собственных нужд (контроллер ядра и вспомогательные программы) Kova открывает и другие локальные порты на localhost; свободные номера выбираются при каждом запуске.</p>
+<h2 id="ru-connecting">Подключение</h2>
+<h3 id="ru-what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">В чём разница между системным прокси, TUN и защитой от утечек?</h3>
+<ul>
+<li><strong>Системный прокси</strong> прописывает в системе прокси на порт Kova. Его используют браузеры и большинство программ. Игры и программы, которые его игнорируют, — нет.</li>
+<li><strong>Режим TUN</strong> добавляет виртуальный сетевой адаптер, который перехватывает все приложения, включая игры и UDP.</li>
+<li><strong>Защита от утечек</strong> (бета, на компьютере) — это страховка: если соединение оборвётся само, программы, использующие системный прокси, останутся без сети, а не пойдут напрямую, и Kova переподключится. Программы, игнорирующие системный прокси, она не удерживает.</li>
+</ul>
+<h3 id="ru-the-dashboard-says-proxy-only-what-does-it-mean">На Главной написано «Только прокси». Что это значит?</h3>
+<p>Kova работает, но не включены ни системный прокси, ни TUN, поэтому приложения не направляются через неё. Включите <strong>Системный прокси</strong> или <strong>Режим TUN</strong> либо вручную укажите в приложении порт прокси.</p>
+<h3 id="ru-why-does-a-server-show-no-latency">Почему у сервера не показана задержка?</h3>
+<p>Он ещё не проверялся (нажмите <strong>Проверить задержку</strong> в разделе «Прокси» или на Главной), проверка ещё идёт, или сервер не ответил (показывается подсказка «Нет ответа»). Проверка идёт через каждый сервер на адрес из поля <strong>Адрес для проверки задержки</strong> в разделе <strong>Настройки → Серверы</strong>; если этот адрес заблокирован, смените его.</p>
+<h3 id="ru-why-does-fastest-server-not-switch-at-once">Почему «Самый быстрый сервер» не переключается сразу?</h3>
+<p>Он переключается, только когда другой сервер быстрее более чем на заданный допуск (по умолчанию 50 мс), чтобы не прыгать постоянно. Допуск меняется параметром <strong>Переключаться на более быстрый сервер</strong> в <strong>Настройки → Сеть</strong> (варианты от <strong>если быстрее на 10 мс</strong> до <strong>если быстрее на 200 мс</strong> или <strong>Никогда</strong>; новое в 0.3.0). Нажмите <strong>Проверить задержку</strong>, чтобы обновить значения, по которым он выбирает. Группа этого типа выбирает сервер сама, поэтому закрепить в ней сервер нельзя; для этого используйте группу с ручным выбором.</p>
+<h3 id="ru-what-happens-if-my-server-stops-working">Что будет, если мой сервер перестанет работать?</h3>
+<p>При включённом параметре <strong>Уходить с неработающего сервера</strong> (включён по умолчанию) Kova переходит на самый быстрый рабочий сервер и сообщает вам об этом.</p>
+<h3 id="ru-how-do-i-choose-a-server">Как выбрать сервер?</h3>
+<p>Нажмите на сервер на странице <strong>Главная</strong> в блоке <strong>Быстрый выбор</strong> или в разделе <strong>Прокси</strong> в группе с ручным выбором. Отмечайте звёздочкой серверы, которыми часто пользуетесь (новое в 0.3.0), и нажимайте <strong>Избранное</strong>, чтобы видеть только их.</p>
+<h3 id="ru-does-switching-server-drop-connections-that-go-direct">Обрываются ли при смене сервера соединения, идущие напрямую?</h3>
+<p>Нет. Смена сервера (в том числе автоматический уход с неработающего) завершает только соединения, идущие через прокси, и они продолжаются уже на новом сервере. Программа, которую ваши правила направляют <strong>Напрямую</strong>, например игра, сохраняет соединение — и с TUN, и с системным прокси. Это так, когда впереди работает ядро Mihomo; с ядром Xray Kova перезапускает его при каждой смене, и обрываются все соединения. Переключение режима маршрутизации на <strong>Напрямую</strong> тоже сохраняет такие соединения, а <strong>По правилам</strong> и <strong>Глобальный</strong> завершают все открытые соединения, потому что прямому соединению может понадобиться перейти на прокси; на Android любая смена режима перезапускает ядро и обрывает все соединения. Когда на компьютере впереди работает Mihomo, изменение правил (ваших правил, наборов, торрент-клиентов) не перезапускает подключение, а новые соединения следуют новым правилам. Открытые соединения, которые новые правила направили бы иначе, закрываются, в том числе прямые: те, чей маршрут определило последнее правило «всё остальное», те, чьё правило удалено или теперь ведёт в другое место, и те, которые забирает правило, оказавшееся теперь выше их правила, или может забрать и направить иначе (например, блокировка рекламы). Остальные сохраняются, поэтому, чтобы игра не отключалась при изменении правил, задайте ей своё правило для программы. Параметр <strong>Переключаться на более быстрый сервер</strong> и адрес для проверки задержки правил не меняют, поэтому из-за них такие соединения не закрываются. Исключение составляют соединения через серверы источника прокси (proxy provider): Mihomo закрывает их всякий раз, когда загружает новую конфигурацию. Другие настройки, а на Android или с ядром Xray и любое изменение правил, по-прежнему перезапускают подключение, и это обрывает все открытые соединения; <strong>Отключить</strong> тоже их завершает, если не включено сохранение прямых соединений (следующий вопрос). С TUN в Windows более старая служба Kova тоже приводит к тому, что Kova перезапускает подключение.</p>
+<h3 id="ru-can-a-game-stay-connected-when-i-disconnect">Может ли игра остаться на связи, когда я отключаюсь?</h3>
+<p>Да, если она идёт <strong>напрямую</strong>. Включите <strong>Настройки &gt; Сеть &gt; Не рвать прямые соединения при отключении</strong> и выберите <strong>Ограничение по времени</strong>. После отключения соединения через сервер закрываются сразу, а Kova оставляет ядро только для открытых в тот момент прямых соединений — пока они не завершатся или не выйдет срок. <strong>Отключить сейчас</strong> завершает их раньше. По умолчанию выключено, нужно ядро Mihomo впереди, на Android этого нет.</p>
+<h2 id="ru-subscriptions-and-profiles">Подписки и профили</h2>
+<h3 id="ru-does-kova-allow-http-subscriptions">Принимает ли Kova подписки по http://?</h3>
+<p>Да, для самой подписки подходят и адреса <code>http://</code>, и адреса <code>https://</code>. По возможности используйте https, потому что ссылка по http передаётся без шифрования. Отдельно: если в профиле Clash один из источников (provider) серверов или правил указывает на этот же компьютер (localhost, 127.0.0.1 и тому подобное), Kova пропускает такой источник, если только он не на том же узле, что и подписка.</p>
+<h3 id="ru-why-is-my-subscription-refused-or-empty">Почему мою подписку не принимают или она пустая?</h3>
+<p>Kova показывает причину. Самые частые: «Сервер отказал в доступе (401 или 403). Возможно, подписка закончилась»; «По этому адресу ничего нет (404)»; «Сервер слишком долго не отвечал»; «Сервер прислал не подписку»; «Серверов не найдено». Подписка больше 20 МБ не принимается. Провайдеры выбирают формат по User-Agent; если приходит не тот формат, попробуйте другой <strong>User-Agent</strong> в профиле (например, <code>v2rayNG/1.10.0</code>). Провайдеру могут быть нужны и <strong>Дополнительные заголовки</strong>.</p>
+<h3 id="ru-how-often-do-subscriptions-update">Как часто обновляются подписки?</h3>
+<p>Это задаёт параметр профиля <strong>Автообновление</strong>: выключено или с интервалом от 1 часа до 3 дней. Новые подписки используют интервал провайдера или 12 часов. <strong>Обновить сейчас</strong> и <strong>Обновить все</strong> запускают обновление вручную. Обновление меняет активное подключение, только если изменилось то, что оно использует: серверы, правила, группы, другие настройки в конфигурации или список серверов одного из источников (provider). Изменения серверов, правил и групп загружаются в работающее ядро: соединения через удалённый или изменённый сервер закрываются, как и соединения через удалённую или изменённую группу, в том числе прямые (Mihomo закрывает и соединения через серверы любых источников прокси), а если изменились правила, то и те открытые соединения, в том числе прямые, которые новые правила направили бы иначе (см. <strong>Обрываются ли при смене сервера соединения, идущие напрямую?</strong>). Остальные соединения остаются открытыми. Подключение перезапускается, обрывая все открытые соединения, если изменились другие настройки в конфигурации, если изменился сервер, который обслуживает вспомогательное ядро Xray или Shoes, на Android, когда впереди работает ядро Xray, или если загрузить изменения не удалось. С TUN на компьютере или когда источников прокси (proxy provider) больше 64, Kova не может сравнить списки серверов этих источников, поэтому при каждом обновлении профиля с такими источниками Kova переподключается. <strong>Обновить сейчас</strong> и <strong>Обновить все</strong> действуют так же. После неудачного обновления автообновление ждёт 15 минут, а после каждой следующей неудачи — вдвое дольше, но не более 6 часов или интервала обновления, если он короче. Нажатие кнопки <strong>Подключить</strong> или изменение профиля начинает отсчёт заново.</p>
+<h3 id="ru-can-i-use-several-profiles-at-once">Можно ли пользоваться несколькими профилями сразу?</h3>
+<p>Да: <strong>Профили → Все профили → Использовать все профили вместе</strong> объединяет их серверы в один список. Отметьте, какие профили включить.</p>
+<h3 id="ru-can-i-edit-a-profile">Можно ли редактировать профиль?</h3>
+<p><strong>Изменить конфигурацию</strong> позволяет править саму конфигурацию; перед сохранением она проверяется с помощью Mihomo. У подписки следующее обновление заменит ваши правки. Порты, контроллер и TUN всегда задаёт Kova.</p>
+<h3 id="ru-why-can-one-profile-run-on-both-mihomo-and-xray">Почему один профиль может работать и на Mihomo, и на Xray?</h3>
+<p>Впереди работает Mihomo, он отвечает за правила, группы и TUN. Серверы, которые может запускать только Xray (VLESS поверх XHTTP, mux из Xray, MASQUE), автоматически подключаются через локальный мост Xray. Параметр <strong>Запускать на ядре</strong> позволяет закрепить за профилем <strong>Только Mihomo</strong> или <strong>Только Xray</strong>; по умолчанию стоит <strong>Автоматически</strong>. В режиме «Только Xray» нет списка соединений в реальном времени и нет TUN.</p>
+<h3 id="ru-what-are-mihomo-xray-and-shoes">Что такое Mihomo, Xray и Shoes?</h3>
+<p>Mihomo и Xray — ядра прокси с открытым кодом, которыми управляет Kova. Shoes запускает серверы NaiveProxy, которые не поддерживает ни одно из этих ядер, на Linux и macOS; Kova устанавливает его, когда он нужен профилю.</p>
+<h3 id="ru-does-kova-support-xhttp-and-reality">Поддерживает ли Kova XHTTP и Reality?</h3>
+<p>Да. VLESS поверх XHTTP работает через Xray, а в сведениях о сервере Kova есть поля открытого ключа и short ID для Reality. Ядро Kova выбирает за вас.</p>
+<h2 id="ru-routing-and-rules">Маршрутизация и правила</h2>
+<h3 id="ru-how-do-i-route-only-one-app">Как направить отдельно только одну программу?</h3>
+<p><strong>Правила → Ваши правила → Маршрут для программы…</strong> (на компьютере): выберите программу, нажмите <strong>Прокси</strong>, <strong>Напрямую</strong> или <strong>Блокировать</strong>, затем <strong>Применить</strong>. С системным прокси это действует только на программы, которые его используют; <strong>Режим TUN</strong> охватывает все программы. Можно также добавить правило <strong>Приложение (имя процесса)</strong>, например <code>steam.exe</code>.</p>
+<h3 id="ru-how-do-i-block-or-route-torrents">Как заблокировать или направить торренты?</h3>
+<p><strong>Правила → Торрент-клиенты</strong> (на компьютере; новое в 0.3.0): <strong>Через прокси</strong>, <strong>Напрямую</strong> или <strong>Блокировать</strong>. Известные программы определяются по имени (qBittorrent, uTorrent, Transmission, Deluge и другие), и это действует только на трафик, идущий через Kova. Многие VPN-сервисы запрещают торренты; с вариантом <strong>Через прокси</strong> вам могут заблокировать аккаунт.</p>
+<h3 id="ru-why-does-my-rule-not-work">Почему не работает моё правило?</h3>
+<p>Правила проверяются сверху вниз; срабатывает первое подходящее, и ваши правила идут раньше готовых наборов. Проверьте, что нажата кнопка <strong>Применить</strong>, что выбран режим <strong>По правилам</strong> (<strong>Глобальный</strong> и <strong>Напрямую</strong> пропускают правила) и что для импортированного профиля Clash включён параметр <strong>Применять к импортированным профилям Clash</strong>. Правило по программе действует только на трафик, который доходит до Kova.</p>
+<h3 id="ru-how-do-i-send-ai-services-through-another-country">Как направить ИИ-сервисы через другую страну?</h3>
+<p>В <strong>Правила → Ваши правила</strong> воспользуйтесь строкой <strong>ChatGPT, Claude, Gemini и другие ИИ-сервисы через</strong> и выберите страну.</p>
+<h3 id="ru-what-is-smart-routing">Что такое умная маршрутизация?</h3>
+<p>Бета-функция (<strong>Правила → Умная маршрутизация</strong>, по умолчанию выключена), которая запоминает сайты, не открывающиеся обычным путём, и отправляет их туда, где они работают. Запомненные сайты удаляются через 30 дней, если не нажать <strong>Оставить</strong>. Подробнее: <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md#smart-routing-beta">how-it-works.md</a>.</p>
+<h2 id="ru-tun-and-the-kova-service">TUN и служба Kova</h2>
+<h3 id="ru-why-does-the-kova-service-exist-and-when-does-it-run">Зачем нужна служба Kova и когда она работает?</h3>
+<p>Для TUN нужны системные права. Вместо того чтобы запускать всё приложение от имени администратора, Kova устанавливает небольшую службу Windows, которая занимается только запуском и работой Mihomo. Она не работает постоянно: Kova запускает её, когда она нужна для подключения с TUN, а примерно через пять минут без подключения и без дел служба останавливается сама. Открытие Kova или её настроек службу не запускает. Для этого при установке пользователям, вошедшим в систему за этим компьютером, разрешается запускать службу, но не останавливать и не менять её. Служба, установленная более старой Kova, запускается вместе с Windows и продолжает так работать, пока её не установят заново, что обычно происходит при обновлении Kova. Чтобы настроить службу, Kova должна находиться в папке, которую могут изменять только администраторы, например в Program Files; другие папки установщик для Windows отклоняет. Если при обновлении сообщается, что это нельзя проверить, удалите Kova, сохранив её данные, и установите новую версию в Program Files. Удалить службу можно в <strong>Настройки → Режим TUN → Удалить</strong>.</p>
+<h3 id="ru-what-does-repair-or-update-do">Что делает «Исправить или обновить»?</h3>
+<p>Переустанавливает службу. Эта кнопка появляется, когда служба установлена другой сборкой Kova или не запущена и Kova не может её запустить (она отключена или установлена более старой Kova). Windows один раз попросит подтверждение администратора.</p>
+<h3 id="ru-how-do-i-use-tun-on-linux-and-macos">Как пользоваться TUN в Linux и macOS?</h3>
+<p>Linux: <strong>Настройки → Режим TUN → Выдать права</strong> (один раз попросит пароль). macOS: пока что для TUN нужно запускать Kova через <code>sudo</code>; системный прокси работает и без этого.</p>
+<h2 id="ru-privacy-and-security">Приватность и безопасность</h2>
+<h3 id="ru-is-kova-signed-how-do-i-verify-it">Подписана ли Kova? Как это проверить?</h3>
+<p>Обновления подписаны, и Kova устанавливает только обновления, подписанные её ключом. Ядра перед установкой проверяются по SHA-256. Установщик для Windows пока не имеет цифровой подписи кода, поэтому SmartScreen может предупредить. Загрузки берутся со страницы Releases репозитория. Можно ли вручную проверить скачанный установщик, здесь не подтверждено.</p>
+<h3 id="ru-where-are-my-profiles-and-logs-stored">Где хранятся мои профили и журналы?</h3>
+<p>В папке данных: <code>%APPDATA%\app.kova.client</code> в Windows (открывается через <strong>Настройки → Приложение → Папка данных</strong>). Чтобы использовать другую папку, задайте переменную окружения <code>KOVA_DATA_DIR</code>. Подписки в Windows хранятся зашифрованными, а в Linux и macOS доступны для чтения только вам. Файлы журналов лежат в папке <code>logs</code>: <code>kova.log</code>, предыдущий <code>kova.log.1</code> и <code>crash.log</code>. Служба Windows держит свой журнал только в памяти. Вывод ядра на странице <strong>Журнал</strong> показывает только текущий запуск. В Windows в папке <code>icons</code> хранятся маленькие значки программ, показанных в окне <strong>Маршрут для программы</strong>, и вместе с ними записываются их названия; эту папку можно удалить в любой момент.</p>
+<h3 id="ru-what-does-the-report-from-whats-wrong-contain">Что содержит отчёт из «Что не так?»?</h3>
+<p><strong>Скопировать отчёт</strong> (есть и на странице <strong>Журнал</strong>) копирует текст: версию Kova и системы, состояние подключения и ошибку, если она есть, основные настройки (режим, системный прокси, TUN, переключатели DNS и маршрутизации, названия наборов, количество своих правил), формат, число серверов и ядро активного профиля, результаты проверок, последний сбой, если он был, и последние 200 строк журнала. Перед копированием Kova заменяет заглушками ссылки, UUID, длинные токены, собственные секреты и идентификатор устройства Kova, названия и адреса ваших серверов и публичные IP-адреса. Прочитайте отчёт один раз перед тем, как его публиковать.</p>
+<h3 id="ru-where-do-i-report-a-bug">Куда сообщить об ошибке?</h3>
+<p>Откройте issue на странице Issues репозитория и вставьте текст отчёта из <strong>Что не так? → Скопировать отчёт</strong>, добавив версию Kova и шаги для повторения. Никогда не публикуйте ссылки на подписки, адреса серверов и ключи. О проблемах безопасности сообщайте приватно, как описано в <a href="https://github.com/scarletjess77/kova/blob/main/SECURITY.md">SECURITY.md</a> (на английском).</p>
+<h3 id="ru-is-the-kill-switch-enough-to-avoid-leaks">Хватит ли одной защиты от утечек?</h3>
+<p>Она удерживает только системный прокси. Чтобы перехватывать все приложения, используйте <strong>Режим TUN</strong>, а утечки DNS и IPv6 проверяйте в <strong>Проверка сайтов → Проверка приватности</strong>. На Android включите «Постоянный VPN» и <strong>Блокировать соединения без VPN</strong>.</p>
+<h2 id="ru-troubleshooting">Решение проблем</h2>
+<h3 id="ru-connected-but-nothing-opens-what-do-i-check">Подключено, но ничего не открывается. Что проверить?</h3>
+<p>Нажмите <strong>Что не так?</strong> на Главной: проверка назовёт шаг, на котором происходит сбой, и предложит исправление. Также попробуйте другой сервер, убедитесь, что включён <strong>Системный прокси</strong> или <strong>Режим TUN</strong>, и проверьте сайт в разделе <strong>Проверка сайтов</strong>.</p>
+<h3 id="ru-port-is-already-used">«Порт уже занят».</h3>
+<p>Порт Kova использует другая программа. Закройте её или выберите другой <strong>Порт прокси</strong> в <strong>Настройки → Сеть</strong>.</p>
+<h3 id="ru-anti-dpi-how-does-it-work-and-when-does-it-not-help">Анти-DPI: как он работает и когда не помогает?</h3>
+<p><strong>Анти-DPI</strong> (бета, нужен Xray) отправляет начало каждого соединения с сервером маленькими частями, а UDP-соединения (Hysteria2, TUIC) начинает случайными байтами, чтобы простое оборудование блокировок не могло их распознать. Он не помогает против белых списков и против блокировки адреса сервера.</p>
+<h3 id="ru-can-i-run-two-copies-of-kova">Можно ли запустить две копии Kova?</h3>
+<p>На компьютере нельзя: повторный запуск Kova открывает окно уже работающей копии. <code>KOVA_DATA_DIR</code> меняет только место, где одна копия хранит свои данные (используется при разработке). Если нужен второй прокси одновременно, потребуется другой <strong>Порт прокси</strong>, но работа двух копий рядом не подтверждена.</p>
+<h2 id="ru-android">Android</h2>
+<h3 id="ru-how-do-i-choose-which-apps-use-the-vpn">Как выбрать, какие приложения используют VPN?</h3>
+<p><strong>Настройки → VPN → Приложения через VPN</strong>: <strong>Все приложения</strong>, <strong>Только выбранные</strong> или <strong>Все, кроме выбранных</strong>. Сохранение переподключает.</p>
+<h3 id="ru-how-do-i-use-a-different-server-on-mobile-data">Как использовать другой сервер в мобильной сети?</h3>
+<p><strong>Настройки → VPN → Сервер в мобильной сети</strong>. Kova переключается на него в мобильной сети и обратно в Wi-Fi.</p>
+<h3 id="ru-kova-stops-in-the-background">Kova останавливается в фоне.</h3>
+<p>Разрешите ей работать в пункте <strong>Работа в фоне</strong> (<strong>Разрешить</strong>). Некоторым производителям нужен ещё и включённый автозапуск; на таких телефонах в настройках есть кнопка. Иначе Android может останавливать Kova ради экономии батареи.</p>
+<h3 id="ru-how-do-i-connect-from-the-quick-settings">Как подключаться из быстрых настроек?</h3>
+<p>Дважды проведите сверху вниз, нажмите на карандаш и перетащите плитку Kova в панель.</p>
+<h2 id="ru-updates-and-backups">Обновления и резервные копии</h2>
+<h3 id="ru-how-do-i-update-kova-and-the-cores">Как обновить Kova и ядра?</h3>
+<p><strong>Настройки → Обновления → Проверить сейчас</strong>, затем <strong>Установить и перезапустить</strong> (на Android: <strong>Скачать обновление</strong>). Ядра: <strong>Настройки → Ядра → Проверить обновления</strong>, затем <strong>Обновить до…</strong> (на Android ядра обновляются вместе с приложением). Для предварительных версий включите <strong>Получать бета-версии</strong>.</p>
+<h3 id="ru-how-do-i-back-up-and-restore">Как сделать резервную копию и восстановить?</h3>
+<p><strong>Настройки → Приложение → Резервная копия → Сохранить…</strong> записывает все профили и настройки в один файл; чтобы зашифровать его, задайте пароль. <strong>Восстановить…</strong> читает его обратно на этом или другом устройстве. В файле есть ваши подписки, поэтому не передавайте его посторонним.</p>
+<h3 id="ru-how-do-i-reset-kova">Как сбросить Kova?</h3>
+<p>Выйдите из Kova и удалите папку данных (где она находится, см. выше). После этого приложение запустится как новое. Чтобы отменить только изменения внешнего вида, используйте <strong>Настройки → Внешний вид → Сбросить вид</strong>. Не подтверждено: единая кнопка сброса внутри приложения.</p>
+<h3 id="ru-how-do-i-uninstall">Как удалить Kova?</h3>
+<p>Используйте стандартное удаление системы (список установленных приложений Windows, сведения о приложении в Android, ваш менеджер пакетов). При удалении Kova удаляется и служба Windows. Удаляется ли вместе с этим папка данных, не подтверждено; чтобы убрать все данные, удалите её вручную. Если после сбоя в системе остался настроенный прокси, Kova восстановит прежние настройки при следующем запуске.</p>
+</main>
+</div>
+
+<div class="wrap layout" data-l="fa" lang="fa" dir="rtl" hidden>
+<nav class="toc" aria-label="فهرست">
+<a class="l2" href="#getting-started">شروع کار</a>
+<a class="l3" href="#what-is-kova">برنامهٔ Kova چیست؟</a>
+<a class="l3" href="#is-kova-free-does-it-collect-data">آیا Kova رایگان است؟ داده جمع می‌کند؟</a>
+<a class="l3" href="#how-do-i-start">چطور شروع کنم؟</a>
+<a class="l3" href="#how-do-i-import-from-another-app">چطور از برنامهٔ دیگری وارد کنم؟</a>
+<a class="l3" href="#github-is-blocked-where-i-live-can-i-still-use-kova">سایت GitHub جایی که زندگی می‌کنم مسدود است. باز هم می‌توانم از Kova استفاده کنم؟</a>
+<a class="l3" href="#which-ports-does-kova-use">برنامهٔ Kova از کدام پورت‌ها استفاده می‌کند؟</a>
+<a class="l2" href="#connecting">اتصال</a>
+<a class="l3" href="#what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">تفاوت پراکسی سیستم، TUN و کلید قطع اضطراری چیست؟</a>
+<a class="l3" href="#the-dashboard-says-proxy-only-what-does-it-mean">داشبورد نوشته «فقط پراکسی». یعنی چه؟</a>
+<a class="l3" href="#why-does-a-server-show-no-latency">چرا یک سرور تأخیری نشان نمی‌دهد؟</a>
+<a class="l3" href="#why-does-fastest-server-not-switch-at-once">چرا «سریع‌ترین سرور» بلافاصله عوض نمی‌شود؟</a>
+<a class="l3" href="#what-happens-if-my-server-stops-working">اگر سرورم از کار بیفتد چه می‌شود؟</a>
+<a class="l3" href="#how-do-i-choose-a-server">چطور سرور انتخاب کنم؟</a>
+<a class="l3" href="#does-switching-server-drop-connections-that-go-direct">آیا تغییر سرور اتصال‌هایی را که مستقیم می‌روند قطع می‌کند؟</a>
+<a class="l3" href="#can-a-game-stay-connected-when-i-disconnect">آیا وقتی اتصال را قطع می‌کنم بازی می‌تواند وصل بماند؟</a>
+<a class="l2" href="#subscriptions-and-profiles">اشتراک‌ها و پروفایل‌ها</a>
+<a class="l3" href="#does-kova-allow-http-subscriptions">آیا Kova اشتراک‌های http:// را می‌پذیرد؟</a>
+<a class="l3" href="#why-is-my-subscription-refused-or-empty">چرا اشتراکم رد می‌شود یا خالی است؟</a>
+<a class="l3" href="#how-often-do-subscriptions-update">اشتراک‌ها هر چند وقت به‌روز می‌شوند؟</a>
+<a class="l3" href="#can-i-use-several-profiles-at-once">می‌توانم چند پروفایل را هم‌زمان استفاده کنم؟</a>
+<a class="l3" href="#can-i-edit-a-profile">می‌توانم یک پروفایل را ویرایش کنم؟</a>
+<a class="l3" href="#why-can-one-profile-run-on-both-mihomo-and-xray">چرا یک پروفایل می‌تواند هم روی Mihomo و هم روی Xray اجرا شود؟</a>
+<a class="l3" href="#what-are-mihomo-xray-and-shoes">منظور از Mihomo، Xray و Shoes چیست؟</a>
+<a class="l3" href="#does-kova-support-xhttp-and-reality">آیا Kova از XHTTP و Reality پشتیبانی می‌کند؟</a>
+<a class="l2" href="#routing-and-rules">مسیریابی و قوانین</a>
+<a class="l3" href="#how-do-i-route-only-one-app">چطور فقط یک برنامه را مسیریابی کنم؟</a>
+<a class="l3" href="#how-do-i-block-or-route-torrents">چطور تورنت‌ها را مسدود یا مسیریابی کنم؟</a>
+<a class="l3" href="#why-does-my-rule-not-work">چرا قانونم کار نمی‌کند؟</a>
+<a class="l3" href="#how-do-i-send-ai-services-through-another-country">چطور سرویس‌های هوش مصنوعی را از طریق کشور دیگری بفرستم؟</a>
+<a class="l3" href="#what-is-smart-routing">مسیریابی هوشمند چیست؟</a>
+<a class="l2" href="#tun-and-the-kova-service">حالت TUN و سرویس Kova</a>
+<a class="l3" href="#why-does-the-kova-service-exist-and-when-does-it-run">سرویس Kova برای چیست و چه وقت اجرا می‌شود؟</a>
+<a class="l3" href="#what-does-repair-or-update-do">«تعمیر یا به‌روزرسانی» چه می‌کند؟</a>
+<a class="l3" href="#how-do-i-use-tun-on-linux-and-macos">چطور از TUN در لینوکس و macOS استفاده کنم؟</a>
+<a class="l2" href="#privacy-and-security">حریم خصوصی و امنیت</a>
+<a class="l3" href="#is-kova-signed-how-do-i-verify-it">آیا Kova امضا شده است؟ چطور آن را بررسی کنم؟</a>
+<a class="l3" href="#where-are-my-profiles-and-logs-stored">پروفایل‌ها و گزارش‌هایم کجا ذخیره می‌شوند؟</a>
+<a class="l3" href="#what-does-the-report-from-whats-wrong-contain">گزارشِ «مشکل چیست؟» چه چیزهایی دارد؟</a>
+<a class="l3" href="#where-do-i-report-a-bug">اشکال را کجا گزارش کنم؟</a>
+<a class="l3" href="#is-the-kill-switch-enough-to-avoid-leaks">آیا کلید قطع اضطراری برای جلوگیری از نشت کافی است؟</a>
+<a class="l2" href="#troubleshooting">رفع اشکال</a>
+<a class="l3" href="#connected-but-nothing-opens-what-do-i-check">وصل است اما هیچ‌چیز باز نمی‌شود. چه چیزی را بررسی کنم؟</a>
+<a class="l3" href="#port-is-already-used">«پورت از قبل در حال استفاده است».</a>
+<a class="l3" href="#anti-dpi-how-does-it-work-and-when-does-it-not-help">ضد DPI چطور کار می‌کند و کِی کمکی نمی‌کند؟</a>
+<a class="l3" href="#can-i-run-two-copies-of-kova">می‌توانم دو نسخه از Kova را اجرا کنم؟</a>
+<a class="l2" href="#android">اندروید</a>
+<a class="l3" href="#how-do-i-choose-which-apps-use-the-vpn">چطور انتخاب کنم کدام برنامه‌ها از VPN استفاده کنند؟</a>
+<a class="l3" href="#how-do-i-use-a-different-server-on-mobile-data">چطور روی دادهٔ همراه از سرور دیگری استفاده کنم؟</a>
+<a class="l3" href="#kova-stops-in-the-background">برنامهٔ Kova در پس‌زمینه متوقف می‌شود.</a>
+<a class="l3" href="#how-do-i-connect-from-the-quick-settings">چطور از تنظیمات سریع وصل شوم؟</a>
+<a class="l2" href="#updates-and-backups">به‌روزرسانی‌ها و پشتیبان</a>
+<a class="l3" href="#how-do-i-update-kova-and-the-cores">چطور Kova و هسته‌ها را به‌روز کنم؟</a>
+<a class="l3" href="#how-do-i-back-up-and-restore">چطور پشتیبان بگیرم و بازگردانی کنم؟</a>
+<a class="l3" href="#how-do-i-reset-kova">چطور Kova را بازنشانی کنم؟</a>
+<a class="l3" href="#how-do-i-uninstall">چطور Kova را حذف نصب کنم؟</a>
+</nav>
+<main>
+<h1 id="fa-kova-faq">پرسش‌های متداول Kova</h1>
+<p>پاسخ‌های کوتاه دربارهٔ Kova. برای همهٔ گزینه‌ها <a href="reference.html?lang=fa">مرجع گزینه‌ها</a> را ببینید. برای اینکه بدانید بخش‌ها چطور کار می‌کنند <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md">how-it-works.md</a> (به انگلیسی) را ببینید. نام‌هایی که پررنگ نوشته شده‌اند دقیقاً همان متن‌های داخل برنامه‌اند.</p>
+<h2 id="fa-getting-started">شروع کار</h2>
+<h3 id="fa-what-is-kova">برنامهٔ Kova چیست؟</h3>
+<p>یک کلاینت VPN رایگان برای ویندوز، macOS، لینوکس و اندروید (گوشی و تلویزیون). هسته‌های Mihomo و Xray را خودش برایتان اجرا می‌کند. سرورهای ارائه‌دهنده‌تان را اضافه می‌کنید و دکمهٔ روشن/خاموش را می‌زنید. Kova سرور نمی‌فروشد.</p>
+<h3 id="fa-is-kova-free-does-it-collect-data">آیا Kova رایگان است؟ داده جمع می‌کند؟</h3>
+<p>رایگان است (GPL-3.0-or-later). حساب کاربری، تبلیغ و تله‌متری ندارد. فقط با نشانی‌هایی ارتباط می‌گیرد که در <strong>تنظیمات ← Kova به چه چیزهایی وصل می‌شود</strong> فهرست شده‌اند: GitHub برای به‌روزرسانی‌ها، نشانی اشتراک شما، و چند سرویس برای قابلیت‌هایی که خودتان اجرا می‌کنید (نشانی خروج، بررسی حریم خصوصی، آزمون سرعت، بررسی سایت). به‌روزرسانی اشتراک یک شناسهٔ تصادفی دستگاه می‌فرستد که هنگام هر نصب یک بار ساخته می‌شود، نه شناسهٔ سخت‌افزاری.</p>
+<h3 id="fa-how-do-i-start">چطور شروع کنم؟</h3>
+<p><strong>پروفایل‌ها</strong> را باز کنید، <strong>افزودن پروفایل</strong> را بزنید، لینک اشتراک یا لینک‌های اشتراک‌گذاری را جای‌گذاری کنید و <strong>وارد کردن</strong> را بزنید. سپس دکمهٔ روشن/خاموش را در <strong>داشبورد</strong> بزنید. در اولین اجرا، داشبورد می‌پرسد <strong>کجا هستید؟</strong> تا سایت‌های داخلی بتوانند مستقیم بروند.</p>
+<h3 id="fa-how-do-i-import-from-another-app">چطور از برنامهٔ دیگری وارد کنم؟</h3>
+<p>لینک اشتراک یا لینک‌های اشتراک‌گذاری را از آن برنامه کپی کنید و در <strong>افزودن پروفایل ← لینک</strong> جای‌گذاری کنید (یا از <strong>کلیپ‌بورد</strong> استفاده کنید). Kova قالب‌های Clash/Mihomo YAML، sing-box JSON، Xray JSON، WireGuard <code>.conf</code>، فهرست‌های base64 و لینک‌های <code>vless</code>، <code>vmess</code>، <code>trojan</code>، <code>ss</code>، <code>hysteria2</code>، <code>tuic</code>، <code>wireguard</code>، <code>anytls</code>، <code>socks</code> و <code>naive+https</code> را می‌خواند. از گوشی، از <strong>کد QR</strong> یا <strong>دستگاه دیگر</strong> استفاده کنید.</p>
+<h3 id="fa-github-is-blocked-where-i-live-can-i-still-use-kova">سایت GitHub جایی که زندگی می‌کنم مسدود است. باز هم می‌توانم از Kova استفاده کنم؟</h3>
+<p>بله. نصب‌کننده‌ها هسته‌ها و داده‌های مسیریابی استاندارد را همراه خود دارند. اگر داده‌های مسیریابی دانلود نشوند، Kova بدون قوانینی که به آن‌ها نیاز دارند وصل می‌شود، داده‌ها را از طریق سرور دانلود می‌کند و سپس اتصال را با همهٔ قوانین دوباره راه‌اندازی می‌کند. پروفایل را هم می‌توان از طریق پراکسی دریافت کرد (<strong>به‌روزرسانی از طریق پراکسی</strong>).</p>
+<h3 id="fa-which-ports-does-kova-use">برنامهٔ Kova از کدام پورت‌ها استفاده می‌کند؟</h3>
+<p>پورت پراکسی (HTTP و SOCKS5) به‌طور پیش‌فرض <strong>7890</strong> است؛ آن را در <strong>تنظیمات ← شبکه</strong> تغییر دهید (از 1024 تا 65534). پروفایل‌های Xray از پورت بعدی آن هم استفاده می‌کنند، و با روشن بودن <strong>اجازهٔ اتصال از شبکهٔ محلی</strong> همراه Xray، از دو پورت بعد از آن. Kova برای کار خودش (کنترلر هسته و برنامه‌های کمکی) پورت‌های محلی دیگری هم روی localhost باز می‌کند؛ این پورت‌ها در هر بار اجرا از میان پورت‌های آزاد انتخاب می‌شوند.</p>
+<h2 id="fa-connecting">اتصال</h2>
+<h3 id="fa-what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">تفاوت پراکسی سیستم، TUN و کلید قطع اضطراری چیست؟</h3>
+<ul>
+<li><strong>پراکسی سیستم</strong> پراکسی سیستم‌عامل را روی پورت Kova تنظیم می‌کند. مرورگرها و بیشتر برنامه‌ها از آن پیروی می‌کنند. بازی‌ها و برنامه‌هایی که آن را نادیده می‌گیرند، نه.</li>
+<li><strong>حالت TUN</strong> یک آداپتور شبکهٔ مجازی اضافه می‌کند که ترافیک همهٔ برنامه‌ها را می‌گیرد، از جمله بازی‌ها و UDP.</li>
+<li><strong>کلید قطع اضطراری</strong> (بتا، رایانه) یک تور ایمنی است: اگر اتصال خودبه‌خود قطع شود، برنامه‌هایی که از پراکسی سیستم استفاده می‌کنند به‌جای بیرون رفتن مستقیم آفلاین می‌شوند و Kova دوباره وصل می‌شود. برنامه‌هایی را که پراکسی سیستم را نادیده می‌گیرند نگه نمی‌دارد.</li>
+</ul>
+<h3 id="fa-the-dashboard-says-proxy-only-what-does-it-mean">داشبورد نوشته «فقط پراکسی». یعنی چه؟</h3>
+<p>برنامهٔ Kova در حال اجراست اما نه پراکسی سیستم روشن است و نه TUN، پس برنامه‌ها از آن عبور داده نمی‌شوند. <strong>پراکسی سیستم</strong> یا <strong>حالت TUN</strong> را روشن کنید، یا یک برنامه را دستی به پورت پراکسی وصل کنید.</p>
+<h3 id="fa-why-does-a-server-show-no-latency">چرا یک سرور تأخیری نشان نمی‌دهد؟</h3>
+<p>هنوز آزمایش نشده است (در «پراکسی‌ها» یا داشبورد <strong>آزمون تأخیر</strong> را بزنید)، آزمون در حال اجراست، یا پاسخی نداده است (با راهنمای «بدون پاسخ» نشان داده می‌شود). آزمون‌ها از طریق هر سرور به <strong>نشانی آزمایش تأخیر</strong> در <strong>تنظیمات ← سرورها</strong> می‌روند؛ اگر آن نشانی مسدود است، عوضش کنید.</p>
+<h3 id="fa-why-does-fastest-server-not-switch-at-once">چرا «سریع‌ترین سرور» بلافاصله عوض نمی‌شود؟</h3>
+<p>فقط وقتی عوض می‌شود که سرور دیگری بیش از یک حد مجاز سریع‌تر باشد (به‌طور پیش‌فرض 50 ms)، تا مدام جابه‌جا نشود. این مقدار را با <strong>تغییر به سرور سریع‌تر</strong> در <strong>تنظیمات ← شبکه</strong> تغییر دهید (گزینه‌ها از <strong>اگر 10 ms سریع‌تر باشد</strong> تا <strong>اگر 200 ms سریع‌تر باشد</strong> هستند، یا <strong>هرگز</strong>؛ جدید در 0.3.0). برای تازه کردن عددهایی که استفاده می‌کند <strong>آزمون تأخیر</strong> را بزنید. گروهی از این نوع خودش انتخاب می‌کند، پس نمی‌توانید سروری را در آن ثابت کنید؛ برای این کار از یک گروه انتخابی استفاده کنید.</p>
+<h3 id="fa-what-happens-if-my-server-stops-working">اگر سرورم از کار بیفتد چه می‌شود؟</h3>
+<p>با <strong>رها کردن سرور ازکارافتاده</strong> (به‌طور پیش‌فرض روشن است) Kova به سریع‌ترین سرور سالم می‌رود و به شما اطلاع می‌دهد.</p>
+<h3 id="fa-how-do-i-choose-a-server">چطور سرور انتخاب کنم؟</h3>
+<p>در <strong>داشبورد</strong> از <strong>تعویض سریع</strong>، یا در <strong>پراکسی‌ها</strong> روی سروری در یک گروه انتخابی کلیک کنید. سرورهایی را که زیاد استفاده می‌کنید ستاره‌دار کنید (جدید در 0.3.0) و <strong>علاقه‌مندی‌ها</strong> را بزنید تا فقط همان‌ها را ببینید.</p>
+<h3 id="fa-does-switching-server-drop-connections-that-go-direct">آیا تغییر سرور اتصال‌هایی را که مستقیم می‌روند قطع می‌کند؟</h3>
+<p>نه. تغییر سرور (و نیز جابه‌جایی خودکار از سرور ازکارافتاده) فقط اتصال‌هایی را که از پراکسی می‌گذرند پایان می‌دهد تا روی سرور تازه ادامه پیدا کنند. برنامه‌ای که قوانین شما آن را <strong>مستقیم</strong> می‌فرستند، مثلاً یک بازی، اتصالش را نگه می‌دارد، چه با TUN و چه با پراکسی سیستم. این وقتی درست است که Mihomo هستهٔ جلویی باشد؛ با هستهٔ Xray، برنامهٔ Kova در هر تغییر آن را دوباره راه‌اندازی می‌کند و همهٔ اتصال‌ها قطع می‌شوند. تغییر حالت مسیریابی به <strong>مستقیم</strong> هم آن‌ها را نگه می‌دارد، در حالی که <strong>قوانین</strong> و <strong>سراسری</strong> همهٔ اتصال‌های باز را پایان می‌دهند، چون ممکن است یک اتصال مستقیم لازم باشد به پراکسی منتقل شود؛ در اندروید هر تغییر حالت هسته را دوباره راه‌اندازی می‌کند و همهٔ اتصال‌ها را قطع می‌کند. وقتی روی رایانه Mihomo هستهٔ جلویی است، تغییر قوانین (قوانین خودتان، پیش‌تنظیم‌ها، کلاینت‌های تورنت) اتصال را دوباره راه‌اندازی نمی‌کند و اتصال‌های تازه از قوانین تازه پیروی می‌کنند. از اتصال‌های باز، آن‌هایی که قوانین تازه مسیر دیگری به آن‌ها می‌دهند بسته می‌شوند، حتی اتصال‌های مستقیم: آن‌هایی که قانون پایانیِ «همهٔ موارد دیگر» مسیرشان را تعیین کرده است، آن‌هایی که قانونشان حذف شده یا اکنون آن‌ها را جای دیگری می‌فرستد، و آن‌هایی که قانونی که اکنون پیش از قانونشان قرار گرفته آن‌ها را می‌گیرد، یا ممکن است بگیرد و مسیر دیگری به آن‌ها بدهد (مثلاً مسدودسازی تبلیغات). بقیه می‌مانند، پس برای اینکه یک بازی با تغییر قوانین قطع نشود، قانون برنامهٔ خودش را به آن بدهید. <strong>تغییر به سرور سریع‌تر</strong> و نشانی آزمایش تأخیر قانونی را تغییر نمی‌دهند، بنابراین به خاطر آن‌ها چنین اتصال‌هایی بسته نمی‌شوند. استثنا اتصال‌هایی است که از سرورهای یک منبع پراکسی (proxy provider) می‌گذرند: Mihomo هر بار که پیکربندی تازه‌ای بارگذاری می‌کند آن‌ها را می‌بندد. تنظیمات دیگر، و در اندروید یا با هستهٔ Xray هر تغییر قانون، همچنان اتصال را دوباره راه‌اندازی می‌کنند و این همهٔ اتصال‌های باز را پایان می‌دهد؛ <strong>قطع اتصال</strong> هم آن‌ها را پایان می‌دهد، مگر اینکه نگه‌داشتن اتصال‌های مستقیم روشن باشد (پرسش بعدی). با TUN روی ویندوز، سرویس قدیمی‌تر Kova هم باعث می‌شود Kova اتصال را دوباره راه‌اندازی کند.</p>
+<h3 id="fa-can-a-game-stay-connected-when-i-disconnect">آیا وقتی اتصال را قطع می‌کنم بازی می‌تواند وصل بماند؟</h3>
+<p>بله، اگر <strong>مستقیم</strong> برود. <strong>تنظیمات &gt; شبکه &gt; اتصال‌های مستقیم پس از قطع اتصال باز بمانند</strong> را روشن کنید و <strong>مهلت</strong> را برگزینید. پس از قطع، اتصال‌هایی که از سرور می‌گذرند فوراً بسته می‌شوند و Kova هسته را فقط برای اتصال‌های مستقیمی که در آن لحظه باز بودند نگه می‌دارد، تا تمام شوند یا مهلت سر برسد. <strong>اکنون قطع شود</strong> زودتر به آن‌ها پایان می‌دهد. به‌طور پیش‌فرض خاموش است، باید Mihomo هستهٔ جلویی باشد و در اندروید وجود ندارد.</p>
+<h2 id="fa-subscriptions-and-profiles">اشتراک‌ها و پروفایل‌ها</h2>
+<h3 id="fa-does-kova-allow-http-subscriptions">آیا Kova اشتراک‌های http:// را می‌پذیرد؟</h3>
+<p>بله، برای خود اشتراک هم نشانی <code>http://</code> و هم <code>https://</code> پذیرفته می‌شود. هر جا می‌توانید از https استفاده کنید، چون لینک http بدون رمزگذاری منتقل می‌شود. جدا از این، اگر یک پروفایل Clash یکی از منبع‌های (provider) سرور یا قانون خود را به همین رایانه (localhost، 127.0.0.1 و مانند آن) ارجاع دهد، Kova آن منبع را نادیده می‌گیرد، مگر اینکه روی همان میزبانِ اشتراک باشد.</p>
+<h3 id="fa-why-is-my-subscription-refused-or-empty">چرا اشتراکم رد می‌شود یا خالی است؟</h3>
+<p>برنامهٔ Kova دلیل را نشان می‌دهد. موارد رایج: «سرور دسترسی را رد کرد (401 یا 403). ممکن است اشتراک منقضی شده باشد»؛ «چیزی در آن نشانی پیدا نشد (404)»؛ «پاسخ سرور بیش از حد طول کشید»؛ «سرور چیزی فرستاد که اشتراک نیست»؛ «سروری در آن پیدا نشد». اشتراک بزرگ‌تر از 20 MB رد می‌شود. ارائه‌دهندگان قالب را بر اساس User-Agent انتخاب می‌کنند؛ اگر قالب اشتباه می‌گیرید، <strong>User-Agent</strong> دیگری را در پروفایل امتحان کنید (برای نمونه <code>v2rayNG/1.10.0</code>). ممکن است ارائه‌دهنده به <strong>سرآیندهای اضافی</strong> هم نیاز داشته باشد.</p>
+<h3 id="fa-how-often-do-subscriptions-update">اشتراک‌ها هر چند وقت به‌روز می‌شوند؟</h3>
+<p>بر اساس تنظیم <strong>به‌روزرسانی خودکار</strong> پروفایل: خاموش، یا از هر 1 ساعت تا هر 3 روز. اشتراک‌های تازه از بازهٔ ارائه‌دهنده استفاده می‌کنند، یا 12 ساعت. <strong>به‌روزرسانی اکنون</strong> و <strong>به‌روزرسانی همه</strong> آن را دستی اجرا می‌کنند. به‌روزرسانی فقط وقتی اتصال فعال را تغییر می‌دهد که چیزی که اتصال از آن استفاده می‌کند تغییر کرده باشد: سرورها، قوانین، گروه‌ها، تنظیمات دیگرِ داخل پیکربندی، یا فهرست سرورهای یک منبع (provider). تغییرات سرورها، قوانین و گروه‌ها در هستهٔ در حال اجرا بارگذاری می‌شوند: اتصال‌هایی که از سروری حذف‌شده یا تغییرکرده می‌گذرند بسته می‌شوند، و نیز اتصال‌هایی که از گروهی حذف‌شده یا تغییرکرده می‌گذرند، حتی مستقیم (Mihomo اتصال‌هایی را هم که از سرورهای هر منبع پراکسی می‌گذرند می‌بندد) و اگر قوانین تغییر کرده باشند، آن اتصال‌های باز، حتی مستقیم، که قوانین تازه مسیر دیگری به آن‌ها می‌دهند نیز بسته می‌شوند (نگاه کنید به <strong>آیا تغییر سرور اتصال‌هایی را که مستقیم می‌روند قطع می‌کند؟</strong>). اتصال‌های دیگر باز می‌مانند. وقتی تنظیمات دیگرِ داخل پیکربندی تغییر کرده باشد، وقتی سروری که هستهٔ کمکی Xray یا Shoes اجرا می‌کند تغییر کرده باشد، در اندروید، وقتی Xray هستهٔ جلویی است، یا وقتی بارگذاری ناموفق باشد، اتصال دوباره راه‌اندازی می‌شود و همهٔ اتصال‌های باز پایان می‌یابند. با TUN روی رایانه، یا با بیش از 64 منبع پراکسی (proxy provider)، Kova نمی‌تواند فهرست سرورهای این منبع‌ها را مقایسه کند، بنابراین با هر به‌روزرسانیِ پروفایلی که از منبع پراکسی استفاده می‌کند دوباره وصل می‌شود. <strong>به‌روزرسانی اکنون</strong> و <strong>به‌روزرسانی همه</strong> هم همین‌طور کار می‌کنند. پس از یک به‌روزرسانی ناموفق، به‌روزرسانی خودکار 15 دقیقه صبر می‌کند و پس از هر شکست بعدی دو برابرِ قبل، تا حداکثر 6 ساعت، یا اگر بازهٔ به‌روزرسانی کوتاه‌تر باشد تا همان بازه. زدن دکمهٔ <strong>اتصال</strong> یا ویرایش پروفایل انتظار را از نو شروع می‌کند.</p>
+<h3 id="fa-can-i-use-several-profiles-at-once">می‌توانم چند پروفایل را هم‌زمان استفاده کنم؟</h3>
+<p>بله: <strong>پروفایل‌ها ← همهٔ پروفایل‌ها ← استفاده از همهٔ پروفایل‌ها با هم</strong> سرورهای آن‌ها را در یک فهرست ادغام می‌کند. پروفایل‌هایی را که باید باشند تیک بزنید.</p>
+<h3 id="fa-can-i-edit-a-profile">می‌توانم یک پروفایل را ویرایش کنم؟</h3>
+<p><strong>ویرایش پیکربندی</strong> پیکربندی خام را ویرایش می‌کند که پیش از ذخیره با Mihomo بررسی می‌شود. در مورد اشتراک، به‌روزرسانی بعدی ویرایش‌های شما را جایگزین می‌کند. پورت‌ها، کنترلر و TUN همیشه توسط Kova مدیریت می‌شوند.</p>
+<h3 id="fa-why-can-one-profile-run-on-both-mihomo-and-xray">چرا یک پروفایل می‌تواند هم روی Mihomo و هم روی Xray اجرا شود؟</h3>
+<p>هستهٔ Mihomo در جلو اجرا می‌شود و قوانین، گروه‌ها و TUN را مدیریت می‌کند. سرورهایی که فقط Xray می‌تواند اجرا کند (VLESS روی XHTTP، mux مربوط به Xray، MASQUE) به‌طور خودکار از طریق یک Xray محلی پل زده می‌شوند. <strong>اجرا با هسته</strong> می‌تواند پروفایل را روی <strong>فقط Mihomo</strong> یا <strong>فقط Xray</strong> ثابت کند؛ <strong>خودکار</strong> پیش‌فرض است. حالت «فقط Xray» فهرست زندهٔ اتصال‌ها و TUN ندارد.</p>
+<h3 id="fa-what-are-mihomo-xray-and-shoes">منظور از Mihomo، Xray و Shoes چیست؟</h3>
+<p>دو ابزار Mihomo و Xray هسته‌های پراکسی متن‌بازی هستند که Kova آن‌ها را هدایت می‌کند. Shoes سرورهای NaiveProxy را، که هیچ‌کدام از این دو هسته پشتیبانی نمی‌کنند، روی لینوکس و macOS اجرا می‌کند؛ Kova آن را وقتی پروفایلی نیاز داشته باشد نصب می‌کند.</p>
+<h3 id="fa-does-kova-support-xhttp-and-reality">آیا Kova از XHTTP و Reality پشتیبانی می‌کند؟</h3>
+<p>بله. VLESS روی XHTTP از طریق Xray اجرا می‌شود و جزئیات سرور در Kova فیلدهای کلید عمومی و short ID مربوط به Reality را نشان می‌دهد. Kova هسته را برایتان انتخاب می‌کند.</p>
+<h2 id="fa-routing-and-rules">مسیریابی و قوانین</h2>
+<h3 id="fa-how-do-i-route-only-one-app">چطور فقط یک برنامه را مسیریابی کنم؟</h3>
+<p><strong>قوانین ← قوانین شما ← مسیریابی یک برنامه…</strong> (رایانه)، برنامه را انتخاب کنید و <strong>پراکسی</strong>، <strong>مستقیم</strong> یا <strong>مسدود کردن</strong> را بزنید، سپس <strong>اعمال</strong>. با پراکسی سیستم فقط برنامه‌هایی که از آن استفاده می‌کنند تحت تأثیر قرار می‌گیرند؛ <strong>حالت TUN</strong> همهٔ برنامه‌ها را پوشش می‌دهد. می‌توانید قانون <strong>برنامه (نام فرایند)</strong> هم اضافه کنید، مانند <code>steam.exe</code>.</p>
+<h3 id="fa-how-do-i-block-or-route-torrents">چطور تورنت‌ها را مسدود یا مسیریابی کنم؟</h3>
+<p><strong>قوانین ← کلاینت‌های تورنت</strong> (رایانه؛ جدید در 0.3.0): <strong>از طریق پراکسی</strong>، <strong>مستقیم</strong> یا <strong>مسدود کردن</strong>. برنامه‌های شناخته‌شده را با نامشان تشخیص می‌دهد (qBittorrent، uTorrent، Transmission، Deluge و دیگران) و فقط روی ترافیکی کار می‌کند که از Kova می‌گذرد. بسیاری از ارائه‌دهندگان تورنت را ممنوع کرده‌اند؛ گزینهٔ <strong>از طریق پراکسی</strong> می‌تواند باعث مسدود شدن حساب شما شود.</p>
+<h3 id="fa-why-does-my-rule-not-work">چرا قانونم کار نمی‌کند؟</h3>
+<p>قوانین از بالا بررسی می‌شوند؛ اولین تطبیق برنده است، و قوانین شما پیش از پیش‌تنظیم‌ها می‌آیند. بررسی کنید که <strong>اعمال</strong> را زده باشید، حالت روی <strong>قوانین</strong> باشد (<strong>سراسری</strong> و <strong>مستقیم</strong> قوانین را نادیده می‌گیرند)، و برای پروفایل Clash واردشده گزینهٔ <strong>اعمال روی پروفایل‌های Clash واردشده</strong> روشن باشد. قانونِ بر اساس برنامه فقط روی ترافیکی اثر دارد که به Kova می‌رسد.</p>
+<h3 id="fa-how-do-i-send-ai-services-through-another-country">چطور سرویس‌های هوش مصنوعی را از طریق کشور دیگری بفرستم؟</h3>
+<p>در <strong>قوانین ← قوانین شما</strong> از <strong>ChatGPT، Claude، Gemini و سایر سرویس‌های هوش مصنوعی از طریق</strong> استفاده کنید و یک کشور انتخاب کنید.</p>
+<h3 id="fa-what-is-smart-routing">مسیریابی هوشمند چیست؟</h3>
+<p>یک قابلیت بتا (<strong>قوانین ← مسیریابی هوشمند</strong>، به‌طور پیش‌فرض خاموش) که سایت‌هایی را که در مسیر معمولشان شکست می‌خورند می‌آموزد و آن‌ها را از راهی که کار می‌کند می‌فرستد. سایت‌های آموخته پس از 30 روز منقضی می‌شوند، مگر اینکه <strong>نگه داشتن</strong> را بزنید. <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md#smart-routing-beta">how-it-works.md</a> را ببینید.</p>
+<h2 id="fa-tun-and-the-kova-service">حالت TUN و سرویس Kova</h2>
+<h3 id="fa-why-does-the-kova-service-exist-and-when-does-it-run">سرویس Kova برای چیست و چه وقت اجرا می‌شود؟</h3>
+<p>برای TUN دسترسی سیستمی لازم است. Kova به‌جای اجرای کل برنامه با دسترسی مدیر، یک سرویس کوچک ویندوز نصب می‌کند که فقط Mihomo را اجرا می‌کند. این سرویس همیشه در حال اجرا نیست: Kova وقتی اتصال TUN به آن نیاز دارد اجرایش می‌کند، و سرویس پس از حدود پنج دقیقه بدون اتصال و بدون کار، خودش متوقف می‌شود. باز کردن Kova یا تنظیمات آن سرویس را اجرا نمی‌کند. برای این کار، هنگام نصب به کاربرانی که پشت همین رایانه وارد شده‌اند اجازه داده می‌شود سرویس را اجرا کنند، اما نه متوقف یا تغییرش دهند. سرویسی که نسخهٔ قدیمی‌تر Kova نصب کرده همراه ویندوز شروع می‌شود و تا وقتی دوباره نصب نشود همین‌طور می‌ماند؛ به‌روزرسانی Kova معمولاً آن را دوباره نصب می‌کند. برای راه‌اندازی سرویس، Kova باید در پوشه‌ای باشد که فقط مدیران بتوانند تغییرش دهند، مانند Program Files؛ نصب‌کنندهٔ ویندوز هر پوشهٔ دیگری را رد می‌کند. اگر هنگام به‌روزرسانی اعلام شد که این را نمی‌توان بررسی کرد، Kova را با نگه داشتن داده‌هایش حذف کنید و نسخهٔ جدید را در Program Files نصب کنید. می‌توانید سرویس را در <strong>تنظیمات ← حالت TUN ← حذف</strong> حذف کنید.</p>
+<h3 id="fa-what-does-repair-or-update-do">«تعمیر یا به‌روزرسانی» چه می‌کند؟</h3>
+<p>سرویس را دوباره نصب می‌کند. وقتی نمایش داده می‌شود که سرویس توسط نسخهٔ دیگری از Kova نصب شده باشد، یا در حال اجرا نباشد و Kova نتواند اجرایش کند (غیرفعال است یا نسخهٔ قدیمی‌تر Kova نصبش کرده). ویندوز یک بار تأیید مدیر را می‌خواهد.</p>
+<h3 id="fa-how-do-i-use-tun-on-linux-and-macos">چطور از TUN در لینوکس و macOS استفاده کنم؟</h3>
+<p>در لینوکس: <strong>تنظیمات ← حالت TUN ← دادن دسترسی</strong> (یک بار رمز عبورتان را می‌پرسد). در macOS: فعلاً برای TUN باید Kova با <code>sudo</code> شروع شود؛ پراکسی سیستم بدون آن کار می‌کند.</p>
+<h2 id="fa-privacy-and-security">حریم خصوصی و امنیت</h2>
+<h3 id="fa-is-kova-signed-how-do-i-verify-it">آیا Kova امضا شده است؟ چطور آن را بررسی کنم؟</h3>
+<p>به‌روزرسانی‌ها امضا شده‌اند و Kova فقط به‌روزرسانی‌هایی را نصب می‌کند که با کلید خودش امضا شده باشند. هسته‌ها پیش از نصب با SHA-256 بررسی می‌شوند. نصب‌کنندهٔ ویندوز هنوز امضای کد ندارد، پس ممکن است SmartScreen هشدار دهد. دانلودها از صفحهٔ Releases مخزن می‌آیند. اینکه بتوانید نصب‌کنندهٔ دانلودشده را دستی بررسی کنید، اینجا تأیید نشده است.</p>
+<h3 id="fa-where-are-my-profiles-and-logs-stored">پروفایل‌ها و گزارش‌هایم کجا ذخیره می‌شوند؟</h3>
+<p>در پوشهٔ داده‌ها: در ویندوز در <code>%APPDATA%\app.kova.client</code> (آن را با <strong>تنظیمات ← برنامه ← پوشهٔ داده‌ها</strong> باز کنید). برای استفاده از پوشهٔ دیگر متغیر محیطی <code>KOVA_DATA_DIR</code> را تنظیم کنید. اشتراک‌ها در ویندوز رمزگذاری‌شده ذخیره می‌شوند و در لینوکس و macOS فقط برای خود شما خواندنی‌اند. فایل‌های گزارش در پوشهٔ <code>logs</code> هستند: <code>kova.log</code>، قبلی آن <code>kova.log.1</code> و <code>crash.log</code>. سرویس ویندوز گزارش خودش را فقط در حافظه نگه می‌دارد. خروجی هسته در صفحهٔ <strong>گزارش‌ها</strong> فقط اجرای فعلی را نشان می‌دهد. در ویندوز پوشهٔ <code>icons</code> تصویرهای کوچک برنامه‌هایی را که در <strong>مسیریابی یک برنامه</strong> نشان داده می‌شوند نگه می‌دارد و نام آن‌ها هم ثبت می‌شود؛ هر وقت بخواهید می‌توانید آن را حذف کنید.</p>
+<h3 id="fa-what-does-the-report-from-whats-wrong-contain">گزارشِ «مشکل چیست؟» چه چیزهایی دارد؟</h3>
+<p><strong>کپی گزارش</strong> (در صفحهٔ <strong>گزارش‌ها</strong> هم هست) متنی را کپی می‌کند شامل نسخهٔ Kova و سیستم، وضعیت اتصال و خطا (اگر باشد)، تنظیمات اصلی (حالت، پراکسی سیستم، TUN، کلیدهای DNS و مسیریابی، نام پیش‌تنظیم‌ها، تعداد قوانین خودتان)، قالب، تعداد سرورها و هستهٔ پروفایل فعال، نتایج بررسی‌ها، آخرین خرابی اگر رخ داده باشد، و 200 خط آخر گزارش. پیش از کپی، Kova لینک‌ها، UUIDها، توکن‌های بلند، رمزهای خود Kova و شناسهٔ دستگاه، نام‌ها و نشانی‌های سرورهای شما و نشانی‌های IP عمومی را با جای‌نگهدار جایگزین می‌کند. پیش از انتشار، یک بار آن را بخوانید.</p>
+<h3 id="fa-where-do-i-report-a-bug">اشکال را کجا گزارش کنم؟</h3>
+<p>در صفحهٔ Issues مخزن یک issue باز کنید و متن گزارشِ <strong>مشکل چیست؟ ← کپی گزارش</strong> را همراه نسخهٔ Kova و مراحل بازسازی جای‌گذاری کنید. هرگز لینک اشتراک، نشانی سرور یا کلید منتشر نکنید. برای مشکل امنیتی از گزارش خصوصی که در <a href="https://github.com/scarletjess77/kova/blob/main/SECURITY.md">SECURITY.md</a> (به انگلیسی) توضیح داده شده استفاده کنید.</p>
+<h3 id="fa-is-the-kill-switch-enough-to-avoid-leaks">آیا کلید قطع اضطراری برای جلوگیری از نشت کافی است؟</h3>
+<p>فقط پراکسی سیستم را نگه می‌دارد. برای گرفتن ترافیک همهٔ برنامه‌ها از <strong>حالت TUN</strong> استفاده کنید و نشت DNS و IPv6 را در <strong>بررسی سایت ← بررسی حریم خصوصی</strong> ببینید. در اندروید «VPN همیشه روشن» و <strong>مسدود کردن اتصال‌های بدون VPN</strong> را روشن کنید.</p>
+<h2 id="fa-troubleshooting">رفع اشکال</h2>
+<h3 id="fa-connected-but-nothing-opens-what-do-i-check">وصل است اما هیچ‌چیز باز نمی‌شود. چه چیزی را بررسی کنم؟</h3>
+<p><strong>مشکل چیست؟</strong> را در داشبورد بزنید؛ مرحلهٔ ناموفق را نام می‌برد و راه رفعی پیشنهاد می‌دهد. همچنین سرور دیگری را امتحان کنید، بررسی کنید <strong>پراکسی سیستم</strong> یا <strong>حالت TUN</strong> روشن باشد، و سایت را در <strong>بررسی سایت</strong> آزمایش کنید.</p>
+<h3 id="fa-port-is-already-used">«پورت از قبل در حال استفاده است».</h3>
+<p>برنامهٔ دیگری از پورت Kova استفاده می‌کند. آن را ببندید یا در <strong>تنظیمات ← شبکه</strong> <strong>پورت پراکسی</strong> دیگری انتخاب کنید.</p>
+<h3 id="fa-anti-dpi-how-does-it-work-and-when-does-it-not-help">ضد DPI چطور کار می‌کند و کِی کمکی نمی‌کند؟</h3>
+<p><strong>ضد DPI</strong> (بتا، به Xray نیاز دارد) آغاز هر اتصال به سرور را در تکه‌های کوچک می‌فرستد و اتصال‌های UDP (Hysteria2، TUIC) را با بایت‌های تصادفی شروع می‌کند، تا تجهیزات ساده‌تر مسدودسازی نتوانند آن را تشخیص دهند. در برابر فهرست سفید یا مسدود شدن نشانی سرور کمکی نمی‌کند.</p>
+<h3 id="fa-can-i-run-two-copies-of-kova">می‌توانم دو نسخه از Kova را اجرا کنم؟</h3>
+<p>روی رایانه نه: اجرای دوبارهٔ Kova پنجرهٔ همان نسخهٔ در حال اجرا را بالا می‌آورد. <code>KOVA_DATA_DIR</code> فقط محل نگهداری داده‌های یک نسخه را تغییر می‌دهد (در توسعه استفاده می‌شود). اگر هم‌زمان پراکسی دومی می‌خواهید، <strong>پورت پراکسی</strong> متفاوتی لازم است، اما اجرای دو نسخه کنار هم تأیید نشده است.</p>
+<h2 id="fa-android">اندروید</h2>
+<h3 id="fa-how-do-i-choose-which-apps-use-the-vpn">چطور انتخاب کنم کدام برنامه‌ها از VPN استفاده کنند؟</h3>
+<p><strong>تنظیمات ← VPN ← برنامه‌ها از طریق VPN</strong>: <strong>همهٔ برنامه‌ها</strong>، <strong>فقط انتخاب‌شده‌ها</strong> یا <strong>همه به‌جز انتخاب‌شده‌ها</strong>. ذخیره کردن دوباره وصل می‌کند.</p>
+<h3 id="fa-how-do-i-use-a-different-server-on-mobile-data">چطور روی دادهٔ همراه از سرور دیگری استفاده کنم؟</h3>
+<p><strong>تنظیمات ← VPN ← سرور در دادهٔ همراه</strong>. Kova روی دادهٔ همراه به آن می‌رود و روی Wi-Fi برمی‌گردد.</p>
+<h3 id="fa-kova-stops-in-the-background">برنامهٔ Kova در پس‌زمینه متوقف می‌شود.</h3>
+<p>در <strong>اجرا در پس‌زمینه</strong> به آن اجازه دهید (<strong>اجازه دادن</strong>). برخی سازندگان به روشن بودن «اجرای خودکار» هم نیاز دارند؛ در آن گوشی‌ها تنظیمات دکمه‌ای برایش نشان می‌دهد. وگرنه اندروید ممکن است Kova را برای صرفه‌جویی در باتری متوقف کند.</p>
+<h3 id="fa-how-do-i-connect-from-the-quick-settings">چطور از تنظیمات سریع وصل شوم؟</h3>
+<p>دو بار از بالا به پایین بکشید، روی مداد بزنید و کاشی Kova را به داخل بکشید.</p>
+<h2 id="fa-updates-and-backups">به‌روزرسانی‌ها و پشتیبان</h2>
+<h3 id="fa-how-do-i-update-kova-and-the-cores">چطور Kova و هسته‌ها را به‌روز کنم؟</h3>
+<p><strong>تنظیمات ← به‌روزرسانی‌ها ← بررسی اکنون</strong>، سپس <strong>نصب و راه‌اندازی دوباره</strong> (اندروید: <strong>دانلود به‌روزرسانی</strong>). هسته‌ها: <strong>تنظیمات ← هسته‌ها ← بررسی به‌روزرسانی</strong>، سپس <strong>به‌روزرسانی به…</strong> (در اندروید هسته‌ها همراه برنامه به‌روز می‌شوند). برای نسخه‌های پیش‌انتشار <strong>دریافت نسخه‌های بتا</strong> را روشن کنید.</p>
+<h3 id="fa-how-do-i-back-up-and-restore">چطور پشتیبان بگیرم و بازگردانی کنم؟</h3>
+<p><strong>تنظیمات ← برنامه ← نسخهٔ پشتیبان ← ذخیره…</strong> همهٔ پروفایل‌ها و تنظیمات را در یک فایل می‌نویسد؛ برای رمزگذاری آن رمز عبور بگذارید. <strong>بازگردانی…</strong> آن را روی همین دستگاه یا دستگاه دیگر برمی‌گرداند. فایل شامل اشتراک‌های شماست، پس آن را خصوصی نگه دارید.</p>
+<h3 id="fa-how-do-i-reset-kova">چطور Kova را بازنشانی کنم؟</h3>
+<p>از Kova خارج شوید و پوشهٔ داده‌ها را حذف کنید (محل آن را در بالا ببینید). پس از آن مانند نسخهٔ تازه شروع می‌شود. برای برگرداندن فقط ظاهر، از <strong>تنظیمات ← ظاهر ← بازنشانی ظاهر</strong> استفاده کنید. تأییدنشده: وجود یک دکمهٔ واحد بازنشانی داخل برنامه.</p>
+<h3 id="fa-how-do-i-uninstall">چطور Kova را حذف نصب کنم؟</h3>
+<p>از حذف نصب خود سیستم استفاده کنید (برنامه‌های نصب‌شدهٔ ویندوز، اطلاعات برنامه در اندروید، مدیر بسته‌تان). حذف نصب Kova سرویس ویندوز را هم برمی‌دارد. اینکه پوشهٔ داده‌ها هم حذف می‌شود تأیید نشده است؛ برای پاک کردن همهٔ داده‌ها آن را دستی حذف کنید. اگر پس از یک خرابی پراکسی سیستم تنظیم‌شده باقی بماند، Kova آن را در اجرای بعدی برمی‌گرداند.</p>
+</main>
+</div>
+
+<div class="wrap layout" data-l="zh" lang="zh" dir="ltr" hidden>
+<nav class="toc" aria-label="目录">
+<a class="l2" href="#getting-started">入门</a>
+<a class="l3" href="#what-is-kova">Kova 是什么？</a>
+<a class="l3" href="#is-kova-free-does-it-collect-data">Kova 免费吗？会收集数据吗？</a>
+<a class="l3" href="#how-do-i-start">怎么开始？</a>
+<a class="l3" href="#how-do-i-import-from-another-app">怎么从其他应用导入？</a>
+<a class="l3" href="#github-is-blocked-where-i-live-can-i-still-use-kova">我所在的地方 GitHub 被封锁了，还能用 Kova 吗？</a>
+<a class="l3" href="#which-ports-does-kova-use">Kova 使用哪些端口？</a>
+<a class="l2" href="#connecting">连接</a>
+<a class="l3" href="#what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">系统代理、TUN 和断网保护有什么区别？</a>
+<a class="l3" href="#the-dashboard-says-proxy-only-what-does-it-mean">仪表盘显示“仅代理”，是什么意思？</a>
+<a class="l3" href="#why-does-a-server-show-no-latency">为什么某个服务器没有显示延迟？</a>
+<a class="l3" href="#why-does-fastest-server-not-switch-at-once">为什么“最快的服务器”不立即切换？</a>
+<a class="l3" href="#what-happens-if-my-server-stops-working">如果我的服务器失效了会怎样？</a>
+<a class="l3" href="#how-do-i-choose-a-server">怎么选择服务器？</a>
+<a class="l3" href="#does-switching-server-drop-connections-that-go-direct">切换服务器会断开直连的连接吗？</a>
+<a class="l3" href="#can-a-game-stay-connected-when-i-disconnect">断开连接时，游戏能保持在线吗？</a>
+<a class="l2" href="#subscriptions-and-profiles">订阅和配置</a>
+<a class="l3" href="#does-kova-allow-http-subscriptions">Kova 允许 http:// 订阅吗？</a>
+<a class="l3" href="#why-is-my-subscription-refused-or-empty">为什么我的订阅被拒绝或是空的？</a>
+<a class="l3" href="#how-often-do-subscriptions-update">订阅多久更新一次？</a>
+<a class="l3" href="#can-i-use-several-profiles-at-once">可以同时使用多个配置吗？</a>
+<a class="l3" href="#can-i-edit-a-profile">可以编辑配置吗？</a>
+<a class="l3" href="#why-can-one-profile-run-on-both-mihomo-and-xray">为什么一个配置可以同时在 Mihomo 和 Xray 上运行？</a>
+<a class="l3" href="#what-are-mihomo-xray-and-shoes">Mihomo、Xray 和 Shoes 是什么？</a>
+<a class="l3" href="#does-kova-support-xhttp-and-reality">Kova 支持 XHTTP 和 Reality 吗？</a>
+<a class="l2" href="#routing-and-rules">路由和规则</a>
+<a class="l3" href="#how-do-i-route-only-one-app">怎么只给一个应用设置路由？</a>
+<a class="l3" href="#how-do-i-block-or-route-torrents">怎么拦截种子下载或给它设置路由？</a>
+<a class="l3" href="#why-does-my-rule-not-work">为什么我的规则不起作用？</a>
+<a class="l3" href="#how-do-i-send-ai-services-through-another-country">怎么让 AI 服务经由另一个国家？</a>
+<a class="l3" href="#what-is-smart-routing">什么是智能路由？</a>
+<a class="l2" href="#tun-and-the-kova-service">TUN 和 Kova 服务</a>
+<a class="l3" href="#why-does-the-kova-service-exist-and-when-does-it-run">为什么需要 Kova 服务？它什么时候运行？</a>
+<a class="l3" href="#what-does-repair-or-update-do">“修复或更新”是做什么的？</a>
+<a class="l3" href="#how-do-i-use-tun-on-linux-and-macos">在 Linux 和 macOS 上怎么使用 TUN？</a>
+<a class="l2" href="#privacy-and-security">隐私和安全</a>
+<a class="l3" href="#is-kova-signed-how-do-i-verify-it">Kova 有签名吗？怎么验证？</a>
+<a class="l3" href="#where-are-my-profiles-and-logs-stored">我的配置和日志存在哪里？</a>
+<a class="l3" href="#what-does-the-report-from-whats-wrong-contain">“出了什么问题？”的报告里有什么？</a>
+<a class="l3" href="#where-do-i-report-a-bug">在哪里报告问题？</a>
+<a class="l3" href="#is-the-kill-switch-enough-to-avoid-leaks">只靠断网保护能避免泄露吗？</a>
+<a class="l2" href="#troubleshooting">故障排除</a>
+<a class="l3" href="#connected-but-nothing-opens-what-do-i-check">显示已连接，但什么都打不开。该检查什么？</a>
+<a class="l3" href="#port-is-already-used">“端口已被占用”。</a>
+<a class="l3" href="#anti-dpi-how-does-it-work-and-when-does-it-not-help">抗 DPI 是怎么工作的？什么时候帮不上忙？</a>
+<a class="l3" href="#can-i-run-two-copies-of-kova">可以运行两个 Kova 吗？</a>
+<a class="l2" href="#android">Android</a>
+<a class="l3" href="#how-do-i-choose-which-apps-use-the-vpn">怎么选择哪些应用使用 VPN？</a>
+<a class="l3" href="#how-do-i-use-a-different-server-on-mobile-data">怎么在移动数据下使用另一个服务器？</a>
+<a class="l3" href="#kova-stops-in-the-background">Kova 在后台停止运行。</a>
+<a class="l3" href="#how-do-i-connect-from-the-quick-settings">怎么从快捷设置连接？</a>
+<a class="l2" href="#updates-and-backups">更新和备份</a>
+<a class="l3" href="#how-do-i-update-kova-and-the-cores">怎么更新 Kova 和内核？</a>
+<a class="l3" href="#how-do-i-back-up-and-restore">怎么备份和恢复？</a>
+<a class="l3" href="#how-do-i-reset-kova">怎么重置 Kova？</a>
+<a class="l3" href="#how-do-i-uninstall">怎么卸载？</a>
+</nav>
+<main>
+<h1 id="zh-kova-faq">Kova 常见问题</h1>
+<p>关于 Kova 的简短回答。所有选项见<a href="reference.html?lang=zh">选项参考</a>。各部分如何工作见 <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md">how-it-works.md</a>（英文）。粗体名称就是应用中的原文。</p>
+<h2 id="zh-getting-started">入门</h2>
+<h3 id="zh-what-is-kova">Kova 是什么？</h3>
+<p>适用于 Windows、macOS、Linux 和 Android（手机和电视）的免费 VPN 客户端。它替你运行 Mihomo 和 Xray 内核。你添加服务商提供的服务器，然后按电源按钮。Kova 不出售服务器。</p>
+<h3 id="zh-is-kova-free-does-it-collect-data">Kova 免费吗？会收集数据吗？</h3>
+<p>免费（GPL-3.0-or-later）。没有账户、广告或遥测。它只访问 <strong>设置 → Kova 会连接哪些地方</strong> 中列出的地址：用于更新的 GitHub、你的订阅地址，以及你自己运行某些功能时用到的几个服务（出口地址、隐私检查、测速、网站检测）。更新订阅时会带上一个随机设备 ID，它在每次安装时生成一次，不是硬件 ID。</p>
+<h3 id="zh-how-do-i-start">怎么开始？</h3>
+<p>打开 <strong>配置</strong>，点击 <strong>添加配置</strong>，粘贴订阅链接或分享链接，点击 <strong>导入</strong>。然后在 <strong>仪表盘</strong> 上按电源按钮。首次启动时，仪表盘会问 <strong>你在哪里？</strong>，以便本地网站直连。</p>
+<h3 id="zh-how-do-i-import-from-another-app">怎么从其他应用导入？</h3>
+<p>从那个应用复制订阅链接或分享链接，粘贴到 <strong>添加配置 → 链接</strong>（或使用 <strong>剪贴板</strong>）。Kova 能读取 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard <code>.conf</code>、base64 列表，以及 <code>vless</code>、<code>vmess</code>、<code>trojan</code>、<code>ss</code>、<code>hysteria2</code>、<code>tuic</code>、<code>wireguard</code>、<code>anytls</code>、<code>socks</code> 和 <code>naive+https</code> 链接。在手机上可使用 <strong>二维码</strong> 或 <strong>其他设备</strong>。</p>
+<h3 id="zh-github-is-blocked-where-i-live-can-i-still-use-kova">我所在的地方 GitHub 被封锁了，还能用 Kova 吗？</h3>
+<p>可以。安装包自带内核和标准路由数据。如果路由数据无法下载，Kova 会先在不使用相关规则的情况下连接，通过服务器下载数据，然后带着全部规则重启连接。配置也可以经代理获取（<strong>通过代理更新</strong>）。</p>
+<h3 id="zh-which-ports-does-kova-use">Kova 使用哪些端口？</h3>
+<p>代理端口（HTTP 和 SOCKS5）默认是 <strong>7890</strong>；可在 <strong>设置 → 网络</strong> 中修改（1024 到 65534）。Xray 配置还会使用它的下一个端口；启用 <strong>允许局域网连接</strong> 且使用 Xray 时，会使用它之后的两个端口。Kova 还会在 localhost 上为自身需要打开其他本地端口（内核控制器和辅助程序）；这些端口每次启动时从空闲端口中选取。</p>
+<h2 id="zh-connecting">连接</h2>
+<h3 id="zh-what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">系统代理、TUN 和断网保护有什么区别？</h3>
+<ul>
+<li><strong>系统代理</strong> 把系统的代理设置指向 Kova 的端口。浏览器和大多数应用会遵循它。游戏和忽略它的程序不会。</li>
+<li><strong>TUN 模式</strong> 添加一个虚拟网卡，接管所有应用，包括游戏和 UDP。</li>
+<li><strong>断网保护</strong>（测试版，电脑）是一道安全网：如果连接自行中断，使用系统代理的应用会断网，而不是直接出去，同时 Kova 会重新连接。它管不住忽略系统代理的程序。</li>
+</ul>
+<h3 id="zh-the-dashboard-says-proxy-only-what-does-it-mean">仪表盘显示“仅代理”，是什么意思？</h3>
+<p>Kova 在运行，但系统代理和 TUN 都没开，所以应用的流量不会经过它。打开 <strong>系统代理</strong> 或 <strong>TUN 模式</strong>，或者手动让某个应用使用代理端口。</p>
+<h3 id="zh-why-does-a-server-show-no-latency">为什么某个服务器没有显示延迟？</h3>
+<p>它还没有被测试过（在“代理”或仪表盘上按 <strong>测试延迟</strong>）、测试正在进行中，或者它没有响应（会显示“无响应”提示）。测试通过每个服务器访问 <strong>设置 → 服务器</strong> 中的 <strong>延迟测试地址</strong>；如果该地址被封锁，请更换。</p>
+<h3 id="zh-why-does-fastest-server-not-switch-at-once">为什么“最快的服务器”不立即切换？</h3>
+<p>只有当另一个服务器快出的幅度超过容差（默认 50 ms）时它才切换，以免频繁来回切换。可在 <strong>设置 → 网络</strong> 中用 <strong>切换到更快的服务器</strong> 修改（选项从 <strong>快 10 ms 以上时</strong> 到 <strong>快 200 ms 以上时</strong>，或 <strong>从不</strong>；0.3.0 新增）。按 <strong>测试延迟</strong> 刷新它所依据的数值。这类组自己做选择，所以不能在其中固定某个服务器；要固定请使用手动选择组。</p>
+<h3 id="zh-what-happens-if-my-server-stops-working">如果我的服务器失效了会怎样？</h3>
+<p>开启 <strong>节点失效时自动切换</strong>（默认开启）时，Kova 会切换到可用的最快服务器并告诉你。</p>
+<h3 id="zh-how-do-i-choose-a-server">怎么选择服务器？</h3>
+<p>在 <strong>仪表盘</strong> 的 <strong>快速切换</strong> 中，或在 <strong>代理</strong> 页面的手动选择组里点击服务器。给常用服务器加星标（0.3.0 新增），按 <strong>收藏</strong> 即可只看它们。</p>
+<h3 id="zh-does-switching-server-drop-connections-that-go-direct">切换服务器会断开直连的连接吗？</h3>
+<p>不会。切换服务器（包括从失效节点自动切走）只结束经过代理的连接，让它们在新服务器上继续。被你的规则设为 <strong>直连</strong> 的程序（例如游戏）会保持连接，无论使用 TUN 还是系统代理。当 Mihomo 作为前端内核时如此；使用 Xray 内核时，Kova 每次切换都会重启它，所有连接都会中断。把路由模式改为 <strong>直连</strong> 也会保留这些连接，而 <strong>规则</strong> 和 <strong>全局</strong> 会结束所有打开的连接，因为某个直连连接可能需要改走代理；在 Android 上，每次更改模式都会重启内核并结束所有连接。在电脑上以 Mihomo 作为前端内核时，修改规则（你自己的规则、预设、种子客户端）不会重启连接，新连接按新规则走。新规则会改走别处的已打开连接会被关闭，直连的也不例外：由最后的兜底规则决定路线的连接、所匹配的规则被删除或现在指向别处的连接，以及被现在排在其规则之前的某条规则接管的连接（可能接管并改走别处时也会关闭，例如广告拦截）。其余连接保持，所以想让游戏在修改规则时不断线，就给它单独设一条应用规则。<strong>切换到更快的服务器</strong> 和延迟测试地址不改变任何规则，因此不会因它们而关闭这类连接。例外是经过代理提供者（proxy provider）服务器的连接：Mihomo 每次加载新配置时都会关闭它们。其他设置，以及在 Android 上或使用 Xray 内核时的任何规则修改，仍会重启连接，这会结束所有打开的连接；<strong>断开连接</strong> 也会结束它们，除非开启了保留直连连接（见下一个问题）。在 Windows 上开启 TUN 时，较旧版本的 Kova 服务也会使 Kova 重启连接。</p>
+<h3 id="zh-can-a-game-stay-connected-when-i-disconnect">断开连接时，游戏能保持在线吗？</h3>
+<p>可以，只要它走 <strong>直连</strong>。开启 <strong>设置 &gt; 网络 &gt; 断开后保留直连连接</strong>，并选择 <strong>时间限制</strong>。断开后，经过服务器的连接立即关闭，Kova 只为当时已打开的直连保留内核，直到它们结束或超时。<strong>立即断开</strong> 可以提前结束。默认关闭，需要 Mihomo 作为前端内核，Android 上没有此功能。</p>
+<h2 id="zh-subscriptions-and-profiles">订阅和配置</h2>
+<h3 id="zh-does-kova-allow-http-subscriptions">Kova 允许 http:// 订阅吗？</h3>
+<p>允许，订阅地址本身 <code>http://</code> 和 <code>https://</code> 都接受。能用 https 时请用 https，因为 http 链接是不加密传输的。另外，如果某个 Clash 配置让它的某个服务器或规则提供者指向本机（localhost、127.0.0.1 等），Kova 会跳过该提供者，除非它与订阅在同一主机上。</p>
+<h3 id="zh-why-is-my-subscription-refused-or-empty">为什么我的订阅被拒绝或是空的？</h3>
+<p>Kova 会显示原因。常见的有：“服务器拒绝访问（401 或 403）。订阅可能已过期”；“该地址不存在（404）”；“服务器响应超时”；“服务器返回的不是订阅”；“其中没有找到服务器”。超过 20 MB 的订阅会被拒绝。服务商按 User-Agent 决定格式；如果拿到的格式不对，请在配置中换一个 <strong>User-Agent</strong>（例如 <code>v2rayNG/1.10.0</code>）。服务商也可能要求 <strong>额外请求头</strong>。</p>
+<h3 id="zh-how-often-do-subscriptions-update">订阅多久更新一次？</h3>
+<p>由配置的 <strong>自动更新</strong> 设置决定：关闭，或每 1 小时到每 3 天。新订阅使用服务商给出的间隔，否则为 12 小时。<strong>立即更新</strong> 和 <strong>全部更新</strong> 可手动执行。只有当连接所使用的内容发生变化时，更新才会改动正在运行的连接：服务器、规则、分组、配置文件内容中的其他设置，或某个提供者的服务器列表。服务器、规则和分组的变化会直接加载到正在运行的内核中：经过被删除或被修改的服务器的连接会被关闭，经过被删除或被修改的分组的连接也一样，直连的也不例外（Mihomo 还会关闭经过任何代理提供者服务器的连接）；如果规则有变化，新规则会改走别处的已打开连接（包括直连的）也会被关闭（见<strong>切换服务器会断开直连的连接吗？</strong>）。其他连接保持打开。当配置中的其他设置发生变化、由 Xray 或 Shoes 辅助内核运行的服务器发生变化、在 Android 上、以 Xray 作为前端内核时，或加载失败时，连接会重启，并结束所有打开的连接。在电脑上开启 TUN 时，或代理提供者（proxy provider）超过 64 个时，Kova 无法比较这些提供者的服务器列表，因此使用代理提供者的配置每次更新都会重新连接。<strong>立即更新</strong> 和 <strong>全部更新</strong> 的做法相同。更新失败后，自动更新会等待 15 分钟，之后每再失败一次，等待时间翻倍，最长 6 小时；如果更新间隔更短，则以更新间隔为上限。按下 <strong>连接</strong> 或编辑该配置会让等待重新计时。</p>
+<h3 id="zh-can-i-use-several-profiles-at-once">可以同时使用多个配置吗？</h3>
+<p>可以：<strong>配置 → 所有配置 → 一起使用所有配置</strong> 会把它们的服务器合并成一个列表。勾选要包含的配置。</p>
+<h3 id="zh-can-i-edit-a-profile">可以编辑配置吗？</h3>
+<p><strong>编辑配置</strong> 编辑原始配置，保存前用 Mihomo 检查。对于订阅，下一次更新会覆盖你的修改。端口、控制器和 TUN 始终由 Kova 管理。</p>
+<h3 id="zh-why-can-one-profile-run-on-both-mihomo-and-xray">为什么一个配置可以同时在 Mihomo 和 Xray 上运行？</h3>
+<p>Mihomo 运行在前端，负责规则、组和 TUN。只有 Xray 能运行的服务器（基于 XHTTP 的 VLESS、Xray 的 mux、MASQUE）会自动通过本地 Xray 桥接。<strong>运行内核</strong> 可以把配置固定为 <strong>仅 Mihomo</strong> 或 <strong>仅 Xray</strong>；默认是 <strong>自动</strong>。“仅 Xray”没有实时连接列表，也没有 TUN。</p>
+<h3 id="zh-what-are-mihomo-xray-and-shoes">Mihomo、Xray 和 Shoes 是什么？</h3>
+<p>Mihomo 和 Xray 是 Kova 驱动的开源代理内核。Shoes 在 Linux 和 macOS 上运行 NaiveProxy 服务器（这两个内核都不支持）；当某个配置需要时，Kova 会安装它。</p>
+<h3 id="zh-does-kova-support-xhttp-and-reality">Kova 支持 XHTTP 和 Reality 吗？</h3>
+<p>支持。基于 XHTTP 的 VLESS 通过 Xray 运行，Kova 的服务器详情会显示 Reality 的公钥和 short ID 字段。Kova 替你选择内核。</p>
+<h2 id="zh-routing-and-rules">路由和规则</h2>
+<h3 id="zh-how-do-i-route-only-one-app">怎么只给一个应用设置路由？</h3>
+<p><strong>规则 → 你的规则 → 为应用设置路由…</strong>（电脑），选择程序，按 <strong>代理</strong>、<strong>直连</strong> 或 <strong>拦截</strong>，然后按 <strong>应用</strong>。使用系统代理时只影响使用它的程序；<strong>TUN 模式</strong> 覆盖所有程序。也可以添加一条 <strong>应用（进程名）</strong> 规则，例如 <code>steam.exe</code>。</p>
+<h3 id="zh-how-do-i-block-or-route-torrents">怎么拦截种子下载或给它设置路由？</h3>
+<p><strong>规则 → 种子客户端</strong>（电脑；0.3.0 新增）：<strong>走代理</strong>、<strong>直连</strong> 或 <strong>拦截</strong>。它按名称匹配已知程序（qBittorrent、uTorrent、Transmission、Deluge 等），且只对经过 Kova 的流量有效。许多服务商禁止 BT 下载；选择 <strong>走代理</strong> 可能导致你的账号被封。</p>
+<h3 id="zh-why-does-my-rule-not-work">为什么我的规则不起作用？</h3>
+<p>规则从上到下检查，第一个匹配的生效，并且你的规则排在预设之前。请确认已按下 <strong>应用</strong>、模式为 <strong>规则</strong>（<strong>全局</strong> 和 <strong>直连</strong> 会跳过规则），并且对于导入的 Clash 配置，<strong>应用于导入的 Clash 配置</strong> 已开启。按应用设置的规则只影响到达 Kova 的流量。</p>
+<h3 id="zh-how-do-i-send-ai-services-through-another-country">怎么让 AI 服务经由另一个国家？</h3>
+<p>在 <strong>规则 → 你的规则</strong> 中使用 <strong>ChatGPT、Claude、Gemini 和其他 AI 服务经由</strong> 并选择一个国家。</p>
+<h3 id="zh-what-is-smart-routing">什么是智能路由？</h3>
+<p>一项测试版功能（<strong>规则 → 智能路由</strong>，默认关闭），它会学习走常规路线失败的网站，并让它们走能用的路线。学习到的网站 30 天后过期，除非按下 <strong>保留</strong>。见 <a href="https://github.com/scarletjess77/kova/blob/main/docs/how-it-works.md#smart-routing-beta">how-it-works.md</a>。</p>
+<h2 id="zh-tun-and-the-kova-service">TUN 和 Kova 服务</h2>
+<h3 id="zh-why-does-the-kova-service-exist-and-when-does-it-run">为什么需要 Kova 服务？它什么时候运行？</h3>
+<p>TUN 需要系统权限。Kova 没有让整个应用以管理员身份运行，而是安装一个只负责运行 Mihomo 的小型 Windows 服务。它并不一直运行：当 TUN 连接需要时，Kova 启动它；大约五分钟没有连接且无事可做后，它会自行停止。打开 Kova 或其设置不会启动它。为此，安装时会允许在本机登录的用户启动该服务，但不能停止或更改它。由旧版 Kova 安装的服务随 Windows 启动，并且在重新安装之前保持如此，更新 Kova 通常就会重新安装。设置该服务要求 Kova 位于只有管理员才能更改的文件夹中，例如 Program Files；Windows 安装程序会拒绝其他文件夹。如果更新时提示无法验证这一点，请卸载 Kova 并保留其数据，然后将新版本安装到 Program Files。可以在 <strong>设置 → TUN 模式 → 移除</strong> 中删除该服务。</p>
+<h3 id="zh-what-does-repair-or-update-do">“修复或更新”是做什么的？</h3>
+<p>它重新安装服务。当服务是由另一个版本构建的 Kova 安装的，或没有运行而 Kova 无法启动它（已被禁用，或由旧版 Kova 安装）时会出现。Windows 会要求一次管理员批准。</p>
+<h3 id="zh-how-do-i-use-tun-on-linux-and-macos">在 Linux 和 macOS 上怎么使用 TUN？</h3>
+<p>Linux：<strong>设置 → TUN 模式 → 授予权限</strong>（会要求输入一次密码）。macOS：目前 TUN 需要用 <code>sudo</code> 启动 Kova；系统代理不需要。</p>
+<h2 id="zh-privacy-and-security">隐私和安全</h2>
+<h3 id="zh-is-kova-signed-how-do-i-verify-it">Kova 有签名吗？怎么验证？</h3>
+<p>更新是有签名的，Kova 只安装用它的密钥签名的更新。内核在安装前按 SHA-256 校验。Windows 安装程序尚未做代码签名，所以 SmartScreen 可能会警告。下载来自仓库的 Releases 页面。下载的安装程序能否手动验证，这里尚未确认。</p>
+<h3 id="zh-where-are-my-profiles-and-logs-stored">我的配置和日志存在哪里？</h3>
+<p>在数据文件夹中：Windows 上是 <code>%APPDATA%\app.kova.client</code>（用 <strong>设置 → 应用 → 数据文件夹</strong> 打开）。设置环境变量 <code>KOVA_DATA_DIR</code> 可使用其他文件夹。订阅在 Windows 上加密存储，在 Linux 和 macOS 上只有你能读取。日志文件在 <code>logs</code> 文件夹中：<code>kova.log</code>、上一份 <code>kova.log.1</code> 和 <code>crash.log</code>。Windows 服务的日志只保存在内存里。<strong>日志</strong> 页面上的内核输出只显示当前这次运行。在 Windows 上，<code>icons</code> 文件夹保存 <strong>为应用设置路由</strong> 中所显示程序的小图标，同时也记录了它们的名称；你可以随时删除它。</p>
+<h3 id="zh-what-does-the-report-from-whats-wrong-contain">“出了什么问题？”的报告里有什么？</h3>
+<p><strong>复制报告</strong>（在 <strong>日志</strong> 页面上也有）会复制一段文本，包含 Kova 版本和系统、连接状态和错误（如有）、主要设置（模式、系统代理、TUN、DNS 和路由开关、预设名称、自定义规则数量）、当前配置的格式、节点数和内核、检查结果、最近一次崩溃（如有）以及最后 200 行日志。复制之前，Kova 会把链接、UUID、长令牌、Kova 自身的密钥和设备 ID、你的服务器名称和地址以及公网 IP 地址替换为占位符。发布前请先读一遍。</p>
+<h3 id="zh-where-do-i-report-a-bug">在哪里报告问题？</h3>
+<p>在仓库的 Issues 页面提交 issue，粘贴 <strong>出了什么问题？ → 复制报告</strong> 得到的报告文本，并附上 Kova 版本和复现步骤。切勿发布订阅链接、服务器地址或密钥。安全问题请使用 <a href="https://github.com/scarletjess77/kova/blob/main/SECURITY.md">SECURITY.md</a>（英文）中说明的私下报告方式。</p>
+<h3 id="zh-is-the-kill-switch-enough-to-avoid-leaks">只靠断网保护能避免泄露吗？</h3>
+<p>它只管住系统代理。要接管所有应用请使用 <strong>TUN 模式</strong>，并在 <strong>网站检测 → 隐私检查</strong> 中检查 DNS 和 IPv6 泄露。在 Android 上请开启“始终开启的 VPN”和 <strong>屏蔽未使用 VPN 的连接</strong>。</p>
+<h2 id="zh-troubleshooting">故障排除</h2>
+<h3 id="zh-connected-but-nothing-opens-what-do-i-check">显示已连接，但什么都打不开。该检查什么？</h3>
+<p>在仪表盘上按 <strong>出了什么问题？</strong>；它会指出失败的步骤并提供修复办法。另外换一个服务器试试，确认 <strong>系统代理</strong> 或 <strong>TUN 模式</strong> 已开启，并在 <strong>网站检测</strong> 中测试该网站。</p>
+<h3 id="zh-port-is-already-used">“端口已被占用”。</h3>
+<p>另一个程序占用了 Kova 的端口。关闭它，或在 <strong>设置 → 网络</strong> 中换一个 <strong>代理端口</strong>。</p>
+<h3 id="zh-anti-dpi-how-does-it-work-and-when-does-it-not-help">抗 DPI 是怎么工作的？什么时候帮不上忙？</h3>
+<p><strong>抗 DPI</strong>（测试版，需要 Xray）把到服务器的每个连接的开头分成小块发送，并让 UDP 连接（Hysteria2、TUIC）以随机字节开始，使较简单的封锁设备无法识别。它对白名单以及对服务器地址的封锁无能为力。</p>
+<h3 id="zh-can-i-run-two-copies-of-kova">可以运行两个 Kova 吗？</h3>
+<p>在电脑上不行：再次启动 Kova 只会调出已在运行的那个窗口。<code>KOVA_DATA_DIR</code> 只改变一个实例保存数据的位置（开发时使用）。如果想同时有第二个代理，需要不同的 <strong>代理端口</strong>，但并排运行两个实例未经确认。</p>
+<h2 id="zh-android">Android</h2>
+<h3 id="zh-how-do-i-choose-which-apps-use-the-vpn">怎么选择哪些应用使用 VPN？</h3>
+<p><strong>设置 → VPN → 走 VPN 的应用</strong>：<strong>所有应用</strong>、<strong>仅选中的</strong> 或 <strong>除选中外</strong>。保存后会重新连接。</p>
+<h3 id="zh-how-do-i-use-a-different-server-on-mobile-data">怎么在移动数据下使用另一个服务器？</h3>
+<p><strong>设置 → VPN → 移动数据下的服务器</strong>。Kova 在移动数据下切换到它，回到 Wi-Fi 时切回。</p>
+<h3 id="zh-kova-stops-in-the-background">Kova 在后台停止运行。</h3>
+<p>在 <strong>后台运行</strong> 中允许它（<strong>允许</strong>）。有些厂商还需要开启“自启动”；在这些手机上，设置里会显示一个按钮。否则 Android 可能为了省电而停止 Kova。</p>
+<h3 id="zh-how-do-i-connect-from-the-quick-settings">怎么从快捷设置连接？</h3>
+<p>从顶部向下滑两次，点击铅笔图标，把 Kova 图块拖进去。</p>
+<h2 id="zh-updates-and-backups">更新和备份</h2>
+<h3 id="zh-how-do-i-update-kova-and-the-cores">怎么更新 Kova 和内核？</h3>
+<p><strong>设置 → 更新 → 立即检查</strong>，然后 <strong>安装并重启</strong>（Android：<strong>下载更新</strong>）。内核：<strong>设置 → 内核 → 检查更新</strong>，然后 <strong>更新到…</strong>（在 Android 上内核随应用更新）。要获取预发布版本请开启 <strong>获取测试版</strong>。</p>
+<h3 id="zh-how-do-i-back-up-and-restore">怎么备份和恢复？</h3>
+<p><strong>设置 → 应用 → 备份 → 保存…</strong> 把所有配置和设置写入一个文件；设置密码可加密它。<strong>恢复…</strong> 可在本机或另一台设备上读回。该文件包含你的订阅，请妥善保密。</p>
+<h3 id="zh-how-do-i-reset-kova">怎么重置 Kova？</h3>
+<p>退出 Kova 并删除数据文件夹（位置见上文）。之后它会像全新安装一样启动。如果只想撤销外观修改，使用 <strong>设置 → 外观 → 重置外观</strong>。未经确认：应用内是否有一键重置按钮。</p>
+<h3 id="zh-how-do-i-uninstall">怎么卸载？</h3>
+<p>使用系统的卸载功能（Windows 已安装的应用、Android 应用信息、你的包管理器）。卸载 Kova 会移除 Windows 服务。数据文件夹是否也会被删除尚未确认；要清除所有数据请手动删除它。如果崩溃后系统代理仍处于设置状态，Kova 会在下次启动时恢复它。</p>
+</main>
+</div>
+
+<footer>
+  <div class="wrap"><a href="./">Kova</a> · <a href="guide.html" data-en="Guide" data-ru="Руководство" data-fa="راهنما" data-zh="指南">Guide</a> · <a href="faq.html" data-page="faq.html" data-en="FAQ" data-ru="Вопросы и ответы" data-fa="پرسش‌های متداول" data-zh="常见问题">FAQ</a> · <a href="reference.html" data-page="reference.html" data-en="Options reference" data-ru="Справочник параметров" data-fa="مرجع گزینه‌ها" data-zh="选项参考">Options reference</a> · <a href="https://github.com/scarletjess77/kova">GitHub</a></div>
+</footer>
+
+<script>
+  const TITLES = {"en":"Kova FAQ","ru":"Kova: вопросы и ответы","fa":"پرسش‌های متداول Kova","zh":"Kova 常见问题"};
+  const LANGS = ['en', 'ru', 'fa', 'zh'];
+  let lang = 'en';
+  function jump() {
+    let hash = location.hash.slice(1);
+    try { hash = decodeURIComponent(hash); } catch (e) { /* not encoded */ }
+    if (!hash) return;
+    const name = hash.replace(/^(ru|fa|zh)-/, '');
+    const el = document.getElementById(lang === 'en' ? name : lang + '-' + name) || document.getElementById(hash);
+    if (el) el.scrollIntoView();
+  }
+  function setLang(next, remember) {
+    lang = next;
+    document.documentElement.lang = next;
+    document.documentElement.dir = next === 'fa' ? 'rtl' : 'ltr';
+    for (const el of document.querySelectorAll('[data-l]')) el.hidden = el.dataset.l !== next;
+    for (const b of document.querySelectorAll('[data-lang]')) b.setAttribute('aria-pressed', String(b.dataset.lang === next));
+    for (const el of document.querySelectorAll('[data-en]')) el.textContent = el.dataset[next];
+    for (const a of document.querySelectorAll('[data-page]')) a.setAttribute('href', a.dataset.page + '?lang=' + next);
+    document.title = TITLES[next];
+    // Same key as the main page and the guide.
+    if (remember) { try { localStorage.setItem('kova-lang', next); } catch (e) { /* private window */ } }
+  }
+  for (const b of document.querySelectorAll('[data-lang]')) {
+    b.addEventListener('click', () => {
+      setLang(b.dataset.lang, true);
+      const url = new URL(location.href);
+      if (url.searchParams.has('lang')) {
+        url.searchParams.set('lang', b.dataset.lang);
+        history.replaceState(null, '', url);
+      }
+      jump();
+    });
+  }
+  for (const a of document.querySelectorAll('a[href^="#"]')) {
+    a.addEventListener('click', (e) => {
+      if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      history.pushState(null, '', a.getAttribute('href'));
+      jump();
+    });
+  }
+  addEventListener('hashchange', jump);
+  addEventListener('popstate', jump);
+  let saved = null;
+  try { saved = localStorage.getItem('kova-lang'); } catch (e) { /* storage blocked */ }
+  const asked = (new URLSearchParams(location.search).get('lang') || '').toLowerCase();
+  const browser = (navigator.language || '').toLowerCase();
+  setLang([asked, saved].find((l) => LANGS.includes(l)) || LANGS.find((l) => browser.startsWith(l)) || 'en', false);
+  jump();
+  addEventListener('load', jump);
+</script>
+</body>
+</html>

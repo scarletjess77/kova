@@ -348,7 +348,7 @@ Function ${PREFIX}KovaRunHelper
     ${EndIf}
     ${If} $KovaHelperStatus == "0"
       DetailPrint "Kova $R9 succeeded"
-    ${Else}
+    ${ElseIf} $KovaHelperStatus != "15" ; not a failure, see NSIS_HOOK_POSTINSTALL
       DetailPrint "Kova $R9 failed ($KovaHelperStatus)"
     ${EndIf}
     System::Store L
@@ -423,7 +423,11 @@ FunctionEnd
     Call KovaRunHelper
     ; Only TUN mode needs the service, and Kova can set it up again later: the new
     ; files are in place, so finish the installation.
-    ${If} $KovaHelperStatus != "0"
+    ; 15 (EXIT_ALWAYS_ON): the service is set up and running, only left to start with
+    ; Windows instead of on demand.
+    ${If} $KovaHelperStatus == "15"
+      DetailPrint "The Kova service is set up. It stays running, as it could not be set to start only when needed."
+    ${ElseIf} $KovaHelperStatus != "0"
       !insertmacro KOVA_WARNING "Kova was installed, but the service for TUN mode could not be set up ($KovaHelperStatus). Everything else works. To repair it, open Kova, then Settings, TUN mode."
     ${EndIf}
     SetOutPath "$INSTDIR"

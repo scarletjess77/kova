@@ -386,7 +386,18 @@ mod tests {
         {
             let bin = dir.path().join("mihomo");
             std::fs::copy("/bin/sleep", &bin).unwrap();
-            let mut child = std::process::Command::new(&bin).arg("30").spawn().unwrap();
+            // Another test's child, forked while the copy was being written, can hold it
+            // open for a moment ("Text file busy"): try again.
+            let mut tries = 0;
+            let mut child = loop {
+                match std::process::Command::new(&bin).arg("30").spawn() {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    spawned => break spawned.unwrap(),
+                }
+            };
             std::fs::write(run.join("mihomo.pid"), child.id().to_string()).unwrap();
             // Another program under the same number is left alone.
             let mut other = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();

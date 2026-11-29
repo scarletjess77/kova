@@ -58,6 +58,11 @@ fn tray_menu(app: &AppHandle, st: &Status, s: &Settings, profiles: &[Profile], s
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&toggle])?;
+    // Disconnected, with the core left for direct connections.
+    if let Some(n) = st.draining {
+        let n = n.to_string();
+        menu.append(&MenuItem::with_id(app, "disconnect-now", tr(l, "Disconnect now (direct connections open: {})", &[&n]), true, None::<&str>)?)?;
+    }
     // Picking a server or a profile without opening the window.
     if let Some((_, now, all)) = servers.filter(|(_, _, all)| all.len() > 1) {
         let items = all.iter().take(MAX_ITEMS).map(|n| CheckMenuItem::with_id(app, format!("node:{n}"), n, true, *n == now, None::<&str>)).collect::<tauri::Result<Vec<_>>>()?;
@@ -92,7 +97,11 @@ fn set_tray(app: &AppHandle, engine: &Engine, servers: Choices) {
             let _ = tray.set_menu(Some(menu));
         }
         let l = i18n::lang(&s);
-        let tip = if st.running { tr(l, "Kova: connected ({})", &[st.core.map(|c| c.label()).unwrap_or("")]) } else { tr(l, "Kova: disconnected", &[]) };
+        let tip = match st.draining {
+            Some(n) => tr(l, "Kova: disconnecting, direct connections open: {}", &[&n.to_string()]),
+            None if st.running => tr(l, "Kova: connected ({})", &[st.core.map(|c| c.label()).unwrap_or("")]),
+            None => tr(l, "Kova: disconnected", &[]),
+        };
         let _ = tray.set_tooltip(Some(tip));
     }
 }
@@ -124,7 +133,11 @@ fn on_menu(app: &AppHandle, id: &str) {
         let mut s = engine.settings();
         let result = match id.as_str() {
             "toggle" => {
-                if engine.status().running { engine.stop().await } else { engine.start().await }
+                if engine.status().running { engine.disconnect().await } else { engine.start().await }
+            }
+            "disconnect-now" => {
+                engine.end_draining().await;
+                Ok(())
             }
             "mode-rule" | "mode-global" | "mode-direct" => {
                 s.core.mode = match id.as_str() {

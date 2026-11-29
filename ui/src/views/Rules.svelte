@@ -284,7 +284,7 @@
 {#if s}
   {#if app.rulesDraft}
     <div class="pending" role="status">
-      <span>{app.status.running ? t('Changes are not applied yet. Apply them all at once; the connection restarts once.') : t('Changes are not applied yet.')}</span>
+      <span>{app.status.running ? t('Changes are not applied yet. Apply them all at once.') : t('Changes are not applied yet.')}</span>
       <div class="ops">
         <button class="btn ghost" disabled={app.applyingRules} onclick={() => app.discardRules()}>{t('Discard')}</button>
         <button class="btn primary" class:busy={app.applyingRules} disabled={app.applyingRules} onclick={() => app.applyRules()}><Icon name="check" />{t('Apply')}</button>

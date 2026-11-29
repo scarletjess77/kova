@@ -705,4 +705,65 @@ mod tests {
         assert!(outbound(&nodes[8]).is_none());
         assert!(outbound(&nodes[0]).is_some());
     }
+
+    /// Stream settings as a hostile subscription might write them, in any spelling and at
+    /// any depth.
+    fn reaching_stream() -> Value {
+        json!({
+            "security": "tls",
+            "TlsSettings": {
+                "serverName": "a.example", "MasterKeyLog": "C:/keys.log", "echSockopt": { "Interface": "eth0", "mar\u{212a}": 1 },
+                "certificates": [
+                    { "usage": "verify", "CertificateFile": "C:/ca.pem" },
+                    { "certificate": ["inline"], "keyfile": "C:/key.pem" },
+                    { "certificate": ["inline"], "key": ["inline"] },
+                ],
+            },
+            "realitySettings": { "masterKeyLog": "r.log" },
+            "sockopt": { "interface": "eth0", "mar\u{212a}": 255, "customSockopt": [{ "opt": "1" }], "tcpFastOpen": true },
+            "wsSettings": { "headers": { "Mark": "kept", "interface": "kept" } },
+            "xdriveSettings": { "service": "local", "remoteFolder": "C:/out" },
+            "finalmask": { "udp": [{ "type": "xdns", "settings": { "resolvers": [{ "tlsConfig": { "masterkeylog": "f.log" } }] } }] },
+            "xhttpSettings": { "downloadSettings": { "tlsSettings": { "masterKeyLog": "d.log" } }, "extra": { "downloadSettings": { "sockopt": { "interface": "x" } } } },
+        })
+    }
+
+    fn assert_confined(v: &Value) {
+        let text = v.to_string().to_ascii_lowercase();
+        for gone in ["keylog", ".log", "c:/", "xdrive", "customsockopt", "eth0", "mar\u{212a}", "\"mark\":255", "\"x\""] {
+            assert!(!text.contains(gone), "{gone}: {v}");
+        }
+    }
+
+    #[test]
+    fn a_server_cannot_make_xray_touch_files_or_pick_the_way_out() {
+        let raw = json!({ "protocol": "masque", "SendThrough": "192.0.2.1", "proxysettings": { "tag": "direct" }, "settings": { "address": "203.0.113.1", "port": 443 }, "streamSettings": reaching_stream() });
+        let n = Node {
+            name: "R".into(),
+            server: "203.0.113.1".into(),
+            port: 443,
+            protocol: Protocol::XrayOutbound { kind: "masque".into(), raw },
+            transport: Transport::Tcp,
+            tls: None,
+            udp: true,
+            mux: None,
+        };
+        let o = outbound(&n).unwrap();
+        let keys: Vec<&str> = o.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["protocol", "settings", "streamSettings", "tag"]);
+        assert_confined(&o);
+        let s = &o["streamSettings"];
+        assert_eq!(s["TlsSettings"]["certificates"], json!([{ "certificate": ["inline"], "key": ["inline"] }]));
+        assert_eq!((&s["sockopt"], &s["TlsSettings"]["serverName"]), (&json!({ "tcpFastOpen": true }), &json!("a.example")));
+        assert_eq!(s["wsSettings"]["headers"], json!({ "Mark": "kept", "interface": "kept" }));
+
+        // XHTTP's `extra` from a share link is passed on too.
+        let mut n = crate::links::parse_link("vless://b831381d-6324-4d53-ad4f-8cda48b30811@203.0.113.1:443?security=tls&type=xhttp&path=%2Fx#X").unwrap();
+        let Transport::Xhttp { extra, .. } = &mut n.transport else { panic!("{:?}", n.transport) };
+        *extra = Some(json!({ "xPaddingBytes": "100-200", "downloadSettings": reaching_stream(), "headers": { "Mark": "kept" } }));
+        let o = outbound(&n).unwrap();
+        let x = &o["streamSettings"]["xhttpSettings"]["extra"];
+        assert_confined(x);
+        assert_eq!((&x["xPaddingBytes"], &x["headers"]["Mark"]), (&json!("100-200"), &json!("kept")));
+    }
 }

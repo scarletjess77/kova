@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { t } from '../lib/i18n.svelte';
+  import { t, tx } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
   import { PRESETS, presetOf, type Preset } from '../lib/layout';
   import Icon from './Icon.svelte';
 
-  let PRESET_NAME = $derived<Record<Preset, string>>({ standard: t('Standard'), simple: t('Simple'), everything: t('Everything') });
+  let PRESET_NAME = $derived<Record<Preset, string>>({ standard: tx('preset', 'Standard'), simple: t('Simple'), everything: t('Everything') });
   let current = $derived(presetOf(app.layout, app.form));
 </script>
 

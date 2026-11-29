@@ -27,7 +27,7 @@ const MAX_BODY: usize = 64 * 1024;
 const SLOW: Duration = Duration::from_secs(10);
 
 /// What Kova may read: the parts of the controller that only report.
-const READS: &[&str] = &["version", "proxies", "providers", "group", "dns", "connections", "traffic", "memory", "logs"];
+const READS: &[&str] = &["version", "proxies", "providers", "group", "dns", "connections", "rules", "traffic", "memory", "logs"];
 
 /// Both ends of the gate.
 pub struct Keys {
@@ -265,6 +265,7 @@ mod tests {
             ("GET", "/group/PROXY/delay?timeout=3000&url=x"),
             ("GET", "/dns/query?name=example.com&type=A"),
             ("GET", "/connections"),
+            ("GET", "/rules"),
             ("GET", "/traffic"),
             ("GET", "/memory"),
             ("GET", "/logs?level=info"),

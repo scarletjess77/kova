@@ -32,12 +32,16 @@ cargo test -p kova-engine --test e2e -- --ignored --nocapture           # real c
 cargo test -p kova-engine --test geodata -- --ignored --nocapture       # downloads routing data
 cargo test -p kova-service --test service_e2e -- --ignored --nocapture  # service path (run e2e first)
 npm run check                                                           # UI types and translations
-npm run test:scripts                                                    # the version scripts
+npm run test:scripts                                                    # the version and documentation scripts
 ```
 
 The end-to-end test downloads the real cores, starts a local Xray server with VLESS over WebSocket and XHTTP, imports both as share links, tests latency, connects, and fetches a page through each node, including the bridged XHTTP one. It also checks switching away from a dead node and connecting without routing data. None of the tests touch the system proxy or enable TUN.
 
 `npm run check` also checks that every interface text has a Russian, Persian and Chinese translation (`ui/src/lib/lang/`; the English text is the key), and that none is left over.
+
+## FAQ and options reference
+
+The text is in `docs/faq.md` and `docs/reference.md`, with one file per translation (`faq.ru.md`, `faq.fa.md`, `faq.zh.md`, and the same for `reference`). After editing any of them run `node scripts/build-docs.mjs`, which writes `docs/faq.html` and `docs/reference.html` for the site; commit those too, and do not edit them by hand. Every translation needs the same headings as the English, because section links are made from the English ones. CI fails when a page is out of date (`node scripts/build-docs.mjs --check`). The site is published when a change in `docs/` reaches `main`.
 
 ## Releases
 

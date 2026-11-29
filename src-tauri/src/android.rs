@@ -134,7 +134,7 @@ pub async fn connect(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), Error>
         return Ok(());
     }
     engine.set_network_dns(t.dns).await;
-    if let Err(e) = engine.start_at(epoch).await {
+    if let Err(e) = engine.start_for_user(epoch).await {
         close(app, engine).await;
         return Err(e);
     }

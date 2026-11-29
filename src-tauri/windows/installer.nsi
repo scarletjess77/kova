@@ -1,4 +1,5 @@
-; Based on the default NSIS template shipped with @tauri-apps/cli 2.12.3.
+; Based on the default NSIS template shipped with @tauri-apps/cli 2.12.3, with the
+; changes of 2.12.6 that apply to it.
 ; Kova upgrades in place and includes its hooks after the template definitions.
 ;
 ; MIT License
@@ -487,7 +488,7 @@ Section Install
   ; Create file associations
   {{#each file_associations as |association| ~}}
     {{#each association.ext as |ext| ~}}
-       !insertmacro APP_ASSOCIATE "{{ext}}" "{{or association.name ext}}" "{{association-description association.description ext}}" "$INSTDIR\${MAINBINARYNAME}.exe,0" "Open with ${PRODUCTNAME}" "$INSTDIR\${MAINBINARYNAME}.exe $\"%1$\""
+       !insertmacro APP_ASSOCIATE "{{ext}}" "{{or association.name ext}}" "{{association-description association.description ext}}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\",0" "Open with ${PRODUCTNAME}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
     {{/each}}
   {{/each}}
 

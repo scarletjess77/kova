@@ -57,6 +57,7 @@ a { color: inherit; }
 .seg button[aria-pressed="true"] { background: var(--panel); color: var(--fg); }
 .btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border-radius: 9px; border: 1px solid var(--line-2); text-decoration: none; font-size: 14px; font-weight: 500; }
 .btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+@media (max-width: 420px) { .top-in { gap: 8px; } .seg button { padding: 4px 7px; } .btn { padding: 8px; } }
 
 .layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 40px; padding: 40px 16px 80px; }
 .toc { position: sticky; top: 84px; align-self: start; display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
@@ -74,7 +75,7 @@ p, li { max-width: 720px; }
 ol, ul { padding-inline-start: 24px; }
 li { margin: 4px 0; }
 /* What to press in the app, shown like its buttons. */
-.ui { display: inline-block; padding: 0 8px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); font-size: .92em; font-weight: 500; white-space: nowrap; }
+.ui { display: inline-block; padding: 0 8px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--panel); font-size: .92em; font-weight: 500; }
 code { font: .9em var(--f-mono); background: var(--sunk); border: 1px solid var(--line); border-radius: 5px; padding: 1px 4px; }
 .note { border: 1px solid var(--line); background: var(--panel); border-radius: 12px; padding: 14px 16px; margin: 14px 0; max-width: 720px; }
 .note.tip { border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); background: var(--ok-soft); }
@@ -733,7 +734,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 </div>
 
 <footer>
-  <div class="wrap"><a href="./">Kova</a> · <a href="https://github.com/scarletjess77/kova">GitHub</a></div>
+  <div class="wrap"><a href="./">Kova</a> · <a href="faq.html" data-en="FAQ" data-ru="Вопросы и ответы" data-fa="پرسش‌های متداول" data-zh="常见问题">FAQ</a> · <a href="reference.html" data-en="Options reference" data-ru="Справочник параметров" data-fa="مرجع گزینه‌ها" data-zh="选项参考">Options reference</a> · <a href="https://github.com/scarletjess77/kova">GitHub</a></div>
 </footer>
 
 <script>

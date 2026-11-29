@@ -5,7 +5,7 @@
   import { openPath } from '@tauri-apps/plugin-opener';
   import { api, errText, type CoreKind, type CoreStatus, type GeoInfo, type GeoSource, type ServiceView, type Settings } from '../lib/api';
   import { countryCode, fmtAgo, fmtBytes, notesHtml } from '../lib/format';
-  import { t, tn } from '../lib/i18n.svelte';
+  import { t, tn, tx } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
   import AppPicker from '../components/AppPicker.svelte';
   import BackupModal from '../components/BackupModal.svelte';
@@ -99,7 +99,7 @@
   }
 
   const set = (f: (x: Settings) => void, ok?: string) => app.saveSettings(f, ok);
-  let PRESET_NAME = $derived<Record<Preset, string>>({ standard: t('Standard'), simple: t('Simple'), everything: t('Everything') });
+  let PRESET_NAME = $derived<Record<Preset, string>>({ standard: tx('preset', 'Standard'), simple: t('Simple'), everything: t('Everything') });
   let layoutPreset = $derived(presetOf(app.layout, app.form));
 
   // The look over the theme. Colours the user didn't pick show the theme's own.
@@ -234,6 +234,8 @@
   // set some other way still shows.
   let tol = $derived(Math.min(s?.core.auto_tolerance ?? 50, NEVER_SWITCH));
   let tolerances = $derived([...new Set([10, 25, 50, 100, 200, NEVER_SWITCH, tol])].sort((a, b) => a - b));
+  // The limits offered for kept direct connections; a value set some other way still shows.
+  let keepLimits = $derived([...new Set([1, 10, 60, s?.keep_direct_minutes ?? 10])].sort((a, b) => a - b));
   const list = (v: string) => v.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
 
   // Kova service (TUN without running the app as administrator)
@@ -241,7 +243,8 @@
   let svcBusy = $state<'install' | 'remove' | null>(null);
   const loadSvc = async () => { svc = (await app.run(() => api.serviceStatus())) ?? svc; };
   $effect(() => { void loadSvc(); });
-  let svcOutdated = $derived(!!svc?.running && svc.outdated);
+  // A stopped service that Kova may start is as it should be: nothing to repair.
+  let svcOutdated = $derived(!!svc && (svc.running || svc.ready) && svc.outdated);
   async function installSvc() {
     svcBusy = 'install';
     const linux = app.platform === 'linux';
@@ -356,6 +359,14 @@
           {#if !app.mobile}
             <div class="row-sw"><div><div class="t">{t('Kill switch')} <span class="chip">beta</span></div><div class="d">{t('If the connection drops on its own, apps that use the system proxy go offline instead of around Kova, and Kova reconnects. Disconnect lifts it. In TUN-only mode Kova just reconnects.')}</div></div>
               <button class="switch" role="switch" aria-label={t('Kill switch')} aria-checked={s.kill_switch} onclick={() => toggle((x) => x.kill_switch, (x, v) => (x.kill_switch = v))}></button></div>
+            <div class="row-sw"><div><div class="t">{t('Keep direct connections alive after disconnecting')}</div><div class="d">{t('When you disconnect, connections that go direct, such as a game with a Direct rule, stay open until they end or the time limit passes. Everything that goes through a server closes at once. Not for profiles that run on Xray.')}</div></div>
+              <button class="switch" role="switch" aria-label={t('Keep direct connections alive after disconnecting')} aria-checked={s.keep_direct} onclick={() => toggle((x) => x.keep_direct, (x, v) => (x.keep_direct = v))}></button></div>
+            {#if s.keep_direct}
+              <div class="row-sw"><div><div class="t">{t('Time limit')}</div></div>
+                <select class="input tol" aria-label={t('Time limit')} value={s.keep_direct_minutes} onchange={(e) => set((x) => (x.keep_direct_minutes = Number(e.currentTarget.value)))}>
+                  {#each keepLimits as n (n)}<option value={n}>{tn(n, '{n} minute', '{n} minutes')}</option>{/each}
+                </select></div>
+            {/if}
           {/if}
           <div class="row-sw"><div><div class="t">{t('Anti-DPI')} <span class="chip">beta</span></div><div class="d">{t('Sends the start of each connection to the server in small pieces, so simpler blocking equipment can’t recognise it. Try it when servers stop connecting; it doesn’t help against whitelists. Needs the Xray core')}</div></div>
             <button class="switch" role="switch" aria-label={t('Anti-DPI')} aria-checked={s.core.anti_dpi} onclick={() => toggle((x) => x.core.anti_dpi, (x, v) => (x.core.anti_dpi = v))}></button></div>
@@ -605,13 +616,14 @@
                 <div class="t">{t('Kova service')}</div>
                 <div class="d">
                   {#if svc.running}{t('Running · version {version}', { version: svc.version ?? '' })}{svc.core_version ? ` · Mihomo ${svc.core_version}` : ''}{svcOutdated ? ` · ${t('from another Kova build, update it')}` : ''}
+                  {:else if svc.ready}{t('Installed. Starts when TUN mode needs it')}{svcOutdated ? ` · ${t('from another Kova build, update it')}` : ''}
                   {:else if svc.installed}{t('Installed but not running')}
                   {:else}{t('Not installed. Installing asks for administrator approval once.')}{/if}
                 </div>
               {/if}
             </div>
             <div class="actions">
-              {#if !svc.installed || !svc.running || svcOutdated}
+              {#if !svc.installed || !(svc.running || svc.ready) || svcOutdated}
                 <button class="btn primary" class:busy={svcBusy === 'install'} disabled={svcBusy !== null} onclick={installSvc}>
                   {#if svcBusy === 'install'}<Icon name="refresh" />{t('Waiting for approval…')}{:else if app.platform === 'linux'}{svc.installed ? t('Give again') : t('Give rights')}{:else}{svc.installed ? t('Repair or update') : t('Install')}{/if}</button>
               {/if}
@@ -728,7 +740,7 @@
                 <select id="lk-pos" class="input" value={pic?.pos ?? 'center'} onchange={(e) => setPic((p) => (p.pos = e.currentTarget.value as Pos))}>
                   <option value="center">{t('Centre')}</option><option value="top">{t('Top')}</option><option value="bottom">{t('Bottom')}</option><option value="left">{t('Left')}</option><option value="right">{t('Right')}</option>
                 </select></div>
-              <div class="fld full"><label for="lk-dim">{t('Dim')} <span class="num val">{pic?.dim ?? DEFAULT_DIM}%</span></label>
+              <div class="fld full"><label for="lk-dim">{tx('picture', 'Dim')}<span class="num val">{pic?.dim ?? DEFAULT_DIM}%</span></label>
                 <input id="lk-dim" type="range" min="0" max="90" step="5" value={pic?.dim ?? DEFAULT_DIM}
                   oninput={(e) => setPic((p) => (p.dim = Number(e.currentTarget.value)), false)} onchange={(e) => setPic((p) => (p.dim = Number(e.currentTarget.value)))} />
                 <small class="muted">{t('Covers the picture with the window colour, so text stays readable.')}</small></div>

@@ -199,6 +199,11 @@ pub struct Settings {
     /// at Kova so apps go offline instead of around it, and reconnect. Only Disconnect or
     /// a restored connection lifts it.
     pub kill_switch: bool,
+    /// Desktop, Mihomo. On the user's disconnect, keep the core for the connections that
+    /// go direct until they end (see `Engine::disconnect`).
+    pub keep_direct: bool,
+    /// The longest the core stays for them, in minutes (1 to 60).
+    pub keep_direct_minutes: u32,
     /// Profiles left out of the combined list (see `engine::COMBINED`); new ones join it.
     pub combined_skip: Vec<String>,
     /// The interface's layout for phones and for desktops (tabs and Dashboard cards: order
@@ -254,6 +259,8 @@ impl Default for Settings {
             device_id: String::new(),
             mobile_server: None,
             kill_switch: false,
+            keep_direct: false,
+            keep_direct_minutes: 10,
             combined_skip: Vec::new(),
             layout: serde_json::Value::Null,
             look: serde_json::Value::Null,
