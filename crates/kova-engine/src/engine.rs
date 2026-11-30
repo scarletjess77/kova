@@ -1475,6 +1475,19 @@ impl Engine {
         self.stops.send_modify(|e| *e = e.wrapping_add(1));
     }
 
+    /// For a quit that can't wait for [`Engine::stop`] any longer: give the system proxy
+    /// back and remove the run configs without waiting for the engine's locks. The caller
+    /// ends the process next. On Windows the cores end with it, and the Kova service stops
+    /// its Mihomo when Kova goes.
+    pub fn release_for_exit(&self) -> Result<()> {
+        self.holding.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.cancel_start();
+        // Not `release_proxy`, which reads and publishes the status.
+        let proxy = if cfg!(target_os = "android") { Ok(()) } else { sysproxy::disable(&self.paths.proxy_marker()) };
+        self.remove_run_configs();
+        proxy
+    }
+
     pub async fn stop(&self) -> Result<()> {
         // Disconnecting lifts the kill switch.
         self.holding.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3246,6 +3259,24 @@ rules:
         assert!(matches!(events.try_recv().unwrap(), super::Event::Status(s) if s.running && !s.tun_active && !s.system_proxy_active));
         assert!(!e.observe_system_proxy(7890));
         assert!(matches!(events.try_recv(), Err(tokio::sync::broadcast::error::TryRecvError::Empty)));
+    }
+
+    #[tokio::test]
+    async fn releasing_for_exit_waits_for_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let config = e.paths.runtime_dir().join("main").join("config.yaml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(&config, "secret").unwrap();
+        // Everything a stuck disconnect could be holding.
+        let _run = e.run.lock().await;
+        let _status = e.status.write().unwrap();
+        let _settings = e.settings.write().unwrap();
+        let epoch = e.stop_epoch();
+        // With no recovery marker the system proxy is not touched.
+        e.release_for_exit().unwrap();
+        assert!(!config.exists());
+        assert_ne!(e.stop_epoch(), epoch, "a connect in progress gives up");
     }
 
     /// Disconnect does not wait for a connect that is stuck: the connect gives up quietly.

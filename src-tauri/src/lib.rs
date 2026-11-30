@@ -819,11 +819,64 @@ fn window_action(app: AppHandle, action: String) {
     let _ = (app, action);
 }
 
+/// Quit, from the window or the tray: disconnect while the main thread is still free,
+/// then exit.
+async fn quit_app(app: &AppHandle, engine: &Arc<Engine>) {
+    #[cfg(desktop)]
+    limit_exit(engine);
+    let _ = stop(app, engine).await;
+    app.exit(0);
+}
+
 #[tauri::command]
 async fn quit(app: AppHandle, engine: Eng<'_>) -> R<()> {
-    let _ = stop(&app, engine.inner()).await;
-    app.exit(0);
+    quit_app(&app, engine.inner()).await;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------- exit limit
+
+/// How long an exit may take before Kova ends anyway.
+#[cfg(desktop)]
+const EXIT_LIMIT: Duration = Duration::from_secs(10);
+/// How long giving the system proxy back may then take.
+#[cfg(desktop)]
+const CLEANUP_LIMIT: Duration = Duration::from_secs(3);
+
+/// After `limit`, run `cleanup`, waiting for it no longer than `cleanup_limit`, then
+/// `end`. On threads of its own: it needs neither the main thread nor the async runtime,
+/// which may be what is stuck.
+#[cfg(desktop)]
+fn after_limit(limit: Duration, cleanup_limit: Duration, cleanup: impl FnOnce() + Send + 'static, end: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            cleanup();
+            let _ = done.send(());
+        });
+        let _ = wait.recv_timeout(cleanup_limit);
+        end();
+    });
+}
+
+/// Make sure an exit under way finishes. Normally Kova is gone long before the limit. If
+/// not, the system proxy is given back and the process ends; if even that fails, the
+/// restore asked of Windows for the next sign-in stays in place (see `sysproxy`).
+#[cfg(desktop)]
+fn limit_exit(engine: &Arc<Engine>) {
+    static LIMITED: AtomicBool = AtomicBool::new(false);
+    if LIMITED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let engine = engine.clone();
+    let cleanup = move || {
+        tracing::warn!("quitting took too long; ending Kova now");
+        if let Err(e) = engine.release_for_exit() {
+            tracing::warn!("could not give the system proxy back: {e}");
+        }
+    };
+    after_limit(EXIT_LIMIT, CLEANUP_LIMIT, cleanup, || std::process::exit(0));
 }
 
 // ---------------------------------------------------------------------------- background
@@ -1224,6 +1277,10 @@ pub fn run() {
             }
             #[cfg(not(target_os = "android"))]
             {
+                // Also reached without `quit_app`: Windows ending the session, a restart
+                // after an update.
+                #[cfg(desktop)]
+                limit_exit(&engine);
                 let app = app.clone();
                 tauri::async_runtime::block_on(async move {
                     let _ = stop(&app, &engine).await;
@@ -1231,6 +1288,30 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(all(test, desktop))]
+mod exit_tests {
+    use super::after_limit;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn the_proxy_is_given_back_before_the_process_ends() {
+        let (steps, done) = channel();
+        let end = steps.clone();
+        after_limit(Duration::from_millis(10), Duration::from_secs(5), move || steps.send("cleanup").unwrap(), move || end.send("end").unwrap());
+        let next = || done.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!([next(), next()], ["cleanup", "end"]);
+    }
+
+    #[test]
+    fn a_cleanup_that_hangs_does_not_keep_the_process() {
+        let (ended, done) = channel();
+        let (_hold, held) = channel::<()>();
+        after_limit(Duration::from_millis(10), Duration::from_millis(50), move || { let _ = held.recv(); }, move || ended.send(()).unwrap());
+        assert!(done.recv_timeout(Duration::from_secs(5)).is_ok());
+    }
 }
 
 #[cfg(test)]

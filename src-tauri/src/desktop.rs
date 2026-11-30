@@ -81,7 +81,12 @@ pub fn refresh_tray(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let engine = app.state::<Arc<Engine>>().inner().clone();
         let servers = if engine.status().running { engine.main_choices().await } else { None };
-        set_tray(&app, &engine, servers);
+        // The tray is changed on the main thread, and nothing here waits for it. A worker
+        // that waits there keeps the tasks it has just woken from running, such as the
+        // next in line for the engine's lock, which the main thread itself takes on exit:
+        // both then wait for ever.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || set_tray(&handle, &engine, servers));
     });
 }
 
@@ -152,9 +157,8 @@ fn on_menu(app: &AppHandle, id: &str) {
             },
             other if other.starts_with("profile:") => engine.set_active_profile(&other["profile:".len()..]).await,
             "quit" => {
-                let _ = engine.stop().await;
-                app.exit(0);
-                Ok(())
+                crate::quit_app(&app, &engine).await;
+                return;
             }
             _ => Ok(()),
         };

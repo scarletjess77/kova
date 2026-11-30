@@ -229,9 +229,8 @@ pub async fn install_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R
             Err(e) => return Err(update_error(e)),
         }
     };
-    if engine.status().running {
-        engine.stop().await?;
-    }
+    // Also when not connected: the kill switch may be holding the system proxy.
+    engine.stop().await?;
     update.install(bytes).map_err(update_error)?;
     // Windows has already closed Kova to run the installer; elsewhere start the new one.
     app.restart()
