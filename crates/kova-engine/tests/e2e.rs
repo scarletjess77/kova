@@ -496,44 +496,72 @@ async fn switches_away_from_a_dead_node() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while tokio::net::TcpStream::connect(("127.0.0.1", ws_port)).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("Xray did not start listening");
+    assert!(server.try_wait().unwrap().is_none(), "test server exited");
 
+    let target = target_server().await;
+    let target_url = format!("http://127.0.0.1:{target}/");
     let mut s = engine.settings();
     s.system_proxy = false;
     s.core.mixed_port = free_port();
     s.core.controller_port = free_port();
     s.core.presets.clear();
+    s.core.mode = Mode::Global;
+    s.core.test_url = target_url.clone();
     engine.update_settings(s).await.unwrap();
-    let dead = free_port();
+
+    // Keep the dead node's port reserved and close every connection without a WebSocket handshake.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = dead_listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = dead_listener.accept().await {
+            drop(stream);
+        }
+    });
+    let live_link = format!("vless://{uuid}@127.0.0.1:{ws_port}?encryption=none&security=none&type=ws&path=%2Fws");
     let links = format!(
-        "vless://{uuid}@127.0.0.1:{ws_port}?encryption=none&security=none&type=ws&path=%2Fws#Live\n\
+        "{live_link}#Live\n{live_link}#Backup\n\
          vless://{uuid}@127.0.0.1:{dead}?encryption=none&security=none&type=ws&path=%2Fws#Dead\n"
     );
     engine.add_profile(&links, Some("Switch".into())).await.unwrap();
     engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
 
-    engine.select(PROXY, "Live").await.unwrap();
-    assert_eq!(engine.check_node().await, None, "a working node was replaced");
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(engine.proxy_url().unwrap()).unwrap())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let get_target = || async { client.get(&target_url).send().await?.error_for_status()?.text().await };
 
-    // Diagnostics on a working connection: every step passes except routing apps, as
-    // tests never set the system proxy.
-    let steps = engine.diagnose().await;
-    let state = |id: &str| steps.iter().find(|c| c.id == id).map(|c| c.state).unwrap_or_else(|| panic!("no {id} step"));
-    use kova_engine::diag::State;
-    for id in ["profile", "cores", "internet", "running", "node", "dns", "through"] {
-        assert_eq!(state(id), State::Ok, "{id}: {steps:?}");
+    engine.select(PROXY, "Live").await.unwrap();
+    assert_eq!(get_target().await.unwrap(), "hello from target");
+    let api = engine.mihomo().await.unwrap();
+    assert!(api.delay("Backup", &target_url, 5000).await.unwrap().is_some(), "backup node should answer");
+    for _ in 0..2 {
+        assert_eq!(engine.check_node().await, None, "a working node was replaced");
+        assert_eq!(engine.current_node().await.as_deref(), Some("Live"));
     }
-    assert_eq!(state("capture"), State::Warn);
+
     engine.select(PROXY, "Dead").await.unwrap();
+    assert!(get_target().await.is_err(), "traffic went through the dead node");
     assert_eq!(engine.check_node().await, None, "one failed check is not enough");
-    let steps = engine.diagnose().await;
-    let node = steps.iter().find(|c| c.id == "node").unwrap();
-    assert_eq!((node.state, node.fix), (kova_engine::diag::State::Fail, Some("switch-node")), "{steps:?}");
-    assert_eq!(engine.check_node().await, Some(("Dead".to_string(), "Live".to_string())));
-    assert_eq!(engine.current_node().await.as_deref(), Some("Live"));
-    // For this connection only: the user's own choice stays saved.
-    let key = format!("{}/{PROXY}", engine.settings().active_profile.unwrap());
-    assert_eq!(engine.settings().selections.get(&key).map(String::as_str), Some("Dead"));
+    assert_eq!(engine.current_node().await.as_deref(), Some("Dead"));
+    let (previous, next) = engine.check_node().await.expect("second failed check should switch nodes");
+    assert_eq!(previous, "Dead");
+    assert!(matches!(next.as_str(), "Live" | "Backup"), "switched to {next}");
+    assert_eq!(engine.current_node().await.as_deref(), Some(next.as_str()));
+    assert_eq!(get_target().await.unwrap(), "hello from target");
+
+    // For this connection only: the user's own choice stays saved on disk.
+    let saved: kova_engine::store::Settings = serde_json::from_slice(&std::fs::read(engine.paths.settings()).unwrap()).unwrap();
+    let key = format!("{}/{PROXY}", saved.active_profile.unwrap());
+    assert_eq!(saved.selections.get(&key).map(String::as_str), Some("Dead"));
 
     let mut s = engine.settings();
     s.auto_switch = false;
@@ -542,9 +570,33 @@ async fn switches_away_from_a_dead_node() {
     for _ in 0..3 {
         assert_eq!(engine.check_node().await, None, "switched with the option off");
     }
+    assert_eq!(engine.current_node().await.as_deref(), Some("Dead"));
 
     engine.stop().await.unwrap();
     let _ = server.kill().await;
+}
+
+#[tokio::test]
+#[ignore = "diagnose probes public internet endpoints"]
+async fn diagnostics_skip_connection_checks_without_setup() {
+    use kova_engine::diag::State;
+
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    let steps = engine.diagnose().await;
+    // These checks have the same outcome whether or not the public internet probe answers.
+    for (id, expected_state, expected_fix) in [
+        ("profile", State::Fail, Some("add-profile")),
+        ("cores", State::Fail, Some("install-cores")),
+        ("running", State::Skipped, None),
+        ("node", State::Skipped, None),
+        ("dns", State::Skipped, None),
+        ("through", State::Skipped, None),
+        ("capture", State::Skipped, None),
+    ] {
+        let step = steps.iter().find(|step| step.id == id).unwrap_or_else(|| panic!("no {id} step"));
+        assert_eq!((step.state, step.fix), (expected_state, expected_fix), "{id}: {steps:?}");
+    }
 }
 
 /// A first start where the routing data can't be downloaded directly (GitHub blocked):
