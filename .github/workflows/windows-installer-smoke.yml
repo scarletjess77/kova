@@ -1,0 +1,262 @@
+name: Windows installer smoke
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-installer-smoke.yml'
+      - 'crates/**'
+      - 'src-tauri/**'
+      - 'ui/**'
+      - 'scripts/**'
+      - 'Cargo.*'
+      - 'package*.json'
+      - 'tsconfig.json'
+      - 'vite.config.ts'
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    if: >-
+      github.repository == 'scarletjess77/kova' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.head_ref, 'release/')
+    runs-on: windows-2025
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Set the build version and install dependencies
+        env:
+          KOVA_HEAD_REF: ${{ github.head_ref }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:KOVA_HEAD_REF -cnotmatch '\Arelease/(?<version>(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2})\z') {
+            throw 'The source branch must be release/X.Y.Z with a stable numeric version.'
+          }
+          $version = $Matches.version
+          node scripts/bump-version.mjs $version
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "KOVA_CANDIDATE_VERSION=$version" -Encoding utf8
+          npm ci
+
+      - name: Stage the pinned Windows cores
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo run --locked -q -p kova-engine --example bundle_cores -- src-tauri/resources/cores
+
+      - name: Build the candidate NSIS installer
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $config = Join-Path $env:RUNNER_TEMP 'kova-smoke-bundle.json'
+          '{"bundle":{"createUpdaterArtifacts":false,"resources":{"resources/cores/":"cores/"}}}' |
+            Set-Content -LiteralPath $config
+          npm run tauri -- build --bundles nsis --config $config -- --locked
+
+      - name: Download and verify the latest stable Windows installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $release = gh api 'repos/scarletjess77/kova/releases/latest' | ConvertFrom-Json
+          if ($release.draft -or $release.prerelease -or
+              $release.tag_name -cnotmatch '\Av(?<version>(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2})\z') {
+            throw 'Expected a published stable release with a vX.Y.Z tag.'
+          }
+          $version = $Matches.version
+          if ([version]$version -ge [version]$env:KOVA_CANDIDATE_VERSION) {
+            throw "The latest stable version $version must be older than the candidate."
+          }
+          $name = "Kova_${version}_Windows.exe"
+          $assets = @($release.assets | Where-Object name -CEQ $name)
+          $url = "https://github.com/scarletjess77/kova/releases/download/v$version/$name"
+          if ($assets.Count -ne 1 -or
+              $assets[0].state -ne 'uploaded' -or $assets[0].browser_download_url -cne $url -or
+              $assets[0].digest -notmatch '\Asha256:[0-9a-fA-F]{64}\z') {
+            throw "Expected one published $name with a GitHub SHA-256 digest."
+          }
+          $path = Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest -Uri $url -OutFile $path -ConnectionTimeoutSeconds 20 -OperationTimeoutSeconds 120
+          $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+          if ($hash -ne $assets[0].digest.Substring(7)) {
+            throw "$name SHA-256 was $hash, expected $($assets[0].digest)."
+          }
+          Write-Host "Verified $name SHA-256 $hash"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "KOVA_BASELINE_VERSION=$version" -Encoding utf8
+
+      - name: Smoke-test silent installation, upgrade and removal
+        run: |
+          Set-StrictMode -Version Latest
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or
+              $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_ARCH -ne 'X64' -or
+              $env:GITHUB_EVENT_NAME -ne 'pull_request' -or $env:GITHUB_BASE_REF -ne 'main' -or
+              $env:GITHUB_REF -notmatch '\Arefs/pull/[0-9]+/merge\z') {
+            throw 'Run this smoke test only on a hosted Windows x64 runner for a pull request to main.'
+          }
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Silent per-machine installation requires an elevated runner.'
+          }
+
+          $installDir = Join-Path $env:ProgramFiles 'Kova'
+          $serviceDir = Join-Path $env:ProgramFiles 'Kova Service'
+          $appExe = Join-Path $installDir 'kova.exe'
+          $serviceExe = Join-Path $serviceDir 'kova-service.exe'
+          $uninstaller = Join-Path $installDir 'uninstall.exe'
+          $dataDir = Join-Path $env:APPDATA 'app.kova.client'
+          $sentinel = Join-Path $dataDir 'installer-smoke.txt'
+          $uninstallKeys = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Kova'
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Kova'
+          )
+
+          function Get-UninstallEntry {
+            foreach ($key in $uninstallKeys) {
+              if (Test-Path -LiteralPath $key) { Get-ItemProperty -LiteralPath $key }
+            }
+          }
+
+          function Get-KovaService {
+            Get-CimInstance -ClassName Win32_Service -Filter "Name = 'KovaService'" -OperationTimeoutSec 5
+          }
+
+          function Test-Removed {
+            -not (Get-KovaService) -and @(Get-UninstallEntry).Count -eq 0 -and
+              -not (Test-Path -LiteralPath $installDir) -and -not (Test-Path -LiteralPath $serviceDir)
+          }
+
+          function Get-Sha256([string]$Path) {
+            (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+          }
+
+          function Invoke-Nsis([string]$Phase, [string]$Path, [string]$Arguments = '/S') {
+            Write-Host $Phase
+            $process = Start-Process -FilePath $Path -ArgumentList $Arguments -WindowStyle Hidden -PassThru
+            try {
+              if (-not $process.WaitForExit(120000)) {
+                $process.Kill($true)
+                throw "$Phase exceeded 120 seconds."
+              }
+              if ($process.ExitCode -ne 0) { throw "$Phase failed with exit code $($process.ExitCode)." }
+            } finally {
+              $process.Dispose()
+            }
+          }
+
+          function Assert-Installed([string]$Version, [string]$ExpectedHash, [string]$StartMode) {
+            $entries = @(Get-UninstallEntry)
+            if ($entries.Count -ne 1 -or $entries[0].DisplayVersion -ne $Version -or
+                $entries[0].UninstallString -ne ('"{0}"' -f $uninstaller) -or
+                -not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+              throw "Expected a machine-wide Kova $Version uninstall entry at $installDir."
+            }
+            $appHash = Get-Sha256 $appExe
+            if ((Get-Item -LiteralPath $appExe).VersionInfo.ProductVersion -ne $Version -or
+                (Get-Sha256 $serviceExe) -ne $appHash -or ($ExpectedHash -and $appHash -ne $ExpectedHash)) {
+              throw "Installed app or service bytes do not match Kova $Version."
+            }
+            $registered = Get-KovaService
+            if (-not $registered -or ($StartMode -and $registered.StartMode -ne $StartMode) -or
+                $registered.StartName -ne 'LocalSystem' -or
+                $registered.PathName -ne ('"{0}" --service-run' -f $serviceExe)) {
+              throw "Unexpected service registration for Kova $Version at $serviceExe."
+            }
+            Write-Host "Verified Kova $Version app and $($registered.StartMode) service, SHA-256 $appHash"
+          }
+
+          if (-not (Test-Removed) -or (Test-Path -LiteralPath $dataDir)) {
+            throw 'Expected a clean runner with no Kova installation, service or user data.'
+          }
+          $webviewKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          if (-not (Get-ItemPropertyValue -LiteralPath $webviewKey -Name pv -ErrorAction SilentlyContinue)) {
+            throw 'WebView2 must already be installed to keep silent setup from running its bootstrapper.'
+          }
+
+          $baselineVersion = $env:KOVA_BASELINE_VERSION
+          $candidateVersion = $env:KOVA_CANDIDATE_VERSION
+          $baseline = Join-Path $env:RUNNER_TEMP "Kova_${baselineVersion}_Windows.exe"
+          $candidate = (Resolve-Path -LiteralPath "target/release/bundle/nsis/Kova_${candidateVersion}_x64-setup.exe").Path
+          # Compare to the actual installer payload after Tauri patches the executable.
+          $payload = Join-Path $env:RUNNER_TEMP 'kova-candidate-payload'
+          New-Item -ItemType Directory -Path $payload | Out-Null
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+          & $sevenZip e $candidate 'kova.exe' "-o$payload" -y
+          $candidateHash = Get-Sha256 (Join-Path $payload 'kova.exe')
+          Invoke-Nsis "Install Kova $baselineVersion" $baseline
+          Assert-Installed $baselineVersion
+          if ((Get-Sha256 $appExe) -eq $candidateHash) { throw 'Baseline and candidate app bytes match.' }
+
+          New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
+          Set-Content -LiteralPath $sentinel -Value ([guid]::NewGuid().ToString())
+          $sentinelHash = Get-Sha256 $sentinel
+          $entry = Get-UninstallEntry
+          New-ItemProperty -LiteralPath $entry.PSPath -Name KovaInstallerSmoke -Value $sentinelHash -PropertyType String | Out-Null
+
+          Invoke-Nsis "Upgrade in place to Kova $candidateVersion" $candidate
+          Assert-Installed $candidateVersion -ExpectedHash $candidateHash -StartMode 'Manual'
+          if ((Get-Sha256 $sentinel) -ne $sentinelHash -or
+              (Get-UninstallEntry).KovaInstallerSmoke -ne $sentinelHash) {
+            throw 'Upgrade did not preserve the existing user sentinel and uninstall entry.'
+          }
+          foreach ($file in 'mihomo.exe', 'xray.exe', 'geoip.dat', 'geosite.dat') {
+            if ((Get-Sha256 "$installDir\cores\$file") -ne (Get-Sha256 "src-tauri/resources/cores/$file")) {
+              throw "Installed core payload differs from staging: $file"
+            }
+          }
+
+          Write-Host 'Exercise the on-demand KovaService through SCM'
+          $controller = Get-Service -Name KovaService
+          try {
+            if ($controller.ServicesDependedOn -or $controller.DependentServices) {
+              throw 'KovaService has unexpected dependencies. Service control was skipped.'
+            }
+            $wait = [TimeSpan]::FromSeconds(20)
+            if ($controller.Status -eq 'StartPending') {
+              $controller.WaitForStatus('Running', $wait)
+              $controller.Refresh()
+            }
+            if ($controller.Status -eq 'Running') { Stop-Service -InputObject $controller -NoWait }
+            $controller.WaitForStatus('Stopped', $wait)
+            sc.exe start KovaService
+            $controller.WaitForStatus('Running', $wait)
+            $running = Get-KovaService
+            if (-not $running -or $running.State -ne 'Running' -or $running.ProcessId -eq 0) {
+              throw 'The verified service did not reach Running.'
+            }
+            $process = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($running.ProcessId)" -OperationTimeoutSec 5
+            if (-not $process -or $process.ExecutablePath -ne $serviceExe) {
+              throw 'The service did not start the verified installed executable.'
+            }
+            Stop-Service -InputObject $controller -NoWait
+            $controller.WaitForStatus('Stopped', $wait)
+          } finally {
+            $controller.Dispose()
+          }
+
+          # Run the registered uninstaller's worker in the foreground to observe its exit code.
+          $worker = Join-Path $env:RUNNER_TEMP 'kova-smoke-uninstall.exe'
+          Copy-Item -LiteralPath $uninstaller -Destination $worker
+          Invoke-Nsis "Uninstall Kova $candidateVersion" $worker "/S _?=$installDir"
+          $deadline = (Get-Date).AddSeconds(20)
+          while (-not (Test-Removed)) {
+            if ((Get-Date) -ge $deadline) { throw 'Uninstall left Kova files or registration behind.' }
+            Start-Sleep -Milliseconds 500
+          }
+          if ((Get-Sha256 $sentinel) -ne $sentinelHash) { throw 'Uninstall changed the user sentinel.' }
+          Write-Host 'Verified removal of both Program Files directories and registrations with user data retained.'
