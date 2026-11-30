@@ -23,11 +23,19 @@ pub fn window_state() -> TauriPlugin<Wry> {
 }
 
 /// Write the window's place down now. The plugin does it as Kova exits, which an update's
-/// installer doesn't let happen.
-pub fn save_window_state(app: &AppHandle) {
-    if let Err(e) = app.save_window_state(REMEMBERED) {
-        tracing::warn!("could not save the window's place: {e}");
-    }
+/// installer doesn't let happen. Done on the main thread, with no worker waiting there (see
+/// `refresh_tray`): the plugin holds a lock while it asks about the window, and the
+/// window's own events take that lock on the main thread.
+pub async fn save_window_state(app: &AppHandle) {
+    let (done, saved) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Err(e) = handle.save_window_state(REMEMBERED) {
+            tracing::warn!("could not save the window's place: {e}");
+        }
+        let _ = done.send(());
+    });
+    let _ = saved.await;
 }
 
 /// Whether enough of the title bar of a window at `x`, `y`, `width` wide, is on one of the
@@ -153,7 +161,12 @@ pub fn refresh_tray(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let engine = app.state::<Arc<Engine>>().inner().clone();
         let servers = if engine.status().running { engine.main_choices().await } else { None };
-        set_tray(&app, &engine, servers);
+        // The tray is changed on the main thread, and nothing here waits for it. A worker
+        // that waits there keeps the tasks it has just woken from running, such as the
+        // next in line for the engine's lock, which the main thread itself takes on exit:
+        // both then wait for ever.
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || set_tray(&handle, &engine, servers));
     });
 }
 
@@ -244,9 +257,8 @@ fn on_menu(app: &AppHandle, id: &str) {
             },
             other if other.starts_with("profile:") => engine.set_active_profile(&other["profile:".len()..]).await,
             "quit" => {
-                let _ = engine.stop().await;
-                app.exit(0);
-                Ok(())
+                crate::quit_app(&app, &engine).await;
+                return;
             }
             _ => Ok(()),
         };

@@ -77,19 +77,32 @@ impl Engine {
     pub async fn disconnect(&self) -> crate::Result<()> {
         self.lift_hold();
         self.cancel_start();
+        // A `stop` from here on, as a quit makes, doesn't wait for the core to be kept.
+        let epoch = self.stop_epoch();
         let mut run = self.run.lock().await;
         // Again under the lock: a dropped connection cleaned up meanwhile sets the hold.
         self.lift_hold();
-        if self.start_draining(&mut run).await {
+        if self.start_draining(&mut run, epoch).await {
             return Ok(());
         }
         self.stop_locked(run).await
     }
 
+    /// What `work` gives, or `None` once a `stop` has come in after `epoch`: it waits for
+    /// the `run` lock, which a slow core must not keep from it.
+    async fn unless_stopped<T>(&self, epoch: u64, work: impl Future<Output = T>) -> Option<T> {
+        let mut stops = self.stops.subscribe();
+        tokio::select! {
+            biased;
+            _ = stops.wait_for(|e| *e != epoch) => None,
+            done = work => Some(done),
+        }
+    }
+
     /// Release the connection but keep the core for what goes direct. `false` when that
-    /// doesn't apply or any step failed: the caller then disconnects fully, which also
-    /// undoes what was done here.
-    async fn start_draining(&self, run: &mut Option<Running>) -> bool {
+    /// doesn't apply, any step failed or a `stop` came in after `epoch`: the caller then
+    /// disconnects fully, which also undoes what was done here.
+    async fn start_draining(&self, run: &mut Option<Running>, epoch: u64) -> bool {
         let settings = self.settings();
         // On Android the core is the VPN itself.
         if !settings.keep_direct || cfg!(target_os = "android") {
@@ -113,7 +126,7 @@ impl Engine {
             .filter(|(runs, _)| *runs)
             .map(|(_, core)| cores::binary_name(core).to_string())
             .collect();
-        let Ok(Ok(open)) = tokio::time::timeout(ANSWER, api.connections()).await else { return false };
+        let Some(Ok(Ok(open))) = self.unless_stopped(epoch, tokio::time::timeout(ANSWER, api.connections())).await else { return false };
         if !open.connections.iter().any(|c| stays(c, &helpers)) {
             return false;
         }
@@ -135,25 +148,23 @@ impl Engine {
         if let Some(shoes) = r.shoes.take() {
             shoes.stop().await;
         }
-        let keep = match tokio::time::timeout(ANSWER, only_direct(&api, &helpers)).await {
-            Ok(Ok(keep)) if !keep.is_empty() => keep,
-            Ok(Ok(_)) => return false,
-            Ok(Err(e)) => {
+        let keep = match self.unless_stopped(epoch, tokio::time::timeout(ANSWER, only_direct(&api, &helpers))).await {
+            Some(Ok(Ok(keep))) if !keep.is_empty() => keep,
+            Some(Ok(Err(e))) => {
                 self.drain_log("warning", format!("the direct connections can't be kept, disconnecting fully: {e}"));
                 return false;
             }
-            Err(_) => return false,
+            _ => return false,
         };
         let built_with = live.settings.clone();
         let service = matches!(r.front, Front::Service(_));
-        let keep = match tokio::time::timeout(LOAD, self.drop_servers(&api, live, service, &helpers, keep)).await {
-            Ok(Ok(keep)) if !keep.is_empty() => keep,
-            Ok(Ok(_)) => return false,
-            Ok(Err(e)) => {
+        let keep = match self.unless_stopped(epoch, tokio::time::timeout(LOAD, self.drop_servers(&api, live, service, &helpers, keep))).await {
+            Some(Ok(Ok(keep))) if !keep.is_empty() => keep,
+            Some(Ok(Err(e))) => {
                 self.drain_log("warning", format!("the servers can't be taken out of the core, disconnecting fully: {e}"));
                 return false;
             }
-            Err(_) => return false,
+            _ => return false,
         };
         let Some(r) = run.take() else { return false };
         let (id, open) = (r.id, keep.len());
@@ -224,6 +235,8 @@ impl Engine {
     /// One look at the draining core `id`, which is stopped when its time is up. `false`
     /// once there is nothing left to watch.
     async fn look_at_draining(&self, id: u64, api: &Mihomo, slept: bool) -> bool {
+        // Read first: a `stop` queued for the lock behind this has raised it.
+        let epoch = self.stop_epoch();
         // Held throughout, so the core can't be stopped, and another started on its port,
         // while it is being asked.
         let mut run = self.run.lock().await;
@@ -243,8 +256,10 @@ impl Engine {
         } else {
             // The mode again too: a change made just before the disconnect may have
             // reached the core after it.
-            match tokio::time::timeout(ANSWER, only_direct(api, &[])).await {
-                Ok(Ok(open)) => match keep.intersection(&open).count() {
+            match self.unless_stopped(epoch, tokio::time::timeout(ANSWER, only_direct(api, &[]))).await {
+                // The `stop` ends it, once it has the lock.
+                None => return true,
+                Some(Ok(Ok(open))) => match keep.intersection(&open).count() {
                     0 => "the direct connections ended",
                     left => {
                         if self.status().draining != Some(left) {
@@ -332,6 +347,9 @@ mod tests {
         refuses_load: bool,
         /// Loading a config ends what is open.
         load_closes: bool,
+        /// Requests with this method get no answer; how many came in.
+        silent: &'static str,
+        unanswered: usize,
     }
 
     type Shared = Arc<Mutex<Controller>>;
@@ -361,6 +379,16 @@ mod tests {
                     let request = String::from_utf8_lossy(&request).into_owned();
                     let mut first = request.split_whitespace();
                     let (method, path) = (first.next().unwrap_or_default(), first.next().unwrap_or_default());
+                    let silent = {
+                        let mut c = served.lock().unwrap();
+                        let silent = c.silent == method;
+                        c.unanswered += usize::from(silent);
+                        silent
+                    };
+                    if silent {
+                        // `s` stays open while this waits.
+                        std::future::pending::<()>().await;
+                    }
                     let mut status = "200 OK";
                     let body = {
                         let mut c = served.lock().unwrap();
@@ -517,6 +545,38 @@ mod tests {
         draining(&e).await;
         e.stop().await.unwrap();
         assert!(e.status().draining.is_none() && e.draining.lock().unwrap().is_none());
+    }
+
+    /// A quit can't wait for a core that is slow to answer, while it is being set up to
+    /// stay or looked at: both take longer than a quit is given.
+    #[tokio::test]
+    async fn stopping_does_not_wait_for_a_core_that_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let stop_while_unanswered = async |c: &Shared| {
+            while c.lock().unwrap().unanswered == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Less than the core is given to answer.
+            tokio::time::timeout(ANSWER - Duration::from_secs(1), e.stop()).await.expect("stop does not wait").unwrap();
+            let st = e.status();
+            assert!(!st.running && !st.busy && st.draining.is_none(), "{st:?}");
+            assert!(e.run.lock().await.is_none() && e.draining.lock().unwrap().is_none());
+        };
+
+        let (api, c) = controller(MIXED).await;
+        c.lock().unwrap().silent = "PUT";
+        connected(&e, Some(api), CoreKind::Mihomo, 60).await;
+        let leaving = tokio::spawn({
+            let e = e.clone();
+            async move { e.disconnect().await }
+        });
+        stop_while_unanswered(&c).await;
+        leaving.await.unwrap().unwrap();
+
+        let c = draining(&e).await;
+        c.lock().unwrap().silent = "GET";
+        stop_while_unanswered(&c).await;
     }
 
     #[tokio::test]

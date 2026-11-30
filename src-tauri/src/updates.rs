@@ -229,14 +229,16 @@ pub async fn install_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R
             Err(e) => return Err(update_error(e)),
         }
     };
-    let st = engine.status();
-    if st.running || st.draining.is_some() {
-        engine.stop().await?;
-    }
-    crate::desktop::save_window_state(&app);
+    // Also when not connected: the kill switch may be holding the system proxy, or a core
+    // may be left for direct connections.
+    engine.stop().await?;
+    crate::desktop::save_window_state(&app).await;
     update.install(bytes).map_err(update_error)?;
     // Windows has already closed Kova to run the installer; elsewhere start the new one.
-    app.restart()
+    // Asked for and not waited for: `restart` would keep this worker asleep, which the
+    // disconnect on the way out must not meet (see `desktop::refresh_tray`).
+    app.request_restart();
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------- mobile
