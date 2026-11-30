@@ -17,6 +17,7 @@ pub mod singbox;
 pub mod xray_json;
 pub mod smart;
 pub mod subscription;
+mod yaml;
 
 pub use compat::{CoreKind, CorePreference, Plan};
 pub use model::Node;
