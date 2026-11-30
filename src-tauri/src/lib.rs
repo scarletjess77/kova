@@ -855,8 +855,12 @@ fn window_action(app: AppHandle, action: String) {
 /// then exit.
 async fn quit_app(app: &AppHandle, engine: &Arc<Engine>) {
     #[cfg(desktop)]
-    limit_exit(engine);
-    let _ = stop(app, engine).await;
+    if limit_exit(engine, ExitReason::Quit) == ExitReason::UpdateRestart {
+        return;
+    }
+    if let Err(e) = stop(app, engine).await {
+        tracing::warn!("could not give the system proxy back on quit: {e}");
+    }
     app.exit(0);
 }
 
@@ -871,13 +875,19 @@ async fn quit(app: AppHandle, engine: Eng<'_>) -> R<()> {
 /// How long an exit may take before Kova ends anyway.
 #[cfg(desktop)]
 const EXIT_LIMIT: Duration = Duration::from_secs(10);
-/// How long giving the system proxy back may then take.
+/// How long giving the system proxy back may then take. On a Mac this can run
+/// networksetup several times for each network service.
 #[cfg(desktop)]
-const CLEANUP_LIMIT: Duration = Duration::from_secs(3);
+const CLEANUP_LIMIT: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 15 } else { 3 });
 
-/// After `limit`, run `cleanup`, waiting for it no longer than `cleanup_limit`, then
-/// `end`. On threads of its own: it needs neither the main thread nor the async runtime,
-/// which may be what is stuck.
+#[cfg(desktop)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitReason {
+    Quit,
+    UpdateRestart,
+}
+
+/// Run cleanup after the deadline, then end the process even if cleanup stalls.
 #[cfg(desktop)]
 fn after_limit(limit: Duration, cleanup_limit: Duration, cleanup: impl FnOnce() + Send + 'static, end: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
@@ -892,23 +902,56 @@ fn after_limit(limit: Duration, cleanup_limit: Duration, cleanup: impl FnOnce() 
     });
 }
 
-/// Make sure an exit under way finishes. Normally Kova is gone long before the limit. If
-/// not, the system proxy is given back and the process ends; if even that fails, the
-/// restore asked of Windows for the next sign-in stays in place (see `sysproxy`).
+/// End the process where it stands. Not `std::process::exit`: that runs exit handlers and
+/// static destructors on this thread while the main thread may be stuck in them. Nothing
+/// of the log is lost: each line is written out as it is made.
 #[cfg(desktop)]
-fn limit_exit(engine: &Arc<Engine>) {
-    static LIMITED: AtomicBool = AtomicBool::new(false);
-    if LIMITED.swap(true, Ordering::SeqCst) {
-        return;
+fn end_at_once() -> ! {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: the pseudo handle of this process, which needs no closing.
+        unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        // Only reached if Windows refused.
+        std::process::abort()
     }
-    let engine = engine.clone();
-    let cleanup = move || {
-        tracing::warn!("quitting took too long; ending Kova now");
-        if let Err(e) = engine.release_for_exit() {
-            tracing::warn!("could not give the system proxy back: {e}");
-        }
-    };
-    after_limit(EXIT_LIMIT, CLEANUP_LIMIT, cleanup, || std::process::exit(0));
+    #[cfg(unix)]
+    // SAFETY: ends the process; nothing of it runs afterwards.
+    unsafe {
+        libc::_exit(0)
+    }
+}
+
+/// The first exit request sets the shutdown path and arms the watchdog. An update
+/// restart has already restored the proxy and cleared the run configs before this point.
+#[cfg(desktop)]
+fn limit_exit(engine: &Arc<Engine>, reason: ExitReason) -> ExitReason {
+    static EXIT_REASON: std::sync::OnceLock<ExitReason> = std::sync::OnceLock::new();
+    *EXIT_REASON.get_or_init(|| {
+        std::mem::forget(engine.keep_disconnected());
+        let engine = engine.clone();
+        let cleanup = move || match reason {
+            ExitReason::Quit => {
+                if let Err(e) = engine.release_for_exit() {
+                    tracing::warn!("could not give the system proxy back: {e}");
+                }
+                tracing::warn!("quitting took too long; ending Kova now");
+            }
+            ExitReason::UpdateRestart => {
+                tracing::warn!("the update was installed but restarting took too long; open Kova again after it closes");
+            }
+        };
+        after_limit(EXIT_LIMIT, CLEANUP_LIMIT, cleanup, || end_at_once());
+        reason
+    })
+}
+
+/// Linux and macOS install in place. Let Tauri release its resources and restart.
+#[cfg(all(desktop, not(windows)))]
+fn restart_after_update(app: &AppHandle, engine: &Arc<Engine>) {
+    if limit_exit(engine, ExitReason::UpdateRestart) == ExitReason::UpdateRestart {
+        app.request_restart();
+    }
 }
 
 // ---------------------------------------------------------------------------- background
@@ -1299,9 +1342,18 @@ pub fn run() {
             api.prevent_exit();
             return;
         }
+        #[cfg(desktop)]
+        if let RunEvent::ExitRequested { .. } = &e {
+            // The window-state plugin saves on Exit before our handler runs.
+            limit_exit(app.state::<Arc<Engine>>().inner(), ExitReason::Quit);
+        }
         if let RunEvent::Exit = e {
-            // Always give the system proxy (or the VPN) back, whatever path led here.
             let engine = app.state::<Arc<Engine>>().inner().clone();
+            // The update already stopped the engine. Tauri does its own exit cleanup next.
+            #[cfg(desktop)]
+            if limit_exit(&engine, ExitReason::Quit) == ExitReason::UpdateRestart {
+                return;
+            }
             // Android: Kova's window was closed while disconnected and Tauri exits with it.
             // Stop the cores and close the interface (in case); the VPN service
             // ends with the process. Then end the process at once: Tauri would call
@@ -1319,13 +1371,12 @@ pub fn run() {
             }
             #[cfg(not(target_os = "android"))]
             {
-                // Also reached without `quit_app`: Windows ending the session, a restart
-                // after an update.
-                #[cfg(desktop)]
-                limit_exit(&engine);
+                // Also reached when the windowing system ends the app.
                 let app = app.clone();
                 tauri::async_runtime::block_on(async move {
-                    let _ = stop(&app, &engine).await;
+                    if let Err(e) = stop(&app, &engine).await {
+                        tracing::warn!("could not give the system proxy back on exit: {e}");
+                    }
                 });
             }
         }
@@ -1351,8 +1402,15 @@ mod exit_tests {
     fn a_cleanup_that_hangs_does_not_keep_the_process() {
         let (ended, done) = channel();
         let (_hold, held) = channel::<()>();
-        after_limit(Duration::from_millis(10), Duration::from_millis(50), move || { let _ = held.recv(); }, move || ended.send(()).unwrap());
-        assert!(done.recv_timeout(Duration::from_secs(5)).is_ok());
+        after_limit(
+            Duration::from_millis(10),
+            Duration::from_millis(50),
+            move || {
+                let _ = held.recv();
+            },
+            move || ended.send(()).unwrap(),
+        );
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
     }
 }
 

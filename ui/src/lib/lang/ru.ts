@@ -34,6 +34,9 @@ export const ru: Dict = {
   'Kova is up to date': 'У вас последняя версия Kova',
   'Could not check for updates: {error}': 'Не удалось проверить обновления: {error}',
   'The update failed: {error}': 'Не удалось обновиться: {error}',
+  'Windows denied access while preparing or starting the update installer. If a permission prompt appears when you retry, approve it.': 'Windows отказала в доступе при подготовке или запуске установщика обновления. Если при повторной попытке появится запрос разрешения, подтвердите его.',
+  'An update is already in progress': 'Обновление уже выполняется',
+  'Kova stopped the update because it could not restore the system proxy ({proxy}). Restart Kova to retry recovery.': 'Kova остановила обновление, потому что не удалось восстановить системный прокси ({proxy}). Перезапустите Kova, чтобы повторить восстановление.',
   'Tested {n} nodes · fastest {ms} ms': ['Проверен {n} сервер · быстрейший {ms} мс', 'Проверено {n} сервера · быстрейший {ms} мс', 'Проверено {n} серверов · быстрейший {ms} мс'],
   'No node answered the latency test': 'Ни один сервер не ответил на проверку задержки',
 

@@ -45,6 +45,10 @@ tauri-plugin-window-state = "2.5.0"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+# Already in the tree; ends the process when quitting takes too long.
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
 [target.'cfg(target_os = "android")'.dependencies]
 # Asking Android whether Kova has a window, without going through one.
 jni = "0.21"

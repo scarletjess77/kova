@@ -367,6 +367,16 @@ impl Running {
     }
 }
 
+/// While it lives, connecting does nothing (see [`Engine::keep_disconnected`]).
+#[must_use]
+pub struct KeptDisconnected<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for KeptDisconnected<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub struct Engine {
     pub paths: Paths,
     settings: RwLock<Settings>,
@@ -420,6 +430,8 @@ pub struct Engine {
     /// gives up when it changes, so Disconnect never waits for one to finish (see
     /// `start_with`).
     stops: watch::Sender<u64>,
+    /// How many [`KeptDisconnected`] live.
+    kept_down: std::sync::atomic::AtomicUsize,
     /// A launch asked the Kova service to start Mihomo; set before the request goes out,
     /// so a cancelled start knows to undo it.
     service_started: std::sync::atomic::AtomicBool,
@@ -796,6 +808,7 @@ impl Engine {
             tun_losses: Default::default(),
             drops: Default::default(),
             stops: watch::channel(0).0,
+            kept_down: Default::default(),
             service_started: Default::default(),
             events,
             me: me.clone(),
@@ -1062,9 +1075,10 @@ impl Engine {
         was_active && !active
     }
 
+    /// Change the system proxy while holding the run lock, as for release_proxy.
     fn apply_system_proxy(&self) -> Result<()> {
-        // Android has no system proxy to set: the VPN captures everything.
-        if cfg!(target_os = "android") {
+        // Android uses its own VPN. During shutdown or an update, stop owns the proxy.
+        if cfg!(target_os = "android") || self.is_kept_disconnected() {
             return Ok(());
         }
         let settings = self.settings();
@@ -1083,7 +1097,7 @@ impl Engine {
         result.map(|_| ())
     }
 
-    /// Give back the proxy recorded in the recovery marker.
+    /// Give back the proxy recorded in the recovery marker, while holding the run lock.
     fn release_proxy(&self) -> Result<()> {
         if cfg!(target_os = "android") {
             return Ok(());
@@ -2075,9 +2089,12 @@ impl Engine {
         F: FnOnce(RuntimeOptions) -> Fut,
         Fut: std::future::Future<Output = Result<(Running, Plan)>>,
     {
+        if self.is_kept_disconnected() {
+            return Ok(());
+        }
         let mut run = self.run.lock().await;
         let mut cancel = self.stops.subscribe();
-        if run.is_some() || *cancel.borrow_and_update() != epoch {
+        if run.is_some() || *cancel.borrow_and_update() != epoch || self.is_kept_disconnected() {
             return Ok(());
         }
         self.set_status(|s| {
@@ -2220,18 +2237,50 @@ impl Engine {
     /// Make a connect in progress give up, without disconnecting. For a caller that must
     /// wait its turn before it can call `stop` (Android serializes connect and disconnect).
     pub fn cancel_start(&self) {
-        self.stops.send_modify(|e| *e = e.wrapping_add(1));
+        self.raise_stop_epoch();
+    }
+
+    /// [`Engine::cancel_start`], returning the count it made.
+    fn raise_stop_epoch(&self) -> u64 {
+        let mut made = 0;
+        self.stops.send_modify(|e| {
+            *e = e.wrapping_add(1);
+            made = *e;
+        });
+        made
+    }
+
+    /// Let nothing connect for as long as what this returns lives: a connect meanwhile does
+    /// nothing, which is not an error. Take it, then [`Engine::stop`]. For an update's
+    /// installer, which on Windows ends the process without any shutdown, after a prompt
+    /// that can take minutes: a connect made then would leave the system proxy on a dead
+    /// port.
+    pub fn keep_disconnected(&self) -> KeptDisconnected<'_> {
+        self.kept_down.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        KeptDisconnected(&self.kept_down)
+    }
+
+    fn is_kept_disconnected(&self) -> bool {
+        self.kept_down.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     /// For a quit that can't wait for [`Engine::stop`] any longer: give the system proxy
     /// back and remove the run configs without waiting for the engine's locks. The caller
-    /// ends the process next. On Windows the cores end with it, one kept for direct
-    /// connections too, and the Kova service stops its Mihomo when Kova goes.
+    /// keeps connections down and ends the process next. On Windows the cores end with it,
+    /// including a core kept for direct connections, and the service stops its Mihomo.
     pub fn release_for_exit(&self) -> Result<()> {
         self.lift_hold();
         self.cancel_start();
-        // Not `release_proxy`, which reads and publishes the status.
-        let proxy = if cfg!(target_os = "android") { Ok(()) } else { sysproxy::disable(&self.paths.proxy_marker()) };
+        let proxy = if cfg!(target_os = "android") {
+            Ok(())
+        } else if let Ok(_run) = self.run.try_lock() {
+            // Avoid the status locks that release_proxy takes.
+            sysproxy::disable(&self.paths.proxy_marker())
+        } else {
+            // An apply or restore under the run lock may still write to the OS. Its
+            // recovery marker must survive even if the current OS settings look restored.
+            Err(Error::Other("the connection is still being changed; proxy recovery is deferred to the next start".into()))
+        };
         self.remove_run_configs();
         // The provider lists of an update being compared hold the servers' keys too.
         remove_stale_scratch(&self.paths.runtime_dir());
@@ -4178,7 +4227,7 @@ rules:
     }
 
     #[tokio::test]
-    async fn releasing_for_exit_waits_for_no_lock() {
+    async fn forced_exit_leaves_the_proxy_claim_when_the_run_lock_is_busy() {
         let dir = tempfile::tempdir().unwrap();
         let e = Engine::new(dir.path()).unwrap();
         let config = e.paths.runtime_dir().join("main").join("config.yaml");
@@ -4188,17 +4237,29 @@ rules:
         std::fs::create_dir_all(compared.join("providers")).unwrap();
         e.holding.store(true, std::sync::atomic::Ordering::Relaxed);
         e.held_tun.store(true, std::sync::atomic::Ordering::SeqCst);
-        // Everything a stuck disconnect could be holding.
-        let _run = e.run.lock().await;
+        let marker = e.paths.proxy_marker();
+        // An invalid marker also keeps the test away from the native proxy backend.
+        std::fs::write(&marker, b"pending proxy change").unwrap();
+        let run = e.run.lock().await;
         let _draining = e.draining.lock().unwrap();
         let _status = e.status.write().unwrap();
         let _settings = e.settings.write().unwrap();
         let epoch = e.stop_epoch();
-        // With no recovery marker the system proxy is not touched.
-        e.release_for_exit().unwrap();
+        let cleanup = e.release_for_exit();
+        if cfg!(target_os = "android") {
+            cleanup.unwrap();
+        } else {
+            assert!(cleanup.unwrap_err().to_string().contains("proxy recovery is deferred"));
+        }
+        assert_eq!(std::fs::read(&marker).unwrap(), b"pending proxy change");
         assert!(!config.exists() && !compared.exists());
         assert!(!e.holding.load(std::sync::atomic::Ordering::Relaxed) && !e.held_tun.load(std::sync::atomic::Ordering::SeqCst));
         assert_ne!(e.stop_epoch(), epoch, "a connect in progress gives up");
+
+        drop(run);
+        std::fs::remove_file(marker).unwrap();
+        // The fallback can still restore with the other locks held.
+        e.release_for_exit().unwrap();
     }
 
     /// Disconnect does not wait for a connect that is stuck: the connect gives up quietly.
@@ -4223,6 +4284,25 @@ rules:
         let st = e.status();
         assert!(!st.busy && !st.running && st.error.is_none(), "{st:?}");
         assert!(e.run.lock().await.is_none());
+    }
+
+    /// While an update installs nothing connects; once it has failed, connecting works.
+    #[tokio::test]
+    async fn nothing_connects_while_kept_disconnected() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let kept = e.keep_disconnected();
+        let other = e.keep_disconnected();
+        e.stop().await.unwrap();
+        drop(other);
+        // A connect tried at the prompt must not wait behind the run lock and start later.
+        let run = e.run.lock().await;
+        tokio::time::timeout(std::time::Duration::from_secs(1), e.start()).await.expect("does not queue").expect("no start, no error");
+        drop(run);
+        let st = e.status();
+        assert!(!st.busy && !st.running && st.error.is_none(), "{st:?}");
+        drop(kept);
+        assert!(e.start().await.is_err());
     }
 
     /// A connect that began before a disconnect does not run after it (this is what keeps a

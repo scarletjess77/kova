@@ -191,7 +191,10 @@ async fn a_changed_config_is_loaded_by_the_service() {
 
     // Where the service's Mihomo really listens.
     let written = std::fs::read_to_string(home.path().join("run").join("config.yaml")).unwrap();
-    let inner: u16 = written.lines().find_map(|l| l.strip_prefix("external-controller: 127.0.0.1:")).unwrap().trim().parse().unwrap();
+    let written: serde_yaml_ng::Value = serde_yaml_ng::from_str(&written).expect("valid service config");
+    let controller: std::net::SocketAddr = written["external-controller"].as_str().expect("service controller address").parse().expect("valid service controller address");
+    assert!(controller.ip().is_loopback(), "{controller}");
+    let inner = controller.port();
     let before = listener_of(inner);
     assert!(before.starts_with("127.0.0.1 "), "{before}");
     // Windows tells a listener's age to the second.

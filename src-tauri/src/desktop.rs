@@ -29,12 +29,15 @@ pub fn window_state() -> TauriPlugin<Wry> {
 pub async fn save_window_state(app: &AppHandle) {
     let (done, saved) = tokio::sync::oneshot::channel();
     let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
+    if let Err(e) = app.run_on_main_thread(move || {
         if let Err(e) = handle.save_window_state(REMEMBERED) {
             tracing::warn!("could not save the window's place: {e}");
         }
         let _ = done.send(());
-    });
+    }) {
+        tracing::warn!("could not schedule saving the window's place: {e}");
+        return;
+    }
     let _ = saved.await;
 }
 
@@ -183,6 +186,18 @@ fn set_tray(app: &AppHandle, engine: &Engine, servers: Choices) {
             None => tr(l, "Kova: disconnected", &[]),
         };
         let _ = tray.set_tooltip(Some(tip));
+    }
+}
+
+/// Take the tray icon off screen, or put it back. It keeps its menu and tooltip, and the
+/// changes made to them meanwhile. Waits for the main thread, so not for a worker of the
+/// async runtime (see `refresh_tray`).
+#[cfg(windows)]
+pub fn set_tray_visible(app: &AppHandle, visible: bool) {
+    if let Some(tray) = app.tray_by_id("main")
+        && let Err(e) = tray.set_visible(visible)
+    {
+        tracing::warn!("could not {} the tray icon: {e}", if visible { "show" } else { "hide" });
     }
 }
 

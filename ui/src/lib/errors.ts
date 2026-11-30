@@ -17,6 +17,8 @@ const RULES: Rule[] = [
   [/^Kova service setup requires a protected installation/, () => t('Kova service setup requires a protected installation on a local drive. Use Program Files or a folder writable only by administrators.')],
   [/^The Kova service did not become ready after setup$/, () => t('The Kova service did not become ready after setup')],
   [/^The Kova service requires a verified Kova installation/, () => t('The Kova service requires a verified Kova installation. Repair it in Settings, TUN mode')],
+  [/^Windows denied access while preparing or starting the update installer\./, () => t('Windows denied access while preparing or starting the update installer. If a permission prompt appears when you retry, approve it.')],
+  [/^An update is already in progress$/, () => t('An update is already in progress')],
   [/^This update can't be installed: /, () => t('This update can’t be installed: Kova can’t verify that only administrators can change its folder. Uninstall Kova keeping its data, then install the new version into Program Files')],
   [/^the server took too long to answer$/i, () => t('The server took too long to answer')],
   [/^could not connect to the server\. Check the address and your connection$/i, () => t('Could not connect to the server. Check the address and your connection')],
@@ -43,6 +45,7 @@ const RULES: Rule[] = [
   [/^The update information could not be downloaded, neither directly \((.*)\) nor through Kova's own proxy \((.*)\)$/is, (m) => t('The update information could not be downloaded, neither directly ({direct}) nor through Kova’s own proxy ({proxy})', { direct: friendly(m[1]), proxy: friendly(m[2]) })],
   [/^(\S+) could not be downloaded, neither directly \((.*)\) nor through Kova's own proxy \((.*)\)$/is, (m) => t('{name} could not be downloaded, neither directly ({direct}) nor through Kova’s own proxy ({proxy})', { name: m[1], direct: friendly(m[2]), proxy: friendly(m[3]) })],
   // Before the unanchored patterns below, which would otherwise match the error inside it.
+  [/^Kova stopped the update because it could not restore the system proxy \((.*)\)\. Restart Kova to retry recovery\.$/s, (m) => t('Kova stopped the update because it could not restore the system proxy ({proxy}). Restart Kova to retry recovery.', { proxy: friendly(m[1]) })],
   [/^The backup is restored, but not all of it is in effect: (.*)$/s, (m) => t('The backup is restored, but not all of it is in effect: {error}', { error: friendly(m[1]) })],
   [/^Nothing was changed\. (The routing data has no .*?)(?: \(the chosen source's data could not be downloaded: (.*)\))?$/s, (m) => (m[2] ? t('Nothing was changed. {problem} (the chosen source’s data could not be downloaded: {error})', { problem: friendly(m[1]), error: friendly(m[2]) }) : t('Nothing was changed. {problem}', { problem: friendly(m[1]) }))],
   [/^(The routing data has no .*)\. The routing data from before stays in use$/, (m) => t('{problem}. The routing data from before stays in use', { problem: friendly(m[1]) })],

@@ -39,6 +39,8 @@ pub(super) struct Draining {
     /// The connections it stays for; later ones don't extend it.
     keep: HashSet<String>,
     deadline: SystemTime,
+    /// The stop count as the disconnect raised it: any other means a `stop` since.
+    epoch: u64,
 }
 
 /// Whether a connection is one to leave open: it exits direct, and is not a helper core's
@@ -76,9 +78,9 @@ impl Engine {
     /// other reason to disconnect calls `stop`.
     pub async fn disconnect(&self) -> crate::Result<()> {
         self.lift_hold();
-        self.cancel_start();
-        // A `stop` from here on, as a quit makes, doesn't wait for the core to be kept.
-        let epoch = self.stop_epoch();
+        // A `stop` from here on, as a quit makes, doesn't wait for the core to be kept. The
+        // count is the one this raise made, so no `stop` can come in between.
+        let epoch = self.raise_stop_epoch();
         let mut run = self.run.lock().await;
         // Again under the lock: a dropped connection cleaned up meanwhile sets the hold.
         self.lift_hold();
@@ -105,7 +107,7 @@ impl Engine {
     async fn start_draining(&self, run: &mut Option<Running>, epoch: u64) -> bool {
         let settings = self.settings();
         // On Android the core is the VPN itself.
-        if !settings.keep_direct || cfg!(target_os = "android") {
+        if !settings.keep_direct || cfg!(target_os = "android") || self.is_kept_disconnected() {
             return false;
         }
         let Some(r) = run.as_mut() else { return false };
@@ -170,7 +172,7 @@ impl Engine {
         let (id, open) = (r.id, keep.len());
         let minutes = settings.keep_direct_minutes.clamp(1, 60);
         let deadline = SystemTime::now() + Duration::from_secs(u64::from(minutes) * 60);
-        *self.draining.lock().unwrap() = Some(Draining { run: r, keep, deadline });
+        *self.draining.lock().unwrap() = Some(Draining { run: r, keep, deadline, epoch });
         self.set_status(|s| {
             s.running = false;
             s.busy = false;
@@ -235,17 +237,19 @@ impl Engine {
     /// One look at the draining core `id`, which is stopped when its time is up. `false`
     /// once there is nothing left to watch.
     async fn look_at_draining(&self, id: u64, api: &Mihomo, slept: bool) -> bool {
-        // Read first: a `stop` queued for the lock behind this has raised it.
-        let epoch = self.stop_epoch();
         // Held throughout, so the core can't be stopped, and another started on its port,
         // while it is being asked.
         let mut run = self.run.lock().await;
-        let (exited, keep, deadline) = {
+        let (exited, keep, deadline, epoch) = {
             let mut draining = self.draining.lock().unwrap();
             let Some(d) = draining.as_mut().filter(|d| d.run.id == id) else { return false };
+            // Even an expired core belongs to the stop that raised the epoch.
+            if self.stop_epoch() != d.epoch {
+                return true;
+            }
             // The service's Mihomo is not asked after: one that is gone stops answering.
             let exited = if let Front::Local(p) = &mut d.run.front { p.exited().is_some() } else { false };
-            (exited, d.keep.clone(), d.deadline)
+            (exited, d.keep.clone(), d.deadline, d.epoch)
         };
         let why = if exited {
             "the core stopped"
@@ -577,6 +581,30 @@ mod tests {
         let c = draining(&e).await;
         c.lock().unwrap().silent = "GET";
         stop_while_unanswered(&c).await;
+    }
+
+    /// A `stop` raises the count before it queues for the lock: a look in between must not
+    /// take the lock for a core that may not answer.
+    #[tokio::test]
+    async fn a_look_does_not_ask_the_core_once_a_stop_is_on_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let c = draining(&e).await;
+        let (id, api) = {
+            let draining = e.draining.lock().unwrap();
+            let d = draining.as_ref().unwrap();
+            (d.run.id, d.run.api.clone().unwrap())
+        };
+        // The part of a stop before it waits for the lock.
+        e.cancel_start();
+        c.lock().unwrap().silent = "GET";
+        for slept in [false, true] {
+            assert!(tokio::time::timeout(Duration::from_secs(1), e.look_at_draining(id, &api, slept)).await.expect("look does not wait"));
+        }
+        assert_eq!(c.lock().unwrap().unanswered, 0);
+        assert!(e.draining.lock().unwrap().is_some(), "the queued stop owns shutdown");
+        e.stop().await.unwrap();
+        assert!(e.status().draining.is_none() && e.draining.lock().unwrap().is_none());
     }
 
     #[tokio::test]

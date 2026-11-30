@@ -26,4 +26,5 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globa
 
 [dev-dependencies]
 reqwest = "0.13.5"
+serde_yaml_ng = "0.10.0"
 tempfile = "3.27.0"

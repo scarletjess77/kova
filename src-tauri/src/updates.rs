@@ -121,7 +121,10 @@ fn sha256_from_text(text: &str) -> Option<String> {
 /// The update the last check found, kept for installing (and retrying).
 #[cfg(desktop)]
 #[derive(Default)]
-pub struct PendingUpdate(tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>);
+pub struct PendingUpdate {
+    update: tokio::sync::Mutex<Option<tauri_plugin_updater::Update>>,
+    installing: tokio::sync::Mutex<()>,
+}
 
 #[cfg(desktop)]
 fn update_error(e: tauri_plugin_updater::Error) -> Error {
@@ -136,6 +139,46 @@ fn check_error(e: tauri_plugin_updater::Error) -> Error {
         tauri_plugin_updater::Error::Reqwest(r) => Error::from(r),
         e => update_error(e),
     }
+}
+
+#[cfg(desktop)]
+fn install_error(install: tauri_plugin_updater::Error) -> Error {
+    // A Windows access error can come from preparing the installer as well as launching it.
+    #[cfg(windows)]
+    if matches!(&install, tauri_plugin_updater::Error::Io(e) if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32)) {
+        return Error::Other("Windows denied access while preparing or starting the update installer. If a permission prompt appears when you retry, approve it.".into());
+    }
+    update_error(install)
+}
+
+#[cfg(desktop)]
+fn proxy_restore_error(proxy: Error) -> Error {
+    tracing::warn!("could not give the system proxy back before the update: {proxy}");
+    // On one line for the window, even when networksetup reports several.
+    let proxy = proxy.to_string().lines().collect::<Vec<_>>().join(" ");
+    Error::Other(format!("Kova stopped the update because it could not restore the system proxy ({proxy}). Restart Kova to retry recovery."))
+}
+
+/// Install only once stop has restored the system proxy. Windows may wait at elevation,
+/// and macOS can wait for the main thread to authorize a replacement.
+#[cfg(desktop)]
+async fn install_after_stop(
+    stopped: R<()>,
+    prepare: impl std::future::Future<Output = ()>,
+    install: impl FnOnce() -> Result<(), tauri_plugin_updater::Error> + Send + 'static,
+    failed: impl FnOnce() + Send,
+) -> R<()> {
+    let result = match stopped {
+        Ok(()) => {
+            prepare.await;
+            tokio::task::spawn_blocking(install)
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e).into()))
+                .map_err(install_error)
+        }
+        Err(e) => Err(proxy_restore_error(e)),
+    };
+    result.inspect_err(|_| failed())
 }
 
 /// Look for a newer Kova: the latest stable release, or with beta updates on, the
@@ -156,6 +199,17 @@ pub async fn check_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R<O
         let (app, endpoint) = (app.clone(), endpoint.clone());
         async move {
             let mut builder = app.updater_builder();
+            // Instead of the plugin's own hook, `cleanup_before_exit`: it runs before the
+            // permission prompt, and a refusal there would leave Kova running with no tray
+            // icon, a hidden window and no single-instance lock. When the installer does
+            // start, the process ends at once and Windows takes all of that back, except a
+            // tray icon, which would stay in the notification area until pointed at. Hidden,
+            // not removed, so that a failed install can show it again.
+            #[cfg(windows)]
+            {
+                let app = app.clone();
+                builder = builder.on_before_exit(move || crate::desktop::set_tray_visible(&app, false));
+            }
             if let Some(url) = endpoint {
                 builder = builder.endpoints(vec![url]).map_err(update_error)?;
             }
@@ -174,7 +228,7 @@ pub async fn check_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R<O
     {
         i.body = Some(notes);
     }
-    *app.state::<PendingUpdate>().0.lock().await = update;
+    *app.state::<PendingUpdate>().update.lock().await = update;
     Ok(info)
 }
 
@@ -195,6 +249,8 @@ async fn release_notes(proxy: Option<&str>, version: &str) -> Option<String> {
 #[tauri::command]
 pub async fn install_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R<()> {
     use tauri::Emitter;
+    let pending = app.state::<PendingUpdate>();
+    let _installing = pending.installing.try_lock().map_err(|_| Error::Other("An update is already in progress".into()))?;
     // The installer refuses to upgrade such a folder, and by then Kova has closed: say so
     // here instead, before anything is downloaded or disconnected.
     #[cfg(windows)]
@@ -203,7 +259,7 @@ pub async fn install_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R
             "This update can't be installed: Kova can't verify that only administrators can change its folder. Uninstall Kova keeping its data, then install the new version into Program Files".into(),
         ));
     }
-    let mut update = app.state::<PendingUpdate>().0.lock().await.clone().ok_or_else(|| Error::Other("Check for updates first".into()))?;
+    let mut update = pending.update.lock().await.clone().ok_or_else(|| Error::Other("Check for updates first".into()))?;
     update.proxy = engine.proxy_url().and_then(|p| tauri::Url::parse(&p).ok());
     let mut attempts = 0;
     let bytes = loop {
@@ -229,15 +285,26 @@ pub async fn install_update(app: AppHandle, engine: State<'_, Arc<Engine>>) -> R
             Err(e) => return Err(update_error(e)),
         }
     };
-    // Also when not connected: the kill switch may be holding the system proxy, or a core
-    // may be left for direct connections.
-    engine.stop().await?;
-    crate::desktop::save_window_state(&app).await;
-    update.install(bytes).map_err(update_error)?;
-    // Windows has already closed Kova to run the installer; elsewhere start the new one.
-    // Asked for and not waited for: `restart` would keep this worker asleep, which the
-    // disconnect on the way out must not meet (see `desktop::refresh_tray`).
-    app.request_restart();
+    // Keep it disconnected through the installer prompt. Windows ends the process
+    // as soon as the installer starts, so it needs the system proxy restored first.
+    let _kept = engine.keep_disconnected();
+    // Stop also restores a proxy held by the kill switch while disconnected. On a
+    // failure it leaves the recovery marker, and dropping the guard permits a retry.
+    install_after_stop(engine.stop().await, crate::desktop::save_window_state(&app), move || update.install(bytes), || {
+        let handle = app.clone();
+        if let Err(e) = app.run_on_main_thread(move || {
+            #[cfg(windows)]
+            crate::desktop::set_tray_visible(&handle, true);
+            crate::desktop::show_main(&handle);
+        }) {
+            tracing::warn!("could not show Kova after the update failed: {e}");
+        }
+    })
+    .await?;
+
+    // Windows has already exited to the installer, which restarts Kova itself.
+    #[cfg(not(windows))]
+    crate::restart_after_update(&app, engine.inner());
     Ok(())
 }
 
@@ -350,6 +417,63 @@ mod tests {
         assert!(kova_engine::fetch::is_connection_error(&e), "{e:?}");
         let other = super::check_error(tauri_plugin_updater::Error::EmptyEndpoints);
         assert!(!kova_engine::fetch::is_connection_error(&other), "{other:?}");
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn a_proxy_restore_failure_keeps_the_installer_closed() {
+        let mut shown = false;
+        let error = super::install_after_stop(
+            Err(super::Error::Other("Access is denied.\r\n(os error 5)\n".into())),
+            async { panic!("started preparing the installer") },
+            || panic!("started the installer"),
+            || shown = true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Kova stopped the update because it could not restore the system proxy (Access is denied. (os error 5)). Restart Kova to retry recovery.");
+        assert!(shown);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_installer_access_denied_also_covers_preparation() {
+        let denied = std::io::Error::from_raw_os_error(windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32);
+        let message = "Windows denied access while preparing or starting the update installer. If a permission prompt appears when you retry, approve it.";
+        assert_eq!(super::install_error(denied.into()).to_string(), message);
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn an_install_waits_off_the_runtime_and_only_a_failed_one_brings_kova_back() {
+        use std::sync::mpsc::channel;
+        let worker = std::thread::current().id();
+        let (ran, on) = channel();
+        let (back, brought) = channel();
+        let failed = super::install_after_stop(
+            Ok(()),
+            std::future::ready(()),
+            move || {
+                ran.send(std::thread::current().id()).unwrap();
+                Err(std::io::Error::from_raw_os_error(5).into())
+            },
+            move || back.send(()).unwrap(),
+        )
+        .await;
+        assert_eq!(failed.unwrap_err().to_string(), super::install_error(std::io::Error::from_raw_os_error(5).into()).to_string());
+        assert_ne!(on.try_recv().unwrap(), worker);
+        brought.try_recv().unwrap();
+
+        super::install_after_stop(Ok(()), std::future::ready(()), || Ok(()), || panic!("successful install brought Kova back")).await.unwrap();
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn an_installer_worker_that_panics_also_brings_kova_back() {
+        let mut brought_back = false;
+        let failed = super::install_after_stop(Ok(()), std::future::ready(()), || panic!("installer panicked"), || brought_back = true).await;
+        assert!(failed.is_err());
+        assert!(brought_back);
     }
 
     #[test]
