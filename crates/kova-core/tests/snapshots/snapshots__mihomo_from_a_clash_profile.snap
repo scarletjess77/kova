@@ -8,144 +8,144 @@ sniffer:
   sniff:
     HTTP:
       ports:
-      - 80
-      - 8080-8880
+        - 80
+        - "8080-8880"
       override-destination: true
     TLS:
       ports:
-      - 443
-      - 8443
+        - 443
+        - 8443
     QUIC:
       ports:
-      - 443
-      - 8443
+        - 443
+        - 8443
   skip-domain:
-  - Mijia Cloud
-  - +.push.apple.com
+    - "Mijia Cloud"
+    - "+.push.apple.com"
 rule-providers:
   blocked:
-    type: http
-    behavior: domain
-    url: https://rules.example/blocked
+    type: "http"
+    behavior: "domain"
+    url: "https://rules.example/blocked"
 proxy-groups:
-- name: Proxy
-  type: select
-  proxies:
-  - NL Trojan
-  - RU Reality
-  use:
-  - more
-external-controller: 127.0.0.1:9097
-secret: snapshot-controller-secret-000000
+  - name: "Proxy"
+    type: "select"
+    proxies:
+      - "NL Trojan"
+      - "RU Reality"
+    use:
+      - "more"
+external-controller: "127.0.0.1:9097"
+secret: "snapshot-controller-secret-000000"
 proxy-providers:
   more:
-    type: http
-    url: https://sub.example/list
+    type: "http"
+    url: "https://sub.example/list"
 ntp:
   enable: true
-  server: time.example
+  server: "time.example"
   write-to-system: true
 listeners:
-- name: lan
-  type: mixed
-  port: 7002
-  listen: 127.0.0.1
+  - name: "lan"
+    type: "mixed"
+    port: 7002
+    listen: "127.0.0.1"
 tunnels:
-- tcp,127.0.0.1:6553,1.1.1.1:53,Proxy
+  - "tcp,127.0.0.1:6553,1.1.1.1:53,Proxy"
 proxies:
-- name: NL Trojan
-  type: trojan
-  server: a.example
-  port: 443
-  password: password
-- name: RU Reality
-  type: vless
-  server: b.example
-  port: 443
-  uuid: b831381d-6324-4d53-ad4f-8cda48b30811
-  tls: true
-  reality-opts:
-    public-key: PUBLICKEY
-    support-x25519mlkem768: true
-  client-fingerprint: chrome
+  - name: "NL Trojan"
+    type: "trojan"
+    server: "a.example"
+    port: 443
+    password: "password"
+  - name: "RU Reality"
+    type: "vless"
+    server: "b.example"
+    port: 443
+    uuid: "b831381d-6324-4d53-ad4f-8cda48b30811"
+    tls: true
+    reality-opts:
+      public-key: "PUBLICKEY"
+      support-x25519mlkem768: true
+    client-fingerprint: "chrome"
 mixed-port: 7890
 allow-lan: false
-bind-address: 127.0.0.1
-mode: rule
-log-level: info
+bind-address: "127.0.0.1"
+mode: "rule"
+log-level: "info"
 ipv6: true
 unified-delay: true
 tcp-concurrent: true
-find-process-mode: always
+find-process-mode: "always"
 geodata-mode: true
-geodata-loader: standard
+geodata-loader: "standard"
 geo-auto-update: false
 geo-update-interval: 24
 geox-url:
-  geoip: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat
-  geosite: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat
-  mmdb: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb
-  asn: https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb
+  geoip: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat"
+  geosite: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat"
+  mmdb: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/country.mmdb"
+  asn: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb"
 profile:
   store-selected: true
   store-fake-ip: true
 tun:
   enable: false
-  stack: mixed
+  stack: "mixed"
   auto-route: true
   auto-redirect: '<on Linux>'
   auto-detect-interface: true
   strict-route: true
   dns-hijack:
-  - any:53
-  - tcp://any:53
+    - "any:53"
+    - "tcp://any:53"
   mtu: 9000
 dns:
   enable: true
   ipv6: true
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
+  enhanced-mode: "fake-ip"
+  fake-ip-range: "198.18.0.1/16"
   fake-ip-filter:
-  - '*.lan'
-  - +.local
-  - +.localhost
-  - +.home.arpa
-  - +.msftconnecttest.com
-  - +.msftncsi.com
-  - time.*.com
-  - +.ntp.org
-  - +.pool.ntp.org
-  - +.stun.*.*
-  - +.stun.*.*.*
-  - localhost.ptlogin2.qq.com
-  - +.xboxlive.com
-  - +.nintendo.net
-  - +.playstation.net
+    - "*.lan"
+    - "+.local"
+    - "+.localhost"
+    - "+.home.arpa"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "time.*.com"
+    - "+.ntp.org"
+    - "+.pool.ntp.org"
+    - "+.stun.*.*"
+    - "+.stun.*.*.*"
+    - "localhost.ptlogin2.qq.com"
+    - "+.xboxlive.com"
+    - "+.nintendo.net"
+    - "+.playstation.net"
   default-nameserver:
-  - 1.1.1.1
-  - 8.8.8.8
-  - 77.88.8.8
+    - "1.1.1.1"
+    - "8.8.8.8"
+    - "77.88.8.8"
   nameserver:
-  - https://1.1.1.1/dns-query
-  - https://dns.google/dns-query
+    - "https://1.1.1.1/dns-query"
+    - "https://dns.google/dns-query"
   proxy-server-nameserver:
-  - https://common.dot.dns.yandex.net/dns-query
-  - 77.88.8.8
+    - "https://common.dot.dns.yandex.net/dns-query"
+    - "77.88.8.8"
   direct-nameserver:
-  - https://common.dot.dns.yandex.net/dns-query
-  - 77.88.8.8
-  fake-ip-range6: fdfe:dcba:9877::/64
+    - "https://common.dot.dns.yandex.net/dns-query"
+    - "77.88.8.8"
+  fake-ip-range6: "fdfe:dcba:9877::/64"
   nameserver-policy:
-    geosite:category-ru:
-    - https://common.dot.dns.yandex.net/dns-query
-    - 77.88.8.8
+    "geosite:category-ru":
+      - "https://common.dot.dns.yandex.net/dns-query"
+      - "77.88.8.8"
 rules:
-- DOMAIN-SUFFIX,ru,DIRECT
-- DOMAIN-SUFFIX,xn--p1ai,DIRECT
-- DOMAIN-SUFFIX,su,DIRECT
-- GEOSITE,category-ru,DIRECT
-- GEOIP,RU,DIRECT
-- GEOSITE,category-ads-all,REJECT
-- DOMAIN-SUFFIX,work.example,DIRECT
-- RULE-SET,blocked,Proxy
-- MATCH,Proxy
+  - "DOMAIN-SUFFIX,ru,DIRECT"
+  - "DOMAIN-SUFFIX,xn--p1ai,DIRECT"
+  - "DOMAIN-SUFFIX,su,DIRECT"
+  - "GEOSITE,category-ru,DIRECT"
+  - "GEOIP,RU,DIRECT"
+  - "GEOSITE,category-ads-all,REJECT"
+  - "DOMAIN-SUFFIX,work.example,DIRECT"
+  - "RULE-SET,blocked,Proxy"
+  - "MATCH,Proxy"

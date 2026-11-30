@@ -716,7 +716,7 @@ async fn anti_dpi_carries_tls_traffic() {
 
     // The server is dialled through the anti-DPI hop.
     let cfg = std::fs::read_to_string(root.path().join("runtime/main/mihomo/config.yaml")).unwrap();
-    assert!(cfg.contains("dialer-proxy: Kova anti-DPI"), "{cfg}");
+    assert!(cfg.contains("dialer-proxy: \"Kova anti-DPI\""), "{cfg}");
 
     let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", s.core.mixed_port)).unwrap()).timeout(Duration::from_secs(10)).build().unwrap();
     let body = client.get(format!("http://localhost:{target}/")).send().await.expect("request through Anti-DPI").text().await.unwrap();
@@ -1716,4 +1716,70 @@ rules:
     engine.disconnect().await.unwrap();
     assert!(engine.status().draining.is_none());
     assert!(!alive(&mut direct).await);
+}
+
+/// Names and passwords that Go's YAML reader takes for something else when they are not
+/// quoted must reach Mihomo as strings, in every kind of config Kova writes for it.
+#[test]
+#[ignore = "runs real Mihomo from target/test-cores; downloads nothing"]
+fn mihomo_accepts_tricky_strings() {
+    use kova_core::gen_mihomo;
+    let mihomo = cores::binary_path(&cache_dir(), CoreKind::Mihomo);
+    assert!(mihomo.exists(), "needs Mihomo in target/test-cores (the other tests here put it there)");
+
+    let long = "x".repeat(2000);
+    let tricky = [
+        "2001-12-14", "2001-12-14T21:59:43Z", "<<", "null", "Null", "~", "true", "FALSE", "yes", "off", "1_000",
+        "a\u{1}b", "a\u{7f}b", "a\u{85}b", "a\u{2028}b", long.as_str(),
+    ];
+    let servers: Vec<serde_json::Value> = tricky
+        .iter()
+        .map(|s| serde_json::json!({ "name": s, "type": "trojan", "server": "127.0.0.1", "port": 1, "password": s }))
+        .collect();
+    let opts = kova_core::RuntimeOptions { secret: "0123456789abcdef".into(), presets: Vec::new(), without_geodata: true, ..Default::default() };
+
+    let nodes: Vec<_> = servers.iter().map(|p| kova_core::clash::from_clash(p).unwrap()).collect();
+    let plan = kova_core::compat::plan(&nodes, kova_core::CorePreference::Auto);
+    let from_nodes = gen_mihomo::from_nodes(&nodes, &plan, &Default::default(), &opts);
+
+    // An imported profile that also names providers this way.
+    let providers = ["2001-12-14".to_string(), "1_000".to_string(), "a\u{1}b".to_string(), long.clone()];
+    let rule_providers: serde_json::Map<_, _> = providers
+        .iter()
+        .map(|n| (n.clone(), serde_json::json!({ "type": "inline", "behavior": "domain", "payload": ["kova.invalid"] })))
+        .collect();
+    let proxy_providers: serde_json::Map<_, _> = providers
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let server = serde_json::json!({ "name": format!("provided {i}"), "type": "trojan", "server": "127.0.0.1", "port": 1, "password": n });
+            (n.clone(), serde_json::json!({ "type": "inline", "payload": [server] }))
+        })
+        .collect();
+    let mut rules: Vec<String> = providers.iter().map(|n| format!("RULE-SET,{n},DIRECT")).collect();
+    rules.push("MATCH,Sel".into());
+    let profile = serde_json::json!({
+        "proxies": servers,
+        "proxy-providers": proxy_providers,
+        "proxy-groups": [{ "name": "Sel", "type": "select", "proxies": tricky, "use": providers }],
+        "rule-providers": rule_providers,
+        "rules": rules,
+    });
+    let merged = gen_mihomo::merge_clash(&serde_yaml_ng::to_string(&profile).unwrap(), &opts).unwrap();
+
+    let service = |config: &str| gen_mihomo::move_controller(&gen_mihomo::sanitize_for_service(config).unwrap(), free_port(), "2001-12-14").unwrap().0;
+    let (from_nodes_moved, merged_moved) = (service(&from_nodes), service(&merged));
+
+    let dir = tempfile::tempdir().unwrap();
+    for (what, config) in [("from_nodes", from_nodes), ("merge_clash", merged), ("from_nodes for the service", from_nodes_moved), ("merge_clash for the service", merged_moved)] {
+        let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&config).unwrap();
+        let written = doc["proxies"].as_sequence().unwrap();
+        for s in tricky {
+            assert!(written.iter().any(|p| p["name"].as_str() == Some(s) && p["password"].as_str() == Some(s)), "{what}: {s:?} is not in the config");
+        }
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, config).unwrap();
+        let out = std::process::Command::new(&mihomo).arg("-t").arg("-d").arg(dir.path()).arg("-f").arg(&file).output().unwrap();
+        assert!(out.status.success(), "{what}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
 }

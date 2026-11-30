@@ -281,7 +281,7 @@ pub fn from_nodes(nodes: &[Node], plan: &Plan, bridges: &Bridges, opts: &Runtime
     rules.extend(apply_smart(&mut doc, opts, PROXY));
     rules.extend(opts.tail_rules().iter().map(|r| r.to_clash(PROXY)));
     doc.insert(Yaml::String("rules".into()), serde_yaml_ng::to_value(rules).expect("strings"));
-    serde_yaml_ng::to_string(&doc).expect("JSON values always serialise to YAML")
+    crate::yaml::to_string(&doc).expect("JSON values always serialise to YAML")
 }
 
 /// Keys we own in an imported Clash profile. Ports are removed so they can't clash
@@ -649,7 +649,7 @@ pub fn merge_clash(raw: &str, opts: &RuntimeOptions) -> Result<String, GenError>
     if opts.without_geodata {
         without_geodata(&mut doc);
     }
-    serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
+    crate::yaml::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
 }
 
 /// Whether a profile rule line is a catch-all. Mihomo reads the rule type in any case.
@@ -829,7 +829,7 @@ pub fn sanitize_for_service(raw: &str) -> Result<String, GenError> {
         return Err(GenError::Yaml("the controller secret is missing or too short".into()));
     }
     controller_port(&doc)?;
-    serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
+    crate::yaml::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
 }
 
 fn controller_port(doc: &Mapping) -> Result<u16, GenError> {
@@ -861,7 +861,7 @@ pub fn move_controller(sanitized: &str, port: u16, secret: &str) -> Result<(Stri
     };
     doc.insert(Yaml::String("external-controller".into()), Yaml::String(format!("127.0.0.1:{port}")));
     doc.insert(Yaml::String("secret".into()), Yaml::String(secret.into()));
-    let moved = serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))?;
+    let moved = crate::yaml::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))?;
     Ok((moved, asked))
 }
 
@@ -870,7 +870,7 @@ pub fn move_controller(sanitized: &str, port: u16, secret: &str) -> Result<(Stri
 pub fn set_geox_url(sanitized: &str, source: &GeoSource) -> Result<String, GenError> {
     let mut doc: Mapping = serde_yaml_ng::from_str(sanitized).map_err(|e| GenError::Yaml(e.to_string()))?;
     doc.insert(Yaml::String("geox-url".into()), serde_yaml_ng::to_value(geox_url(source)).expect("json to yaml"));
-    serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
+    crate::yaml::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
 }
 
 /// `config`, the one Mihomo runs, with nothing left that leads to a server, for the core
@@ -919,7 +919,7 @@ pub fn direct_only(config: &str) -> Result<String, GenError> {
             }
         }
     }
-    serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
+    crate::yaml::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
 }
 
 /// Put in the rule provider `p`'s place a list given here, of the same behaviour, that
@@ -1149,7 +1149,7 @@ pub fn close_rule_providers(raw: &str, names: &[String]) -> Result<String, GenEr
             empty_rule_list(p);
         }
     }
-    serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
+    crate::yaml::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
 }
 
 fn http_entries(raw: &str, section: &str) -> Vec<(String, String)> {
@@ -1220,7 +1220,7 @@ fn provider_servers(raw: &str) -> Result<Vec<Yaml>, GenError> {
 pub fn sanitize_provider_for_service(raw: &str) -> Result<String, GenError> {
     let mut provider = Mapping::new();
     provider.insert("proxies".into(), Yaml::Sequence(provider_servers(raw)?));
-    serde_yaml_ng::to_string(&provider).map_err(|e| GenError::Yaml(e.to_string()))
+    crate::yaml::to_string(&provider).map_err(|e| GenError::Yaml(e.to_string()))
 }
 
 /// Make the http providers named in `names` read the file Kova downloaded (`provider_file`)
@@ -1281,7 +1281,7 @@ pub fn localize_providers_closed(raw: &str, names: &[String], refused: &[String]
             }
         }
     }
-    serde_yaml_ng::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
+    crate::yaml::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
 }
 
 /// Names of every proxy and group defined in a Clash config.
@@ -1750,7 +1750,7 @@ proxy-groups:\n  - {name: Sel, type: select, proxies: [A, B, C]}\nrules:\n  - DO
         let nodes = vec![node];
         let yaml = from_nodes(&nodes, &plan(&nodes, CorePreference::Auto), &Bridges::new(), &opts());
         assert!(yaml.contains("support-x25519mlkem768: true"), "{yaml}");
-        assert!(yaml.contains("client-fingerprint: chrome") && !yaml.contains("firefox"), "{yaml}");
+        assert!(yaml.contains("client-fingerprint: \"chrome\"") && !yaml.contains("firefox"), "{yaml}");
     }
 
     #[test]
@@ -2795,5 +2795,27 @@ rules:
         assert_eq!(rules[0], "DOMAIN-SUFFIX,example.org,Select");
         assert_eq!(rules.last().unwrap(), "MATCH,Select");
         assert_eq!(doc["tun"]["enable"], false);
+    }
+
+    /// Unquoted, Mihomo reads a date as a time and refuses the whole config.
+    #[test]
+    fn a_server_named_like_a_date_stays_a_string_in_every_file() {
+        let date = "2001-12-14";
+        let quoted = format!("name: \"{date}\"");
+        let nodes = vec![crate::links::parse_link(&format!("trojan://{date}@192.0.2.1:443#{date}")).unwrap()];
+        let generated = from_nodes(&nodes, &crate::compat::plan(&nodes, crate::CorePreference::Auto), &Bridges::new(), &opts());
+        let raw = format!("proxies:
+  - {{name: '{date}', type: trojan, server: a.example, port: 443, password: '{date}'}}
+");
+        let merged = merge_clash(&raw, &opts()).unwrap();
+        let safe = sanitize_for_service(&generated.replace("s3cret", "0123456789abcdef")).unwrap();
+        let (moved, _) = move_controller(&set_geox_url(&safe, &GeoSource::Default).unwrap(), 5000, date).unwrap();
+        let provider = sanitize_provider_for_service(&raw).unwrap();
+        let localized = localize_providers(&raw, &[]).unwrap();
+        let closed = close_rule_providers(&raw, &[]).unwrap();
+        for text in [&generated, &merged, &safe, &moved, &provider, &localized, &closed] {
+            assert!(text.contains(&quoted) && text.contains(&format!("password: \"{date}\"")), "{text}");
+        }
+        assert!(moved.contains(&format!("secret: \"{date}\"")), "{moved}");
     }
 }

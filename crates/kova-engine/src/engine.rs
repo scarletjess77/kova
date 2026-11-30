@@ -4005,7 +4005,7 @@ rules:
 ";
         let (out, files) = e.localize_providers(body, &home, super::ProviderRoute::Connect { via_proxy: false }, Some("https://sub.example.com/s")).await;
         assert!(!out.contains("127.0.0.1") && !out.contains("http"), "{out}");
-        assert!(out.contains("type: file") && out.contains("use:"), "{out}");
+        assert!(out.contains("type: \"file\"") && out.contains("use:"), "{out}");
         let file = super::gen_mihomo::provider_file("Mine");
         assert_eq!(files, [(file.clone(), super::REFUSED_PROVIDER.to_string())]);
         assert_eq!(std::fs::read_to_string(home.join(file)).unwrap(), super::REFUSED_PROVIDER);
@@ -4080,7 +4080,7 @@ rules:
 ";
         let (out, files) = e.localize_providers(body, &home, super::ProviderRoute::Connect { via_proxy: false }, Some("https://sub.example.com/s")).await;
         assert!(!out.contains("127.0.0.1") && !out.contains("secret") && !out.contains("url") && !out.contains("proxy:"), "{out}");
-        assert!(out.contains("type: inline") && files.is_empty(), "{out}");
+        assert!(out.contains("type: \"inline\"") && files.is_empty(), "{out}");
         // A converter on this computer, and the user's own file, keep theirs.
         for sub in [Some("http://127.0.0.1:25500/sub"), None] {
             assert_eq!(e.localize_providers(body, &home, super::ProviderRoute::Connect { via_proxy: false }, sub).await.0, body);
@@ -4106,7 +4106,7 @@ rules:
         let body = format!("proxy-providers:\n  Mine: {{type: http, url: 'http://{host}/p', interval: 3600}}\nproxy-groups:\n  - {{name: Sel, type: select, use: [Mine]}}\nrules:\n  - MATCH,Sel\n");
         // The subscription is on that same host (a converter here): the provider itself is allowed.
         let (out, files) = e.localize_providers(&body, &home, super::ProviderRoute::Connect { via_proxy: false }, Some(&format!("http://{host}/sub"))).await;
-        assert!(out.contains("type: file") && !out.contains("http://"), "{out}");
+        assert!(out.contains("type: \"file\"") && !out.contains("http://"), "{out}");
         assert_eq!(files, [(super::gen_mihomo::provider_file("Mine"), super::REFUSED_PROVIDER.to_string())]);
     }
 

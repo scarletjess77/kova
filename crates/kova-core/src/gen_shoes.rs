@@ -57,7 +57,7 @@ pub fn config(bridged: &[(&Node, u16)], opts: &RuntimeOptions) -> String {
             }))
         })
         .collect();
-    serde_yaml_ng::to_string(&listeners).expect("json to yaml")
+    crate::yaml::to_string(&listeners).expect("json to yaml")
 }
 
 #[cfg(test)]
