@@ -1,0 +1,156 @@
+# The published Windows installer, installed on a throwaway machine and driven like a
+# user would: connect with TUN and the system proxy, send traffic, change things while
+# connected, quit (scripts/windows-app-smoke.mjs). Nothing is built: the released bytes
+# are what is tested. Runs on pushes to qa/app-smoke, and by hand for another release.
+name: Windows app smoke
+
+on:
+  push:
+    branches: [qa/app-smoke]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release to test
+        required: true
+        default: v0.5.0-beta.1
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    if: github.repository == 'scarletjess77/kova'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      KOVA_SMOKE_TAG: ${{ inputs.tag || 'v0.5.0-beta.1' }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Download and verify the released Windows installer
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:KOVA_SMOKE_TAG -cnotmatch '\Av(?<version>(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-beta\.[1-9][0-9]*)?)\z') {
+            throw 'The tag must be vX.Y.Z or vX.Y.Z-beta.N.'
+          }
+          $tag = $env:KOVA_SMOKE_TAG
+          $version = $Matches.version
+          $release = gh api "repos/scarletjess77/kova/releases/tags/$tag" | ConvertFrom-Json
+          if ($release.draft -or $release.tag_name -cne $tag) {
+            throw "Expected a published release tagged $tag."
+          }
+          $name = "Kova_${version}_Windows.exe"
+          $assets = @($release.assets | Where-Object name -CEQ $name)
+          $url = "https://github.com/scarletjess77/kova/releases/download/$tag/$name"
+          if ($assets.Count -ne 1 -or
+              $assets[0].state -ne 'uploaded' -or $assets[0].browser_download_url -cne $url -or
+              $assets[0].digest -notmatch '\Asha256:[0-9a-fA-F]{64}\z') {
+            throw "Expected one published $name with a GitHub SHA-256 digest."
+          }
+          $path = Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest -Uri $url -OutFile $path -ConnectionTimeoutSeconds 20 -OperationTimeoutSeconds 120
+          $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+          if ($hash -ne $assets[0].digest.Substring(7)) {
+            throw "$name SHA-256 was $hash, expected $($assets[0].digest)."
+          }
+          Write-Host "Verified $name SHA-256 $hash"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "KOVA_SMOKE_INSTALLER=$path" -Encoding utf8
+
+      - name: Install silently
+        timeout-minutes: 5
+        run: |
+          Set-StrictMode -Version Latest
+          if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw 'Install only on a GitHub-hosted Windows runner.'
+          }
+          $webviewKey = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $webview = Get-ItemPropertyValue -LiteralPath $webviewKey -Name pv -ErrorAction SilentlyContinue
+          if (-not $webview) {
+            throw 'WebView2 must already be installed to keep silent setup from running its bootstrapper.'
+          }
+          Write-Host "WebView2 runtime $webview"
+          $process = Start-Process -FilePath $env:KOVA_SMOKE_INSTALLER -ArgumentList '/S' -WindowStyle Hidden -PassThru
+          if (-not $process.WaitForExit(180000)) {
+            $process.Kill($true)
+            throw 'Installation exceeded 180 seconds.'
+          }
+          if ($process.ExitCode -ne 0) { throw "Installation failed with exit code $($process.ExitCode)." }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'Kova\kova.exe')) -or
+              -not (Get-Service -Name KovaService -ErrorAction SilentlyContinue)) {
+            throw 'Expected kova.exe and KovaService after installation.'
+          }
+
+      - name: Drive the installed app
+        timeout-minutes: 16
+        env:
+          KOVA_SMOKE_OUT: ${{ runner.temp }}\kova-smoke-out
+        run: node scripts/windows-app-smoke.mjs
+
+      - name: Collect logs
+        if: always() && runner.environment == 'github-hosted'
+        timeout-minutes: 2
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $out = Join-Path $env:RUNNER_TEMP 'kova-smoke-out'
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+          $logs = Join-Path $env:APPDATA 'app.kova.client\logs'
+          if (Test-Path -LiteralPath $logs) {
+            Copy-Item -LiteralPath $logs -Destination (Join-Path $out 'kova-logs-after') -Recurse -Force
+          }
+          Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 100 -ErrorAction SilentlyContinue |
+            Where-Object Message -Match 'Kova' |
+            Format-List TimeCreated, Id, Message |
+            Out-File -LiteralPath (Join-Path $out 'service-events.txt')
+
+      - name: End Kova and uninstall it
+        if: always()
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Continue'
+          if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            return
+          }
+          Stop-Process -Name kova, kova-smoke-server -Force -ErrorAction SilentlyContinue
+          $service = Get-Service -Name KovaService -ErrorAction SilentlyContinue
+          if ($service -and $service.Status -ne 'Stopped') {
+            Stop-Service -InputObject $service -NoWait
+          }
+          $installDir = Join-Path $env:ProgramFiles 'Kova'
+          $uninstaller = Join-Path $installDir 'uninstall.exe'
+          if (Test-Path -LiteralPath $uninstaller) {
+            $worker = Join-Path $env:RUNNER_TEMP 'kova-smoke-uninstall.exe'
+            Copy-Item -LiteralPath $uninstaller -Destination $worker -Force
+            $process = Start-Process -FilePath $worker -ArgumentList "/S _?=$installDir" -WindowStyle Hidden -PassThru
+            if (-not $process.WaitForExit(120000)) {
+              $process.Kill($true)
+              Write-Warning 'Uninstall exceeded 120 seconds.'
+            }
+          }
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          Remove-ItemProperty -LiteralPath $policy -Name 'kova.exe' -ErrorAction SilentlyContinue
+          $internet = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
+          if ((Get-ItemProperty -LiteralPath $internet).PSObject.Properties['ProxyServer'].Value -like '127.0.0.1:*') {
+            Set-ItemProperty -LiteralPath $internet -Name ProxyEnable -Value 0 -Type DWord
+          }
+          exit 0
+
+      - name: Upload logs and output
+        if: always() && runner.environment == 'github-hosted'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-app-smoke-${{ github.run_attempt }}
+          path: ${{ runner.temp }}\kova-smoke-out
+          if-no-files-found: warn
+          retention-days: 14
