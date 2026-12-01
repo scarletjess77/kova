@@ -4986,7 +4986,8 @@ mod routing_data_tests {
         assert!(e.check_geodata(&e.settings().core).await.is_ok(), "a connect still has what it needs");
 
         // Chosen together with a source that can't be downloaded: nothing changes.
-        change(&e, |c| c.geodata = GeoSource::Default).await.unwrap();
+        let combined_dir = tempfile::tempdir().unwrap();
+        let e = engine(combined_dir.path());
         let refused = change(&e, |c| {
             c.geodata = unreachable_source();
             c.presets.push(Preset::ProxyBlockedRu);
