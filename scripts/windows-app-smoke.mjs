@@ -3,8 +3,13 @@
 // system proxy, traffic, direct connections surviving changes, and quitting.
 // .github/workflows/windows-app-smoke.yml installs the published release first.
 //
-// It connects the VPN, changes the system proxy and the registry, and ends processes, so
-// it refuses to run anywhere else. ImageOS is set by GitHub's own images.
+// KOVA_SMOKE_ACCOUNT chooses who runs Kova. `admin` (the default): the runner's own
+// elevated account, with the service forced. `standard`: a local user made for this run
+// who is in Users only, as most people run Kova. This script itself always runs as the
+// runner's account.
+//
+// It connects the VPN, changes the system proxy and the registry, adds a user and ends
+// processes, so it refuses to run anywhere else. ImageOS is set by GitHub's own images.
 if (process.platform !== 'win32' || process.env.GITHUB_ACTIONS !== 'true' || process.env.RUNNER_ENVIRONMENT !== 'github-hosted' || !process.env.ImageOS) {
   console.error('windows-app-smoke: refusing to run: this runs only on a GitHub-hosted Windows runner.');
   process.exit(2);
@@ -18,20 +23,28 @@ const https = await import('node:https');
 const tls = await import('node:tls');
 const net = await import('node:net');
 const dns = await import('node:dns/promises');
+const { randomBytes } = await import('node:crypto');
 
+const ACCOUNT = process.env.KOVA_SMOKE_ACCOUNT || 'admin';
+const STANDARD = ACCOUNT === 'standard';
 const TAG = process.env.KOVA_SMOKE_TAG ?? '';
 const VERSION = TAG.replace(/^v/, '');
 const OUT = process.env.KOVA_SMOKE_OUT || path.join(process.env.RUNNER_TEMP, 'kova-smoke-out');
 const WORK = path.join(process.env.RUNNER_TEMP, 'kova-smoke-work');
 const INSTALL = path.join(process.env.ProgramFiles, 'Kova');
 const APP = path.join(INSTALL, 'kova.exe');
-const DATA = path.join(process.env.APPDATA, 'app.kova.client');
-const APP_LOG = path.join(DATA, 'logs', 'kova.log');
+const SYSTEM32 = path.join(process.env.SystemRoot, 'System32');
+const CMD = path.join(SYSTEM32, 'cmd.exe');
+// Where the account that runs Kova keeps its data. For a standard user these, and the two
+// registry keys below, are changed to that user's once the user is made.
+let DATA = path.join(process.env.APPDATA, 'app.kova.client');
+let APP_LOG = path.join(DATA, 'logs', 'kova.log');
 const CDP_PORT = 9222;
 const BROWSER_ARGS = `--remote-debugging-port=${CDP_PORT} --remote-allow-origins=*`;
 const WEBVIEW_POLICY = 'HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments';
-const INTERNET_KEY = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
-const RUN_ONCE_KEY = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce';
+const CURRENT_VERSION = 'Software\\Microsoft\\Windows\\CurrentVersion';
+let INTERNET_KEY = `HKCU:\\${CURRENT_VERSION}\\Internet Settings`;
+let RUN_ONCE_KEY = `HKCU:\\${CURRENT_VERSION}\\RunOnce`;
 
 // The only name that goes through a server. `.test` never resolves publicly, so a request
 // without a proxy can only be answered through TUN.
@@ -62,7 +75,11 @@ const brief = (v, n = 600) => {
   return s.length > n ? `${s.slice(0, n)}...` : s;
 };
 
+/** The test user's password, which must reach no output. */
+let secret = null;
+
 function log(line) {
+  if (secret) line = line.replaceAll(secret, '***');
   const text = `${new Date().toISOString().slice(11, 23)} ${line}`;
   console.log(text);
   fs.appendFileSync(path.join(OUT, 'smoke.log'), `${text}\n`);
@@ -72,6 +89,12 @@ function record(check, name, ok, evidence = '') {
   results.push({ check, name, ok: Boolean(ok), evidence: brief(evidence) });
   log(`${ok ? 'PASS' : 'FAIL'} [${check}] ${name}${evidence ? ` -- ${brief(evidence)}` : ''}`);
   return Boolean(ok);
+}
+
+/** Something that could not be tried at all: it is not a pass. */
+function notRun(check, name, why) {
+  results.push({ check, name, ok: false, skipped: true, evidence: brief(why) });
+  log(`NOT RUN [${check}] ${name} -- ${brief(why)}`);
 }
 
 /** Runs one step; anything it throws is a failure of that step, and the rest goes on. */
@@ -134,30 +157,48 @@ function portState(port) {
   });
 }
 
-function run(file, args, timeout = 45000) {
+function run(file, args, timeout = 45000, { input, env } = {}) {
   return new Promise((resolve, reject) => {
-    execFile(file, args, { timeout, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile(file, args, { timeout, env, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
       if (error) reject(new Error(`${path.basename(file)} failed: ${brief(stderr || stdout || error.message)}`));
       else resolve(stdout.trim());
     });
+    if (input !== undefined) {
+      // A command that ended before reading it: its own failure is what gets reported.
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
   });
 }
 
+const psArguments = (script) => ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand',
+  Buffer.from(`$ProgressPreference = $WarningPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'\n${script}\nexit 0`, 'utf16le').toString('base64')];
+
 // Never the synchronous kind: the test's own web servers must keep answering meanwhile.
 function ps(script, timeout) {
-  const full = `$ProgressPreference = $WarningPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'\n${script}\nexit 0`;
-  return run('pwsh', ['-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', Buffer.from(full, 'utf16le').toString('base64')], timeout);
+  return run('pwsh', psArguments(script), timeout);
+}
+
+/** Windows PowerShell, for the local account commands, which PowerShell 7 may not load. */
+function windowsPowerShell(script, input) {
+  // PowerShell 7's module path would keep Windows PowerShell from loading its own.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toLowerCase() !== 'psmodulepath'));
+  return run('powershell.exe', psArguments(script), 45000, { input, env });
 }
 
 const quoted = (s) => `'${String(s).replaceAll("'", "''")}'`;
 
 async function snapshot() {
+  // An unloaded hive would read as "no proxy, no RunOnce entry", which proves nothing.
+  const loaded = user?.sid ? `if (-not (Test-Path -LiteralPath ${quoted(`Registry::HKEY_USERS\\${user.sid}\\${CURRENT_VERSION}`)})) { throw 'the test user registry hive is not loaded' }` : '';
   return JSON.parse(await ps(`
+${loaded}
 $internet = Get-ItemProperty -LiteralPath ${quoted(INTERNET_KEY)}
 $once = Get-ItemProperty -LiteralPath ${quoted(RUN_ONCE_KEY)} -ErrorAction SilentlyContinue
 $service = Get-CimInstance -ClassName Win32_Service -Filter "Name = 'KovaService'" -OperationTimeoutSec 10
 $processes = @(Get-CimInstance -ClassName Win32_Process -OperationTimeoutSec 15 | ForEach-Object {
-  [pscustomobject]@{ pid = [int]$_.ProcessId; parent = [int]$_.ParentProcessId; name = $_.Name; path = [string]$_.ExecutablePath }
+  $created = if ($_.CreationDate) { [DateTimeOffset]::new($_.CreationDate.ToUniversalTime()).ToUnixTimeMilliseconds() } else { 0 }
+  [pscustomobject]@{ pid = [int]$_.ProcessId; parent = [int]$_.ParentProcessId; name = $_.Name; path = [string]$_.ExecutablePath; created = $created }
 })
 $adapters = @(Get-NetAdapter -IncludeHidden | Where-Object { $_.Status -ne 'Not Present' } | ForEach-Object {
   [pscustomobject]@{ name = $_.Name; description = $_.InterfaceDescription; status = [string]$_.Status }
@@ -390,6 +431,233 @@ async function startServers() {
   }
 }
 
+// ---------------------------------------------------------------------- the standard user
+
+/** The local user Kova runs as with KOVA_SMOKE_ACCOUNT=standard. */
+let user = null;
+
+// CreateProcessWithLogonW makes an interactive logon, so the process's token is in
+// INTERACTIVE, which the service and its pipe let in. Flag 1 loads the user's profile.
+// Given no environment block it makes the user's own, so nothing of this script's
+// environment reaches the process; given no desktop it lets the user into this one.
+const LOGON_TYPE = `using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class KovaSmokeLogon {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct StartupInfo { public int size; public string reserved, desktop, title; public int x, y, width, height, columns, rows, fill, flags; public short show, reservedSize; public IntPtr reservedData, input, output, error; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct ProcessInformation { public IntPtr process, thread; public int processId, threadId; }
+  [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern bool CreateProcessWithLogonW(string user, string domain, string password, int logonFlags, string application, StringBuilder commandLine, int creationFlags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInformation process);
+  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+  public static void Run(string user, string password, string application, string commandLine, string directory) {
+    var startup = new StartupInfo();
+    startup.size = Marshal.SizeOf(typeof(StartupInfo));
+    ProcessInformation process;
+    if (!CreateProcessWithLogonW(user, ".", password, 1, application, new StringBuilder(commandLine), 0, IntPtr.Zero, directory, ref startup, out process)) {
+      var error = new Win32Exception();
+      Console.WriteLine("failed " + error.NativeErrorCode + " " + error.Message);
+      return;
+    }
+    Console.WriteLine("pid " + process.processId);
+    WaitForSingleObject(process.process, 0xFFFFFFFF);
+    uint code;
+    GetExitCodeProcess(process.process, out code);
+    Console.WriteLine("exit " + code);
+  }
+}`;
+
+/**
+ * Starts `exe` as the test user, through a PowerShell that stays to say how it ends.
+ * Resolves to {pid, exit, exited}, as for a process of this script's own. The password
+ * goes to that PowerShell on its standard input, never on a command line.
+ */
+function startAsUser(exe, args, cwd) {
+  const launcher = spawn('pwsh', psArguments(`$password = [Console]::In.ReadLine()
+Add-Type -TypeDefinition @'
+${LOGON_TYPE}
+'@
+[KovaSmokeLogon]::Run(${quoted(user.name)}, $password, ${quoted(exe)}, ${quoted(`"${exe}" ${args}`)}, ${quoted(cwd)})`), { windowsHide: true });
+  launcher.stdin.on('error', () => {});
+  launcher.stdin.end(`${user.password}\n`);
+  return new Promise((resolve, reject) => {
+    const started = { pid: null, exit: null };
+    let ended;
+    started.exited = new Promise((done) => {
+      ended = (how) => {
+        started.exit ??= { ...how, at: Date.now() };
+        done(started.exit);
+      };
+    });
+    const fail = (why) => reject(new Error(`could not start ${path.basename(exe)} as the test user: ${brief(why)}`));
+    const timer = setTimeout(() => {
+      launcher.kill();
+      fail('no answer in 60 s');
+    }, 60000);
+    let text = '';
+    let errors = '';
+    launcher.stdout.on('data', (data) => {
+      text += data;
+      for (let end = text.indexOf('\n'); end >= 0; end = text.indexOf('\n')) {
+        const line = text.slice(0, end).trim();
+        text = text.slice(end + 1);
+        const [word, value] = line.split(' ');
+        if (word === 'pid') {
+          started.pid = Number(value);
+          clearTimeout(timer);
+          resolve(started);
+        } else if (word === 'exit') {
+          ended({ code: Number(value) });
+        } else if (word === 'failed') {
+          clearTimeout(timer);
+          fail(`CreateProcessWithLogonW ${line}`);
+        }
+      }
+    });
+    launcher.stderr.on('data', (data) => { errors += data; });
+    launcher.on('error', (e) => fail(e.message));
+    launcher.on('close', (code) => {
+      clearTimeout(timer);
+      ended({ code: null, signal: `the launcher ended with ${code}` });
+      fail(errors || `the launcher ended with ${code}`);
+    });
+  });
+}
+
+/** A new local user, in Users and nothing else, with its profile loaded. */
+async function createUser() {
+  const name = `kovasmoke${randomBytes(3).toString('hex')}`;
+  // The ending meets Windows' complexity rule whatever the random part holds.
+  secret = `${randomBytes(18).toString('base64')}aA1!`;
+  // Tells the runner to hide it, should anything ever echo it.
+  process.stdout.write(`::add-mask::${secret}\n`);
+  user = { name, password: secret, sid: null, profile: null };
+  await windowsPowerShell(`
+$password = [Security.SecureString]::new()
+foreach ($c in [Console]::In.ReadLine().ToCharArray()) { $password.AppendChar($c) }
+New-LocalUser -Name ${quoted(name)} -Password $password -PasswordNeverExpires | Out-Null
+Add-LocalGroupMember -SID 'S-1-5-32-545' -Member ${quoted(name)}
+Start-Service -Name seclogon`, `${secret}\n`);
+  user.sid = await ps(`([Security.Principal.NTAccount]${quoted(`${process.env.COMPUTERNAME}\\${name}`)}).Translate([Security.Principal.SecurityIdentifier]).Value`);
+  // Keeps the profile loaded for the whole test: the user's registry hive is read before
+  // Kova first starts and after it has quit. The cleanup ends it.
+  await startAsUser(CMD, '/d /c ping.exe -n 3600 127.0.0.1 >nul', SYSTEM32);
+  user.profile = await ps(`(Get-ItemProperty -LiteralPath ${quoted(`HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList\\${user.sid}`)}).ProfileImagePath`);
+  DATA = path.join(user.profile, 'AppData', 'Roaming', 'app.kova.client');
+  APP_LOG = path.join(DATA, 'logs', 'kova.log');
+  INTERNET_KEY = `Registry::HKEY_USERS\\${user.sid}\\${CURRENT_VERSION}\\Internet Settings`;
+  RUN_ONCE_KEY = `Registry::HKEY_USERS\\${user.sid}\\${CURRENT_VERSION}\\RunOnce`;
+  log(`test user ${name}, ${user.sid}, profile ${user.profile}`);
+}
+
+// A process's own token: elevated or not. Its groups are then read from it, also those
+// that are in it only to deny.
+const TOKEN_TYPE = `using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class KovaSmokeToken {
+  [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
+  [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int what, out int value, int size, out int needed);
+  public static IntPtr Open(int pid) {
+    IntPtr process = OpenProcess(0x1000, false, pid);
+    if (process == IntPtr.Zero) throw new Win32Exception();
+    IntPtr token;
+    if (!OpenProcessToken(process, 0x000A, out token)) throw new Win32Exception();
+    return token;
+  }
+  public static bool Elevated(IntPtr token) {
+    int value, needed;
+    if (!GetTokenInformation(token, 20, out value, 4, out needed)) throw new Win32Exception();
+    return value != 0;
+  }
+}`;
+
+/** That the app really runs as an ordinary user: nothing here takes the script's word. */
+async function proveStandardUser() {
+  const seen = JSON.parse(await ps(`
+Add-Type -TypeDefinition @'
+${TOKEN_TYPE}
+'@
+[Diagnostics.Process]::EnterDebugMode()
+$owner = Invoke-CimMethod -InputObject (Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId = ${app.pid}') -MethodName GetOwner
+$token = [KovaSmokeToken]::Open(${app.pid})
+$identity = [Security.Principal.WindowsIdentity]::new($token)
+$sids = @($identity.Claims | ForEach-Object Value)
+$members = @(net localgroup Administrators | ForEach-Object { "$_".Trim() })
+# An empty list from a failed command would read as "not a member".
+if ($LASTEXITCODE -ne 0) { throw 'could not list the administrators' }
+ConvertTo-Json -Compress -InputObject @{
+  owner = [string]$owner.User
+  sid = $identity.User.Value
+  elevated = [KovaSmokeToken]::Elevated($token)
+  interactive = $sids -contains 'S-1-5-4'
+  adminInToken = $sids -contains 'S-1-5-32-544'
+  adminMember = $members -contains ${quoted(user.name)}
+  forced = [string][Environment]::GetEnvironmentVariable('KOVA_FORCE_SERVICE', 'Machine')
+}`));
+  record(1, 'the app process belongs to the new standard user', seen.owner.toLowerCase() === user.name && seen.sid === user.sid,
+    `process ${app.pid} is owned by ${seen.owner}, token user ${seen.sid}; the test user is ${user.name}, ${user.sid}`);
+  record(1, 'it is not elevated, and its token is in INTERACTIVE', !seen.elevated && seen.interactive, `elevated: ${seen.elevated}, S-1-5-4: ${seen.interactive}`);
+  record(1, 'that user is not an administrator', !seen.adminInToken && !seen.adminMember,
+    `Administrators in its token: ${seen.adminInToken}, among the group's members: ${seen.adminMember}`);
+  record(1, 'KOVA_FORCE_SERVICE is not set for it', !seen.forced, `machine variable "${seen.forced}"; the rest of its environment is made from its own profile`);
+  const { data_dir: data } = await state();
+  record(1, 'Kova keeps its data in that user\'s profile', data.toLowerCase() === DATA.toLowerCase(), data);
+}
+
+/**
+ * The app could not be shown or driven as the standard user: say so, still try what that
+ * user may do with the service, and mark the rest as not run.
+ */
+async function withoutWindow() {
+  cutoff = Infinity;
+  log('THE APP COULD NOT SHOW A WINDOW OR BE DRIVEN AS THE STANDARD USER ON THIS RUNNER. Only what that user may do with the service is tried.');
+  const kept = app ? runLog(app.launchedAt) : { error: 'kova.exe was not started' };
+  log(`the test user's kova.log: ${kept.error ?? brief(kept.lines.slice(0, 20).join(' | '), 2000)}`);
+  if (app && !app.exit) await run('taskkill', ['/F', '/PID', String(app.pid)]).catch((e) => log(e.message));
+  await guarded('service', 'querying and starting the service as the standard user', async () => {
+    await stopService();
+    const file = path.join(user.profile, 'kova-smoke-service.txt');
+    const probe = await startAsUser(CMD, `/d /v:on /c sc.exe query KovaService >${file} 2>&1 & >>${file} echo query-exit=!errorlevel! & sc.exe start KovaService >>${file} 2>&1 & >>${file} echo start-exit=!errorlevel!`, SYSTEM32);
+    await within(probe.exited, 30000, 'asking the service as the test user');
+    const text = fs.readFileSync(file, 'utf8');
+    fs.writeFileSync(path.join(OUT, 'service-as-user.txt'), text);
+    const short = text.replace(/\s+/g, ' ');
+    record('service', 'the standard user can query KovaService', /query-exit=0\b/.test(text), short);
+    const [running, found] = await poll(async () => {
+      const now = (await snapshot()).service.state;
+      return [now === 'Running', now];
+    }, 20000);
+    record('service', 'the standard user can start KovaService', /start-exit=0\b/.test(text) && running,
+      `${text.match(/start-exit=\d+/)?.[0] ?? 'no exit code'}, the service is ${found}; ${short}`);
+  });
+  for (const [check, name] of [[2, 'connecting'], [3, 'traffic'], [4, 'direct connections survive changes'], [5, 'quitting while connected'], [6, 'quitting while not connected']]) {
+    notRun(check, name, 'the app could not be driven as the standard user');
+  }
+}
+
+/** Ends everything the test user runs, then removes its profile and the account. */
+async function removeUser() {
+  if (!user) return;
+  await ps(`
+Get-Process -IncludeUserName | Where-Object { $_.UserName -like ${quoted(`*\\${user.name}`)} } | Stop-Process -Force -ErrorAction SilentlyContinue
+$until = (Get-Date).AddSeconds(30)
+while ($true) {
+  $left = Get-CimInstance -ClassName Win32_UserProfile -Filter ${quoted(`SID = '${user.sid}'`)}
+  if (-not $left) { break }
+  # The profile can't be removed until Windows has unloaded it.
+  try { Remove-CimInstance -InputObject $left; break } catch { if ((Get-Date) -ge $until) { break } }
+  Start-Sleep -Seconds 2
+}
+net user ${quoted(user.name)} /delete | Out-Null
+if (Get-CimInstance -ClassName Win32_UserAccount -Filter ${quoted(`LocalAccount = TRUE AND Name = '${user.name}'`)}) { throw 'the test user could not be removed' }`, 60000);
+  log(`removed the test user ${user.name}`);
+}
+
 // --------------------------------------------------------------------------------- CDP
 
 class Cdp {
@@ -473,16 +741,8 @@ async function devtoolsTargets() {
   return response.json();
 }
 
-async function launch() {
-  if (finishing) throw new Error('the test is ending');
-  // The browser process of a previous run may take a moment to let the port go. A page
-  // still answering there would be taken for the new one's.
-  const [free, held] = await poll(async () => {
-    const port = await portState(CDP_PORT);
-    return [port === 'ECONNREFUSED', port];
-  }, 30000);
-  if (!free) throw new Error(`DevTools port ${CDP_PORT} is not free (${held}), probably an earlier WebView2: not attaching to it`);
-
+/** kova.exe as a child of this script, so as the runner's account. */
+function startAsRunner() {
   const env = { ...process.env };
   delete env.KOVA_DATA_DIR;
   if (elevated) {
@@ -494,9 +754,8 @@ async function launch() {
   } else {
     env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = BROWSER_ARGS;
   }
-  const launchedAt = Date.now();
   const child = spawn(APP, [], { cwd: INSTALL, env, stdio: 'ignore' });
-  const started = { child, launchedAt, exit: null, cdp: null };
+  const started = { pid: child.pid, exit: null };
   started.exited = new Promise((resolve) => {
     child.once('exit', (code, signal) => {
       started.exit = { code, signal, at: Date.now() };
@@ -507,6 +766,24 @@ async function launch() {
       resolve(started.exit);
     });
   });
+  return started;
+}
+
+async function launch() {
+  if (finishing) throw new Error('the test is ending');
+  // The browser process of a previous run may take a moment to let the port go. A page
+  // still answering there would be taken for the new one's.
+  const [free, held] = await poll(async () => {
+    const port = await portState(CDP_PORT);
+    return [port === 'ECONNREFUSED', port];
+  }, 30000);
+  if (!free) throw new Error(`DevTools port ${CDP_PORT} is not free (${held}), probably an earlier WebView2: not attaching to it`);
+
+  const launchedAt = Date.now();
+  // For the standard user there is no environment to set: the machine policy gives the
+  // DevTools port, and the app finds its own way to the service.
+  const started = STANDARD ? await startAsUser(APP, '', INSTALL) : startAsRunner();
+  Object.assign(started, { launchedAt, cdp: null });
   app = started;
 
   const [up, why] = await poll(async () => {
@@ -572,7 +849,7 @@ async function quit(check) {
   const took = exit ? exit.at - started : null;
   record(check, 'the app process exits cleanly in under 10 s of quit', exit?.code === 0 && took < 10000,
     exit ? `exited after ${(took / 1000).toFixed(1)} s with code ${exit.code}` : 'still running after 20 s');
-  if (!exit) await run('taskkill', ['/F', '/PID', String(app.child.pid)]).catch((e) => log(e.message));
+  if (!exit) await run('taskkill', ['/F', '/PID', String(app.pid)]).catch((e) => log(e.message));
   const kept = runLog(app.launchedAt);
   const bad = (kept.lines ?? []).filter((l) => /quitting took too long|could not give the system proxy|panicked/.test(l));
   record(check, 'kova.log of this run shows no watchdog, proxy error or panic', exit && kept.lines && bad.length === 0,
@@ -581,9 +858,22 @@ async function quit(check) {
 
 // ------------------------------------------------------------------------------ checks
 
+/** Stopped, so that what comes next has to start it. */
+function stopService() {
+  return ps(`
+$service = Get-Service -Name KovaService
+if ($service.Status -ne 'Stopped') {
+  Stop-Service -InputObject $service -NoWait
+  $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+}`);
+}
+
 async function setup() {
+  if (ACCOUNT !== 'admin' && !STANDARD) throw new Error(`KOVA_SMOKE_ACCOUNT is neither admin nor standard: ${ACCOUNT}`);
   if (!/^v\d+\.\d+\.\d+(-beta\.\d+)?$/.test(TAG)) throw new Error(`KOVA_SMOKE_TAG is not a release tag: ${TAG}`);
   if (!fs.existsSync(APP)) throw new Error(`Kova is not installed at ${APP}`);
+  // First: what is read before and after must be the settings of whoever runs Kova.
+  if (STANDARD) await createUser();
   baseline = await snapshot();
   if (named(baseline, 'kova.exe').length || cores(baseline).length) throw new Error(`expected no running Kova or core: ${describeCores([...named(baseline, 'kova.exe'), ...cores(baseline)])}`);
   if (!baseline.service) throw new Error('KovaService is not registered');
@@ -596,22 +886,16 @@ async function setup() {
   log(`internet before: ${first.text}`);
 
   elevated = (await ps("[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)")) === 'True';
-  log(`running elevated: ${elevated}`);
-  if (elevated) {
+  log(`this script runs elevated: ${elevated}; account for Kova: ${ACCOUNT}`);
+  if (elevated || STANDARD) {
     await ps(`
 $key = ${quoted(WEBVIEW_POLICY)}
 if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
 New-ItemProperty -LiteralPath $key -Name 'kova.exe' -Value ${quoted(BROWSER_ARGS)} -PropertyType String -Force | Out-Null`);
   }
 
-  // The installer leaves the service running. Stopped here, so that connecting has to
-  // start it.
-  await ps(`
-$service = Get-Service -Name KovaService
-if ($service.Status -ne 'Stopped') {
-  Stop-Service -InputObject $service -NoWait
-  $service.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
-}`);
+  // The installer leaves the service running.
+  await stopService();
   await startServers();
 }
 
@@ -619,8 +903,9 @@ async function checkStart() {
   await launch();
   const service = await invoke('service_status', {}, 30000);
   const tauri = await invoke('plugin:app|version');
-  record(1, 'the app starts and answers over DevTools', true, `page ready, process ${app.child.pid}`);
+  record(1, 'the app starts and answers over DevTools', true, `page ready, process ${app.pid}`);
   record(1, `the reported version is ${VERSION}`, service.app_version === VERSION && tauri === VERSION, `app_version ${service.app_version}, Tauri version ${tauri}`);
+  if (STANDARD) await proveStandardUser();
 }
 
 let connected = false;
@@ -705,8 +990,13 @@ async function checkConnect() {
   settings.core.dns.direct_nameservers = ['8.8.8.8', 'https://1.1.1.1/dns-query'];
   await invoke('save_settings', { settings }, 60000);
 
+  if (STANDARD) {
+    const view = await invoke('service_status', {}, 30000);
+    record(2, 'before connecting, the service is stopped and this user may start it', view.installed && !view.running && view.ready, JSON.stringify(view));
+  }
   const before = await snapshot();
   watchInternet();
+  const connectAsked = Date.now();
   await connect();
   const { status } = await state();
   record(2, 'connected with TUN and system proxy, without an error or warning', connectedState(status), describeStatus(status));
@@ -719,6 +1009,11 @@ async function checkConnect() {
   record(2, 'KovaService started on demand and runs Mihomo',
     before.service.state === 'Stopped' && before.service.startMode === 'Manual' && after.service.state === 'Running' && inService.length === 1,
     `before ${before.service.state}/${before.service.startMode}, after ${after.service.state} pid ${after.service.pid}; ${describeCores(cores(after))}`);
+  if (STANDARD) {
+    const started = after.processes.find((p) => p.pid === after.service.pid)?.created;
+    record(2, 'it was this connect that started the service', before.service.state === 'Stopped' && started >= connectAsked - 1000,
+      `the service was ${before.service.state}; its process ${after.service.pid} was created ${((started - connectAsked) / 1000).toFixed(1)} s after connect was asked`);
+  }
   sawTun ||= tunAdapters(after).length > 0;
   record(2, 'a TUN adapter appeared', tunAdapters(after).length > 0, `new adapters: ${describeAdapters(newAdapters(after))}`);
   await invoke('select_proxy', { group: 'Proxy', name: SERVERS[0].name });
@@ -910,7 +1205,7 @@ async function cleanup() {
   clearInterval(watchdog);
   if (app && !app.exit) {
     await drainEvents();
-    await run('taskkill', ['/F', '/PID', String(app.child.pid)]).catch((e) => log(e.message));
+    await run('taskkill', ['/F', '/PID', String(app.pid)]).catch((e) => log(e.message));
   }
   await ps(`
 Stop-Process -Name kova -Force -ErrorAction SilentlyContinue
@@ -939,24 +1234,28 @@ Remove-ItemProperty -LiteralPath ${quoted(RUN_ONCE_KEY)} -Name KovaRestoreProxy 
   } catch (e) {
     log(`could not copy Kova's logs: ${e.message}`);
   }
+  // After the logs, which are in the user's profile.
+  await removeUser().catch((e) => log(`cleanup: ${e.message}`));
 }
 
 function summary() {
-  const failed = results.filter((r) => !r.ok);
+  const passed = results.filter((r) => r.ok).length;
+  const skipped = results.filter((r) => r.skipped).length;
   const lines = [
-    `Kova ${TAG} app smoke test: ${results.length - failed.length} passed, ${failed.length} failed`,
-    ...results.map((r) => `${r.ok ? 'PASS' : 'FAIL'} [${r.check}] ${r.name}`),
+    `Kova ${TAG} app smoke test, ${ACCOUNT} account: ${passed} passed, ${results.length - passed - skipped} failed${skipped ? `, ${skipped} not run` : ''}`,
+    ...results.map((r) => `${r.skipped ? 'NOT RUN' : r.ok ? 'PASS' : 'FAIL'} [${r.check}] ${r.name}`),
     'Not covered: the tray menu can\'t be clicked, so its Connect, Server, Quit and other items are not tested.',
   ];
-  if (elevated) lines.push('The runner is elevated: the app ran as administrator with KOVA_FORCE_SERVICE set, so the path of a user without administrator rights is not what ran here.');
+  if (STANDARD) lines.push('Kova ran as a temporary standard user. The traffic and the long-lived connections are this script\'s own, from the runner\'s account, through the machine-wide TUN; the proxy, RunOnce entry, logs and data are the test user\'s.');
+  else if (elevated) lines.push('The runner is elevated: the app ran as administrator with KOVA_FORCE_SERVICE set, so the path of a user without administrator rights is not what ran here.');
   for (const line of lines) log(line);
   if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\`\`\`\n${lines.join('\n')}\n\`\`\`\n`);
-  return failed.length === 0 && results.length > 0;
+  return passed === results.length && results.length > 0;
 }
 
 function finish() {
   finishing ??= (async () => {
-    await within(cleanup(), 120000, 'cleanup').catch((e) => log(e.message));
+    await within(cleanup(), 150000, 'cleanup').catch((e) => log(e.message));
     process.exit(summary() ? 0 : 1);
   })();
   return finishing;
@@ -982,7 +1281,13 @@ try {
 // Checks 1 to 4 share the first five minutes; 5 and 6 then get their own time.
 cutoff = SCRIPT_START + 5 * 60 * 1000;
 await guarded(1, 'the app starts and answers over DevTools', checkStart);
-if (!app?.cdp || app.exit) await abort('the app could not be driven; see the failure above');
+if (!app?.cdp || app.exit) {
+  if (STANDARD) {
+    await withoutWindow();
+    await finish();
+  }
+  await abort('the app could not be driven; see the failure above');
+}
 await guarded(2, 'adding servers and connecting', checkConnect);
 if (connected) {
   await guarded(3, 'traffic', checkTraffic);
@@ -995,7 +1300,7 @@ await guarded(5, 'quitting while connected', checkQuitConnected);
 await guarded(6, 'quitting while not connected', async () => {
   // A quit above that failed must not leave an instance that swallows the new start.
   if (app && !app.exit) {
-    await run('taskkill', ['/F', '/PID', String(app.child.pid)]);
+    await run('taskkill', ['/F', '/PID', String(app.pid)]);
     await within(app.exited, 10000, 'ending the previous instance');
   }
   await checkQuitDisconnected();

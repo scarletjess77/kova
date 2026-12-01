@@ -2,6 +2,8 @@
 # user would: connect with TUN and the system proxy, send traffic, change things while
 # connected, quit (scripts/windows-app-smoke.mjs). Nothing is built: the released bytes
 # are what is tested. Runs on pushes to qa/app-smoke, and by hand for another release.
+# Twice, each on its own machine: with Kova run by the runner's administrator account, and
+# by a standard local user made for the run.
 name: Windows app smoke
 
 on:
@@ -20,11 +22,17 @@ permissions:
 
 jobs:
   app:
+    name: app (${{ matrix.account }})
     if: github.repository == 'scarletjess77/kova'
     runs-on: windows-2025
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        account: [admin, standard]
     env:
       KOVA_SMOKE_TAG: ${{ inputs.tag || 'v0.5.0-beta.1' }}
+      KOVA_SMOKE_ACCOUNT: ${{ matrix.account }}
     defaults:
       run:
         shell: pwsh
@@ -109,6 +117,13 @@ jobs:
           if (Test-Path -LiteralPath $logs) {
             Copy-Item -LiteralPath $logs -Destination (Join-Path $out 'kova-logs-after') -Recurse -Force
           }
+          # A test user's, still there only if the script did not get to remove it.
+          foreach ($folder in Get-ChildItem -LiteralPath "$env:SystemDrive\Users" -Directory -Filter 'kovasmoke*' -ErrorAction SilentlyContinue) {
+            $theirs = Join-Path $folder.FullName 'AppData\Roaming\app.kova.client\logs'
+            if (Test-Path -LiteralPath $theirs) {
+              Copy-Item -LiteralPath $theirs -Destination (Join-Path $out "$($folder.Name)-logs-after") -Recurse -Force
+            }
+          }
           Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 100 -ErrorAction SilentlyContinue |
             Where-Object Message -Match 'Kova' |
             Format-List TimeCreated, Id, Message |
@@ -123,6 +138,14 @@ jobs:
             return
           }
           Stop-Process -Name kova, kova-smoke-server -Force -ErrorAction SilentlyContinue
+          foreach ($account in Get-CimInstance -ClassName Win32_UserAccount -Filter "LocalAccount = TRUE AND Name LIKE 'kovasmoke%'") {
+            Get-Process -IncludeUserName -ErrorAction SilentlyContinue |
+              Where-Object UserName -Like "*\$($account.Name)" |
+              Stop-Process -Force -ErrorAction SilentlyContinue
+            Get-CimInstance -ClassName Win32_UserProfile -Filter "SID = '$($account.SID)'" |
+              Remove-CimInstance -ErrorAction SilentlyContinue
+            net user $account.Name /delete
+          }
           $service = Get-Service -Name KovaService -ErrorAction SilentlyContinue
           if ($service -and $service.Status -ne 'Stopped') {
             Stop-Service -InputObject $service -NoWait
@@ -150,7 +173,7 @@ jobs:
         if: always() && runner.environment == 'github-hosted'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-app-smoke-${{ github.run_attempt }}
+          name: windows-app-smoke-${{ matrix.account }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}\kova-smoke-out
           if-no-files-found: warn
           retention-days: 14
