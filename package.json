@@ -18,7 +18,7 @@
     "version:check": "node scripts/check-version.mjs"
   },
   "devDependencies": {
-    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.2",
     "@tauri-apps/cli": "^2.12.6",
     "@tsconfig/svelte": "^5.0.9",
     "svelte": "^5.59.1",
