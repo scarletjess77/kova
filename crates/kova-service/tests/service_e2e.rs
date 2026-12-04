@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use kova_core::options::{GeoSource, Mode, PROXY, Rule, RuleKind};
@@ -94,42 +94,52 @@ async fn target_server() -> u16 {
     port
 }
 
-/// The server of a rule list that takes `delay` over every answer.
-async fn list_server(delay: Duration) -> u16 {
+/// The server of a rule list that takes `delay` over every answer, and whether the list
+/// has been asked for.
+async fn list_server(delay: Duration) -> (u16, Arc<AtomicBool>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
+    let asked = Arc::new(AtomicBool::new(false));
+    let asking = asked.clone();
     tokio::spawn(async move {
         while let Ok((mut s, _)) = l.accept().await {
+            let asking = asking.clone();
             tokio::spawn(async move {
                 let _ = s.read(&mut [0; 4096]).await;
+                asking.store(true, SeqCst);
                 tokio::time::sleep(delay).await;
                 let body = "payload:\n  - '+.kova-e2e.invalid'\n";
                 let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
             });
         }
     });
-    port
+    (port, asked)
 }
 
 /// Passes the app's requests on to the service on the pipe `to`, from the pipe `name`.
-/// While what it returns is set, a Status gets no answer: Kova has lost contact with a
-/// service whose Mihomo runs on.
-fn relay(name: String, to: String) -> Arc<AtomicBool> {
+/// While the flag it returns is set, a Status gets no answer: Kova has lost contact with a
+/// service whose Mihomo runs on. The count it returns is of the Status requests so far.
+fn relay(name: String, to: String) -> (Arc<AtomicBool>, Arc<AtomicUsize>) {
     use tokio::net::windows::named_pipe::ServerOptions;
     let deaf = Arc::new(AtomicBool::new(false));
     let unanswered = deaf.clone();
+    let statuses = Arc::new(AtomicUsize::new(0));
+    let counted = statuses.clone();
     let mut next = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
     tokio::spawn(async move {
         loop {
             next.connect().await.unwrap();
             let app = std::mem::replace(&mut next, ServerOptions::new().create(&name).unwrap());
-            let (to, unanswered) = (to.clone(), unanswered.clone());
+            let (to, unanswered, counted) = (to.clone(), unanswered.clone(), counted.clone());
             tokio::spawn(async move {
                 let mut app = BufReader::new(app);
                 let mut request = String::new();
                 app.read_line(&mut request).await.ok()?;
-                if request.contains(r#""op":"status""#) && unanswered.load(SeqCst) {
-                    return None;
+                if request.contains(r#""op":"status""#) {
+                    counted.fetch_add(1, SeqCst);
+                    if unanswered.load(SeqCst) {
+                        return None;
+                    }
                 }
                 let service = loop {
                     match kova_engine::service::open_pipe(&to) {
@@ -148,7 +158,7 @@ fn relay(name: String, to: String) -> Arc<AtomicBool> {
             });
         }
     });
-    deaf
+    (deaf, statuses)
 }
 
 /// A server that answers every request with `body`, as a provider's address does.
@@ -192,7 +202,7 @@ async fn engine_runs_mihomo_through_the_service() {
     }
     // A release build ignores the variable and would drive the installed service.
     assert_eq!(kova_engine::service::pipe_name(), front, "run these tests as a debug build");
-    let deaf = relay(front, pipe.clone());
+    let (deaf, statuses) = relay(front, pipe.clone());
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(kova_service::serve(pipe.clone(), home.path().to_path_buf(), async {
         let _ = stop_rx.await;
@@ -303,7 +313,7 @@ async fn engine_runs_mihomo_through_the_service() {
         )
     };
     let delay = Duration::from_secs(4);
-    let p = engine.add_profile(&with_list(list_server(delay).await), Some("Late".into())).await.unwrap();
+    let p = engine.add_profile(&with_list(list_server(delay).await.0), Some("Late".into())).await.unwrap();
     let began = std::time::Instant::now();
     engine.set_active_profile(&p.id).await.unwrap_or_else(|e| panic!("the profile with a rule list did not start: {e} / {:?}", engine.status()));
     assert_served(&engine, &client, target, "connected before the rule list was loaded").await;
@@ -317,16 +327,21 @@ async fn engine_runs_mihomo_through_the_service() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
-    let port = s.core.mixed_port;
     // Switch to the profile `id`, which starts the core over.
     let switch = |id: String| {
         let engine = engine.clone();
         tokio::spawn(async move { engine.set_active_profile(&id).await })
     };
-    // Until the new connect waits for its Mihomo, whose proxy port is open.
-    let waiting = async || {
-        until("no restart", &|| engine.status().busy && !engine.status().running).await;
-        until("the new core did not open the proxy port", &|| std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).is_ok()).await;
+    // Until the new connect waits for its Mihomo. `asked` is of the new profile's rule
+    // list, which only the new core asks for, once its ports are open. That can be before
+    // the service has answered the Start, so Kova may not have looked yet; losing contact
+    // then rightly fails the connect. Kova asks how the core is before each look at its
+    // ports: by the third such request from here on it has seen them open.
+    let waiting = async |asked: &AtomicBool| {
+        until("the new core did not ask for its rule list", &|| asked.load(SeqCst)).await;
+        let before = statuses.load(SeqCst);
+        until("the connect did not go on looking after the new core", &|| statuses.load(SeqCst) >= before + 3).await;
+        assert!(engine.status().busy && !engine.status().running, "{:?}", engine.status());
     };
 
     // Kova can lose contact with the service while its Mihomo runs on. That ends no wait,
@@ -335,10 +350,11 @@ async fn engine_runs_mihomo_through_the_service() {
     let mut global = engine.settings();
     global.core.mode = Mode::Global;
     engine.update_settings(global).await.unwrap();
-    let unheard = with_list(list_server(delay).await).replace("name: Sel,", "name: Unheard,").replace("MATCH,Sel", "MATCH,Unheard");
+    let (list, asked) = list_server(delay).await;
+    let unheard = with_list(list).replace("name: Sel,", "name: Unheard,").replace("MATCH,Sel", "MATCH,Unheard");
     let p = engine.add_profile(&unheard, Some("Unheard".into())).await.unwrap();
     let restarting = switch(p.id);
-    waiting().await;
+    waiting(&asked).await;
     deaf.store(true, SeqCst);
     let began = std::time::Instant::now();
     restarting.await.unwrap().unwrap_or_else(|e| panic!("lost contact failed the connect: {e}"));
@@ -362,11 +378,10 @@ async fn engine_runs_mihomo_through_the_service() {
     held.kill_switch = true;
     engine.update_settings(held).await.unwrap();
     engine.set_ready_wait(Duration::from_secs(60));
-    let p = engine.add_profile(&with_list(list_server(Duration::from_secs(600)).await), Some("Never".into())).await.unwrap();
+    let (list, asked) = list_server(Duration::from_secs(600)).await;
+    let p = engine.add_profile(&with_list(list), Some("Never".into())).await.unwrap();
     let restarting = switch(p.id);
-    waiting().await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(engine.status().busy && !engine.status().running, "{:?}", engine.status());
+    waiting(&asked).await;
     kill_service_core();
     restarting.await.unwrap().unwrap_or_else(|e| panic!("the restart failed, which leaves nothing for the kill switch to hold: {e}"));
     until("the drop went unnoticed", &|| !engine.status().running).await;
