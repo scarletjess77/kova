@@ -361,6 +361,8 @@ struct Running {
     /// Kova's end of the tunnel the connect looked through (see [`ready`]), kept while
     /// the core runs.
     _probe: Option<Arc<ready::Probe>>,
+    /// The routing data the cores were started with (see [`Engine::update_geodata`]).
+    geodata: crate::geodata::Installed,
     /// The core ended while the connect waited for it to carry traffic: the connection
     /// is a dropped one before it is reported, which the watchdog is about to see.
     ended: bool,
@@ -493,6 +495,12 @@ fn geodata_due_at(source: &kova_core::options::GeoSource, marker: Option<&crate:
         None => *source != kova_core::options::GeoSource::Default || age.is_none_or(|a| a > max_age),
         Some(m) => age.is_none() || m.source != source.id() || now - m.updated_at > max_age,
     }
+}
+
+/// The routing data a core started now with `opts` loads. To be noted before the core can
+/// read the files, so that data put in place meanwhile counts as not loaded.
+fn geodata_loaded(cores_dir: &Path, opts: &RuntimeOptions) -> crate::geodata::Installed {
+    if opts.without_geodata { Default::default() } else { crate::geodata::installed(cores_dir) }
 }
 
 /// Aborts a task when dropped, so a connect that is cancelled doesn't leave it running.
@@ -2547,13 +2555,26 @@ impl Engine {
         Ok(m)
     }
 
-    /// Update the routing data now and reload the connection so it takes effect.
-    pub async fn update_geodata(&self) -> Result<crate::geodata::Marker> {
-        let m = self.refresh_geodata_files(true).await?;
-        if self.status().running {
-            self.restart().await?;
+    /// Update the routing data now. A connection that was started with other data than
+    /// is installed then, or without any, is reloaded so the new data takes effect.
+    pub async fn update_geodata(&self) -> Result<crate::geodata::Updated> {
+        let dir = self.paths.cores_dir();
+        let (marker, installed) = {
+            let _one_at_a_time = self.geodata_lock.lock().await;
+            let before = crate::geodata::installed(&dir);
+            let done = self.refresh_geodata_locked(true).await;
+            self.note_geodata(&done);
+            (done?, crate::geodata::installed(&dir) != before)
+        };
+        let epoch = self.stop_epoch();
+        // Not compared with the data from before this update: what the background refresh
+        // installed since the connect isn't loaded either.
+        let now = crate::geodata::installed(&dir);
+        let reload = self.run.lock().await.as_ref().is_some_and(|r| r.geodata != now);
+        if reload {
+            self.restart_at(epoch).await?;
         }
-        Ok(m)
+        Ok(crate::geodata::Updated { marker, changed: installed || reload })
     }
 
     /// Whether the background updater should fetch routing data now.
@@ -2713,6 +2734,7 @@ impl Engine {
             let cfg = run_dir.join("xray.json");
             std::fs::write(&cfg, gen_xray::full(&nodes, &selection, &opts))?;
             let c = cfg.to_string_lossy().to_string();
+            let geodata = geodata_loaded(&cores_dir, &opts);
             check_config(&xray_bin, &["run", "-test", "-c", &c], &run_dir, &asset_env).await?;
             let mut front = CoreProcess::spawn("xray", &xray_bin, &["run", "-c", &c], &run_dir, &asset_env, self.log_sink(quiet))?;
             tokio::time::sleep(Duration::from_millis(400)).await;
@@ -2735,6 +2757,7 @@ impl Engine {
                 tun_active: false,
                 warning,
                 _probe: None,
+                geodata,
                 ended: false,
                 unheard: false,
             };
@@ -2920,6 +2943,8 @@ impl Engine {
         opts.ready_tunnel = probe.as_ref().map(|p| p.tunnel());
         let home = run_dir.join("mihomo");
         std::fs::create_dir_all(&home)?;
+        // Also for the service's Mihomo, which has a copy of the data of its own.
+        let geodata = geodata_loaded(&cores_dir, &opts);
         self.seed_geodata(&home);
         if let Some(root) = self.paths.cores_dir().parent().filter(|_| !quiet) {
             for message in crate::geodata::usage_report(root) {
@@ -3086,6 +3111,7 @@ impl Engine {
             tun_active: opts.tun.enabled,
             warning,
             _probe: probe.clone(),
+            geodata,
             ended,
             unheard,
         };
@@ -4581,7 +4607,7 @@ mod update_tests {
             #[cfg(not(windows))]
             let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
             let core = CoreProcess::spawn("mihomo", &bin, args, &e.paths.runtime_dir(), &[], Arc::new(|_, _| {}))?;
-            let run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, _probe: None, ended: false, unheard: false };
+            let run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, _probe: None, geodata: Default::default(), ended: false, unheard: false };
             Ok((run, kova_core::compat::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }))
         };
         e.start_with(e.stop_epoch(), |_| launch).await
@@ -4709,8 +4735,66 @@ mod update_tests {
         let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
         let core = CoreProcess::spawn("mihomo", &bin, args, &dir, &[], Arc::new(|_, _| {})).unwrap();
         let id = next_run_id();
-        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, _probe: None, ended: false, unheard: false });
+        let geodata = crate::geodata::installed(&e.paths.cores_dir());
+        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, _probe: None, geodata, ended: false, unheard: false });
         id
+    }
+
+    /// "Update now" reconnects only a connection that was started with other routing data
+    /// than is installed afterwards. Without a core a reconnect fails here, on the proxy
+    /// port, which the test's server holds.
+    #[tokio::test]
+    async fn update_now_reconnects_only_for_data_the_connection_has_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        quiet_settings(&e);
+        e.add_profile("trojan://pw@a.example:443#A", Some("one".into())).await.unwrap();
+        let (base, pages) = site().await;
+        // A connected engine downloads through its proxy port: the server is that too,
+        // and is then asked for the whole address.
+        // Files with the list every config names, and one that tells them apart.
+        let publish = |mark: &str| {
+            for path in ["/geoip.dat", "/geosite.dat"] {
+                let list = |name: &str| [&[0x0a, name.len() as u8 + 2, 0x0a, name.len() as u8][..], name.as_bytes()].concat();
+                let body = String::from_utf8([list("private"), list(mark)].concat()).unwrap();
+                set(&pages, path, body.clone());
+                set(&pages, format!("{base}{path}").leak(), body);
+            }
+        };
+        publish("first");
+        {
+            let mut s = e.settings.write().unwrap();
+            s.core.mixed_port = base.rsplit(':').next().unwrap().parse().unwrap();
+            s.core.geodata = GeoSource::Custom { geoip: format!("{base}/geoip.dat"), geosite: format!("{base}/geosite.dat") };
+        }
+        assert!(e.update_geodata().await.unwrap().changed, "the first download");
+        assert!(!e.update_geodata().await.unwrap().changed, "the same again");
+
+        let up = async || {
+            let id = connected(&e).await;
+            e.set_status(|s| s.running = true);
+            id
+        };
+        let reconnects = async |why: &str| {
+            let refused = e.update_geodata().await.expect_err(why).to_string();
+            assert!(refused.contains("is already used by"), "{why}: {refused}");
+            assert!(e.run.lock().await.is_none(), "{why}");
+        };
+        let id = up().await;
+        assert!(!e.update_geodata().await.unwrap().changed);
+        assert_eq!(e.run_id().await, Some(id), "nothing changed");
+        publish("changed");
+        reconnects("changed upstream").await;
+
+        up().await;
+        publish("again");
+        // As the background refresh does: installed, and the connection runs on.
+        e.refresh_geodata_files(true).await.unwrap();
+        reconnects("installed since the connect").await;
+
+        up().await;
+        e.run.lock().await.as_mut().unwrap().geodata = Default::default();
+        reconnects("connected without the routing data").await;
     }
 
     #[tokio::test]

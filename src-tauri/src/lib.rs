@@ -525,7 +525,7 @@ async fn geodata_info(engine: Eng<'_>) -> R<kova_engine::geodata::GeoInfo> {
 }
 
 #[tauri::command]
-async fn update_geodata(engine: Eng<'_>) -> R<kova_engine::geodata::Marker> {
+async fn update_geodata(engine: Eng<'_>) -> R<kova_engine::geodata::Updated> {
     engine.update_geodata().await
 }
 

@@ -249,7 +249,8 @@ export const api = {
   serviceStatus: () => invoke<ServiceView>('service_status'),
   serviceInstall: () => invoke<void>('service_install'),
   serviceUninstall: () => invoke<void>('service_uninstall'),
-  updateGeodata: () => invoke<GeoMarker>('update_geodata'),
+  /** `changed`: the installed data is other than before, or the connection was reloaded to take it up. */
+  updateGeodata: () => invoke<GeoMarker & { changed: boolean }>('update_geodata'),
   windowAction: (action: 'minimize' | 'maximize' | 'hide') => invoke<void>('window_action', { action }),
   quit: () => invoke<void>('quit'),
   getShortcuts: () => invoke<ShortcutView>('get_shortcuts'),

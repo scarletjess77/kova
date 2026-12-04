@@ -47,8 +47,36 @@ pub struct GeoInfo {
     pub missing: Vec<String>,
 }
 
+/// What "Update now" did: the marker of the data it left installed, and whether anything
+/// changed.
+#[derive(Debug, Clone, Serialize)]
+pub struct Updated {
+    #[serde(flatten)]
+    pub marker: Marker,
+    /// The installed data is other than before, or the connection was reloaded to take
+    /// it up.
+    pub changed: bool,
+}
+
 pub fn marker(cores_dir: &Path) -> Option<Marker> {
     std::fs::read(cores_dir.join(MARKER)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// A file's size and modification time. Copies that match in both count as one file (see
+/// `share_cached_copies`).
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+/// The stamps of the installed files, to tell the data a connection was started with from
+/// what is installed later. The default, no stamps, stands for no routing data. An update
+/// leaves the stamp of a file whose bytes stay the same (see `cache_file`).
+pub(crate) type Installed = [Option<Stamp>; 2];
+
+pub(crate) fn installed(cores_dir: &Path) -> Installed {
+    FILES.map(|f| stamp(&cores_dir.join(f)))
 }
 
 /// Category names of an installed file, or `None` if it is absent or unreadable.
@@ -191,7 +219,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// the same bytes: link them to the active files so each list is on disk once.
 pub fn share_cached_copies(cores_dir: &Path) {
     let Ok(caches) = std::fs::read_dir(cores_dir.join("geodata-cache")) else { return };
-    let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
     for cache in caches.flatten() {
         for f in FILES {
             let (active, copy) = (cores_dir.join(f), cache.path().join(f));
@@ -350,17 +377,81 @@ fn request_failed(e: reqwest::Error) -> Error {
     Error::Other(DAMAGED.into())
 }
 
-/// A file in `paths` whose SHA-256 is `digest`: its path and contents. A copy that is
-/// absent or damaged doesn't match. The lists are big, so this runs off the async threads.
-async fn held_copy(paths: [PathBuf; 2], digest: String) -> Option<(PathBuf, Vec<u8>)> {
-    tokio::task::spawn_blocking(move || {
-        paths.into_iter().find_map(|path| {
-            let data = std::fs::read(&path).ok()?;
-            (fetch::sha256_hex(&data) == digest).then_some((path, data))
-        })
-    })
-    .await
-    .expect("routing data hash")
+/// A file that was read, with the stamp it had.
+struct Seen {
+    path: PathBuf,
+    at: Stamp,
+}
+
+impl Seen {
+    /// Whether `path` passes for that file, unchanged since: it is the same file on disk
+    /// where that can be told, and has the same stamp where it can't (Windows).
+    fn is_also(&self, path: &Path) -> bool {
+        stamp(path) == Some(self.at) && (!cfg!(unix) || same_file(path, &self.path))
+    }
+}
+
+/// What looking for a file's bytes among the copies held found.
+#[derive(Default)]
+struct Search {
+    /// The bytes, and the file they were read from.
+    held: Option<(Vec<u8>, Seen)>,
+    /// Files read that hold other bytes.
+    other: Vec<Seen>,
+}
+
+/// Look in `paths` for a file whose SHA-256 is `digest`. A copy that is absent or damaged
+/// doesn't match. The lists are big, so a file is not read when it isn't `size` bytes long
+/// (as the release lists it, if it does), or when it is one read already.
+fn find_copy(paths: [PathBuf; 2], digest: &str, size: Option<u64>, mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>) -> Search {
+    let mut other: Vec<Seen> = Vec::new();
+    for path in paths {
+        let Some(at) = stamp(&path) else { continue };
+        if size.is_some_and(|s| s != at.0) || other.iter().any(|o| o.is_also(&path)) {
+            continue;
+        }
+        let Ok(data) = read(&path) else { continue };
+        let seen = Seen { path, at };
+        if fetch::sha256_hex(&data) == digest {
+            return Search { held: Some((data, seen)), other };
+        }
+        other.push(seen);
+    }
+    Search { held: None, other }
+}
+
+/// [`find_copy`] off the async threads.
+async fn held_copy(paths: [PathBuf; 2], digest: String, size: Option<u64>) -> Search {
+    tokio::task::spawn_blocking(move || find_copy(paths, &digest, size, |p| std::fs::read(p))).await.expect("routing data hash")
+}
+
+/// Put `data`, checked, into the cache as `to`. `from` is the file it was read from, if it
+/// was, and `other` are files read that hold other bytes. A cached file stays as it is
+/// only when its own bytes are known to be these: they were read from it, or it is read
+/// now to see. A file in use (`used`) with the same bytes keeps its identity: `to` gets
+/// its modification time, so installing it doesn't pass for new data (see [`Installed`]).
+fn cache_file(used: &Path, to: &Path, data: &[u8], from: Option<&Seen>, other: &[Seen]) -> std::io::Result<()> {
+    let reads_as = |p: &Path| !other.iter().any(|o| o.is_also(p)) && stamp(p).is_some_and(|s| s.0 == data.len() as u64) && std::fs::read(p).is_ok_and(|d| d == data);
+    // A cached file that matches stays the file it is, with the links to it. Not when it
+    // is itself a link (earlier versions' copies, see `share_cached_copies`): its bytes
+    // would change with whatever it leads to. Looked at only now: the cache may have been
+    // removed while the other file downloaded.
+    let own = std::fs::symlink_metadata(to).is_ok_and(|m| m.is_file());
+    // Having the stamp of the file read is not enough: that says nothing of unread bytes.
+    let checked = own && (from.is_some_and(|f| stamp(to) == Some(f.at) && (f.path == to || same_file(to, &f.path))) || reads_as(to));
+    // With the same stamp there is no time to take over from the file in use.
+    if checked && stamp(to) == stamp(used) {
+        return Ok(());
+    }
+    let theirs = stamp(used).filter(|_| from.is_some_and(|f| f.is_also(used)) || reads_as(used));
+    if checked && theirs.is_none() {
+        return Ok(());
+    }
+    write_atomic(to, data)?;
+    if let Some((_, Some(t))) = theirs {
+        let _ = std::fs::File::options().write(true).open(to).and_then(|f| f.set_modified(t));
+    }
+    Ok(())
 }
 
 /// Check `data` against the digest still to be compared, if any, and that it is routing data.
@@ -388,7 +479,8 @@ async fn download_into(cores_dir: &Path, source: &GeoSource, proxy: Option<&str>
 async fn download_from(cores_dir: &Path, source: &GeoSource, api: Option<&str>, (geoip_url, geosite_url): (String, String), proxy: Option<&str>) -> Result<Marker, Error> {
     let dir = cache_dir(cores_dir, source);
     let c = fetch::client(proxy, fetch::APP_UA)?;
-    let digests: HashMap<String, String> = match api {
+    // By file name: the SHA-256 and, when listed, the size.
+    let digests: HashMap<String, (String, Option<u64>)> = match api {
         Some(api) => {
             let r = c.get(api).header("Accept", "application/vnd.github+json").send().await?.error_for_status()?;
             let v: serde_json::Value = r.json().await.map_err(request_failed)?;
@@ -396,7 +488,7 @@ async fn download_from(cores_dir: &Path, source: &GeoSource, api: Option<&str>, 
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|a| Some((a["name"].as_str()?.to_string(), a["digest"].as_str()?.strip_prefix("sha256:")?.to_ascii_lowercase())))
+                .filter_map(|a| Some((a["name"].as_str()?.to_string(), (a["digest"].as_str()?.strip_prefix("sha256:")?.to_ascii_lowercase(), a["size"].as_u64()))))
                 .collect()
         }
         None => HashMap::new(),
@@ -412,39 +504,31 @@ async fn download_from(cores_dir: &Path, source: &GeoSource, api: Option<&str>, 
     let big = big_client(proxy, READ_TIMEOUT)?;
     let mut checked = Vec::new();
     for (name, url) in FILES.into_iter().zip([geoip_url, geosite_url]) {
-        let mut digest = digests.get(name).cloned();
-        let held = match &digest {
-            Some(d) => held_copy([dir.join(name), cores_dir.join(name)], d.clone()).await,
-            None => None,
+        let listed = digests.get(name).cloned();
+        let search = match &listed {
+            Some((d, size)) => held_copy([dir.join(name), cores_dir.join(name)], d.clone(), *size).await,
+            None => Search::default(),
         };
-        let mut cached = false;
-        let data = match held {
-            Some((path, data)) => {
+        let mut digest = listed.map(|(d, _)| d);
+        let (data, from) = match search.held {
+            Some((data, from)) => {
                 tracing::info!("{name}: unchanged, not downloaded");
-                cached = path == dir.join(name);
                 digest = None;
-                data
+                (data, Some(from))
             }
             None => {
                 let body = async { big.get(&url).send().await?.error_for_status()?.bytes().await };
-                Vec::from(body.await.map_err(request_failed)?)
+                (Vec::from(body.await.map_err(request_failed)?), None)
             }
         };
         let data = tokio::task::spawn_blocking(move || check_file(name, &url, &data, digest.as_deref()).map(|()| data))
             .await
             .expect("routing data check")?;
-        checked.push((name, data, cached));
+        checked.push((name, data, from, search.other));
     }
     std::fs::create_dir_all(&dir)?;
-    for (name, data, cached) in checked {
-        let to = dir.join(name);
-        // A cached file that matched stays the file it is, with the links to it. Not when
-        // it is itself a link (earlier versions' copies, see `share_cached_copies`): its
-        // bytes would change with whatever it leads to. Looked for again: the cache may
-        // have been removed while the other file downloaded.
-        if !(cached && std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_file())) {
-            write_atomic(&to, &data)?;
-        }
+    for (name, data, from, other) in checked {
+        cache_file(&cores_dir.join(name), &dir.join(name), &data, from.as_ref(), &other)?;
     }
     let m = Marker { source: source.id(), verified: api.is_some(), updated_at: now() };
     write_atomic(&dir.join(MARKER), &serde_json::to_vec_pretty(&m).expect("json"))?;
@@ -457,7 +541,6 @@ pub fn seed_mihomo_home(cores_dir: &Path, home: &Path) {
     for (src, dst) in [("geoip.dat", "GeoIP.dat"), ("geosite.dat", "GeoSite.dat")] {
         let from = cores_dir.join(src);
         let to = home.join(dst);
-        let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
         match stamp(&from) {
             Some(f) if stamp(&to) != Some(f) || !same_file(&from, &to) => {
                 let _ = place(&from, &to);
@@ -586,7 +669,7 @@ mod tests {
                 .zip([geoip, geosite])
                 .map(|(name, category)| {
                     self.set(&format!("/{name}"), data(category));
-                    serde_json::json!({ "name": name, "digest": format!("sha256:{}", fetch::sha256_hex(&data(category))) })
+                    serde_json::json!({ "name": name, "size": data(category).len(), "digest": format!("sha256:{}", fetch::sha256_hex(&data(category))) })
                 })
                 .collect();
             self.set("/release", serde_json::json!({ "assets": assets }).to_string());
@@ -725,6 +808,166 @@ mod tests {
         site.update(cores).await.unwrap();
         assert_eq!(site.asked(), ["/release"]);
         assert_holds(cores, "private", "ads");
+    }
+
+    /// Write `bytes` at `at`, with a modification time `age` seconds before a fixed one.
+    fn put(at: &Path, bytes: &[u8], age: u64) {
+        std::fs::write(at, bytes).unwrap();
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 - age);
+        std::fs::File::options().write(true).open(at).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn a_list_is_not_read_needlessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("cache.dat"), dir.path().join("used.dat"));
+        let wanted = data("ads");
+        let look = |size: Option<u64>| {
+            let mut reads = 0;
+            let found = find_copy([a.clone(), b.clone()], &fetch::sha256_hex(&wanted), size, |p| {
+                reads += 1;
+                std::fs::read(p)
+            });
+            (found.held.map(|(data, _)| data), reads)
+        };
+        let listed = Some(wanted.len() as u64);
+        let one_file = |bytes: &[u8]| {
+            let _ = std::fs::remove_file(&b);
+            put(&a, bytes, 60);
+            std::fs::hard_link(&a, &b).unwrap();
+        };
+        let two_files = |bytes: &[u8]| {
+            let _ = std::fs::remove_file(&b);
+            put(&a, bytes, 60);
+            put(&b, bytes, 60);
+        };
+        // Two files with one stamp pass for one only where it can't be told.
+        let alike = if cfg!(unix) { 2 } else { 1 };
+
+        // Another list upstream, of another length: neither copy can be it.
+        one_file(&data("private"));
+        assert_eq!(look(listed), (None, 0));
+        // No size listed: one file under two names is read once.
+        assert_eq!(look(None), (None, 1));
+        two_files(&data("private"));
+        assert_eq!(look(None), (None, alike));
+        // Of the same length.
+        one_file(&data("old"));
+        assert_eq!(look(listed), (None, 1));
+        two_files(&data("old"));
+        assert_eq!(look(listed), (None, alike));
+        // A damaged copy beside a good one, whether or not the length gives it away.
+        put(&b, &wanted, 30);
+        for damaged in [&b"xx"[..], &data("bad")] {
+            put(&a, damaged, 60);
+            let reads = if damaged.len() == wanted.len() { 2 } else { 1 };
+            assert_eq!(look(listed), (Some(wanted.clone()), reads));
+            assert_eq!(look(None), (Some(wanted.clone()), 2));
+        }
+        // The same with one stamp for both.
+        put(&a, &data("bad"), 30);
+        assert_eq!(look(listed), if cfg!(unix) { (Some(wanted.clone()), 2) } else { (None, 1) });
+        // A good first copy: the second is not looked into.
+        put(&a, &wanted, 30);
+        assert_eq!(look(listed), (Some(wanted.clone()), 1));
+    }
+
+    /// Having the size and time of a file that checked out says nothing of a cached file's
+    /// bytes: kept unread, damaged ones would be installed over the good ones.
+    #[test]
+    fn an_unchecked_cached_file_does_not_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (to, used) = (dir.path().join("cache.dat"), dir.path().join("used.dat"));
+        let wanted = data("ads");
+        put(&used, &wanted, 60);
+        let before = stamp(&used);
+        let kept = || {
+            assert_eq!(std::fs::read(&to).unwrap(), wanted);
+            assert_eq!(stamp(&to), before, "with the time of the file in use");
+        };
+
+        // The cached copy can't be read, so the bytes come from the one in use.
+        put(&to, &data("bad"), 60);
+        let search = find_copy([to.clone(), used.clone()], &fetch::sha256_hex(&wanted), Some(wanted.len() as u64), |p| if p == to { Err(std::io::Error::other("unreadable")) } else { std::fs::read(p) });
+        let (found, from) = search.held.expect("the copy in use");
+        cache_file(&used, &to, &found, Some(&from), &search.other).unwrap();
+        kept();
+
+        // Downloaded whole, without a digest: the file in use turns out to have the bytes.
+        put(&to, &data("bad"), 60);
+        cache_file(&used, &to, &wanted, None, &[]).unwrap();
+        kept();
+    }
+
+    #[tokio::test]
+    async fn the_listed_size_is_gone_by() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = Site::start().await;
+        site.publish("private", "ads");
+        site.update(dir.path()).await.unwrap();
+        site.asked();
+        // The digest of the copy held, with a size it doesn't have: not even read.
+        let asset = |name: &str, category: &str, size: usize| serde_json::json!({ "name": name, "size": size, "digest": format!("sha256:{}", fetch::sha256_hex(&data(category))) });
+        site.set("/release", serde_json::json!({ "assets": [asset("geoip.dat", "private", 999), asset("geosite.dat", "ads", data("ads").len())] }).to_string());
+        put(&dir.path().join("geoip.dat"), &data("private"), 60);
+        let before = installed(dir.path());
+        site.update(dir.path()).await.unwrap();
+        assert_eq!(site.asked(), ["/release", "/geoip.dat"]);
+        // Not looked at before the download, so looked at after it: the same bytes.
+        assert_eq!(installed(dir.path()), before);
+    }
+
+    /// A running connection is reloaded when a file in use gets another size or
+    /// modification time: an update that brings the same bytes must leave both.
+    #[tokio::test]
+    async fn the_same_bytes_stay_the_same_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cores = dir.path();
+        let cache = cache_dir(cores, &GeoSource::Runetfreedom);
+        let site = Site::start().await;
+        site.publish("private", "ads");
+        site.update(cores).await.unwrap();
+        let age = |dir: &Path, secs: u64| {
+            for f in FILES {
+                let t = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+                std::fs::File::options().write(true).open(dir.join(f)).unwrap().set_modified(t).unwrap();
+            }
+        };
+        age(cores, 3600);
+        let before = installed(cores);
+
+        // Held only where it is in use.
+        std::fs::remove_dir_all(&cache).unwrap();
+        site.update(cores).await.unwrap();
+        assert_eq!(installed(cores), before, "held only in use");
+        // A cached copy of its own, written at another time.
+        for f in FILES {
+            write_atomic(&cache.join(f), &std::fs::read(cores.join(f)).unwrap()).unwrap();
+        }
+        age(&cache, 60);
+        site.update(cores).await.unwrap();
+        assert_eq!(installed(cores), before, "a separate cached copy");
+        site.asked();
+
+        // A source without digests, downloaded whole: with the cache or without.
+        let (geoip, geosite) = site.urls();
+        let source = GeoSource::Custom { geoip, geosite };
+        for _ in 0..2 {
+            update(cores, &source, None).await.unwrap();
+            assert_eq!(site.asked(), ["/geoip.dat", "/geosite.dat"]);
+            assert_eq!(installed(cores), before, "downloaded whole");
+        }
+        std::fs::remove_dir_all(cache_dir(cores, &source)).unwrap();
+        update(cores, &source, None).await.unwrap();
+        assert_eq!(installed(cores), before, "downloaded whole, without a cache");
+
+        // Other bytes of the same length are another file.
+        site.set("/geosite.dat", data("new"));
+        update(cores, &source, None).await.unwrap();
+        let after = installed(cores);
+        assert_eq!(after[0], before[0]);
+        assert_ne!(after[1], before[1]);
+        assert_eq!(std::fs::read(cores.join("geosite.dat")).unwrap(), data("new"));
     }
 
     #[tokio::test]

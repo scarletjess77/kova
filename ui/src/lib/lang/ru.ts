@@ -421,6 +421,7 @@ export const ru: Dict = {
   'Routing data downloaded and checked': 'Геобазы загружены и проверены',
   'Routing data updated and verified': 'Геобазы обновлены и проверены',
   'Routing data updated': 'Геобазы обновлены',
+  'Routing data is already up to date': 'Геобазы уже актуальны',
   'Use a port between 1024 and 65534': 'Укажите порт от 1024 до 65534',
   'Port saved': 'Порт сохранён',
   'Saved': 'Сохранено',

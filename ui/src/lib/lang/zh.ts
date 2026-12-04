@@ -374,6 +374,7 @@ export const zh: Dict = {
   'Routing data downloaded and checked': '路由数据已下载并检查',
   'Routing data updated and verified': '路由数据已更新并验证',
   'Routing data updated': '路由数据已更新',
+  'Routing data is already up to date': '路由数据已是最新版本',
   'Use a port between 1024 and 65534': '请使用 1024 到 65534 之间的端口',
   'Port saved': '端口已保存',
   'Saved': '已保存',

@@ -375,6 +375,7 @@ export const fa: Dict = {
   'Routing data downloaded and checked': 'داده‌های مسیریابی دانلود و بررسی شد',
   'Routing data updated and verified': 'داده‌های مسیریابی به‌روز و تأیید شد',
   'Routing data updated': 'داده‌های مسیریابی به‌روز شد',
+  'Routing data is already up to date': 'داده‌های مسیریابی از قبل به‌روز است',
   'Use a port between 1024 and 65534': 'پورتی بین 1024 و 65534 انتخاب کنید',
   'Port saved': 'پورت ذخیره شد',
   'Saved': 'ذخیره شد',

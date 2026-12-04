@@ -290,7 +290,7 @@
   }
   async function updateGeo() {
     geoBusy = true;
-    await app.run(() => api.updateGeodata(), (m) => (m.verified ? t('Routing data updated and verified') : t('Routing data updated')));
+    await app.run(() => api.updateGeodata(), (m) => (!m.changed ? t('Routing data is already up to date') : m.verified ? t('Routing data updated and verified') : t('Routing data updated')));
     geoBusy = false;
     await loadGeo();
   }
