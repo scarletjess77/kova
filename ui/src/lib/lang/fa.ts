@@ -528,6 +528,7 @@ export const fa: Dict = {
   'Choose at least one app': 'دست‌کم یک برنامه انتخاب کنید',
   'Save and reconnect': 'ذخیره و اتصال دوباره',
   'Save': 'ذخیره',
+  'Mihomo is still getting ready: sites may not open for a little while': 'Mihomo هنوز آماده نیست: سایت‌ها ممکن است تا مدتی باز نشوند',
   'Connected without the routing data, which couldn’t be downloaded directly; getting it through the server': 'بدون داده‌های مسیریابی متصل شد، چون مستقیم دانلود نشد؛ در حال دریافت از طریق سرور',
   'Routing data downloaded through the server; every rule works now': 'داده‌های مسیریابی از طریق سرور دانلود شد؛ اکنون همهٔ قوانین کار می‌کنند',
   'Nothing was changed. {problem}': 'چیزی تغییر نکرد. {problem}',

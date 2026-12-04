@@ -527,6 +527,7 @@ export const zh: Dict = {
   'Choose at least one app': '请至少选择一个应用',
   'Save and reconnect': '保存并重新连接',
   'Save': '保存',
+  'Mihomo is still getting ready: sites may not open for a little while': 'Mihomo 仍在准备中：网站可能暂时打不开',
   'Connected without the routing data, which couldn’t be downloaded directly; getting it through the server': '路由数据无法直接下载，已在没有它的情况下连接；正在通过服务器获取',
   'Routing data downloaded through the server; every rule works now': '路由数据已通过服务器下载；现在所有规则都生效了',
   'Nothing was changed. {problem}': '未做任何更改。{problem}',

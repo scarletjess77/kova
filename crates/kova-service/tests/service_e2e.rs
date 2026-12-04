@@ -7,12 +7,14 @@
 #![cfg(windows)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
-use kova_core::options::{GeoSource, PROXY, Rule, RuleKind};
+use kova_core::options::{GeoSource, Mode, PROXY, Rule, RuleKind};
 use kova_engine::Engine;
 use kova_engine::service::{Request, call};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 fn test_cores() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-cores")
@@ -67,6 +69,14 @@ async fn assert_served(engine: &Engine, client: &reqwest::Client, target: u16, w
     panic!("{what}: status {status:?}, body {body:?}\nengine: {:?}\nMihomo in the service logged:\n{log}", engine.status());
 }
 
+/// End the Mihomo this test's in-process service started, and no other: the machine may
+/// be running Kova for real.
+fn kill_service_core() {
+    let filter = format!("Name='mihomo.exe' AND ParentProcessId={}", std::process::id());
+    let script = format!("Get-CimInstance Win32_Process -Filter \"{filter}\" | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}");
+    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).output();
+}
+
 async fn target_server() -> u16 {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = l.local_addr().unwrap().port();
@@ -82,6 +92,63 @@ async fn target_server() -> u16 {
         }
     });
     port
+}
+
+/// The server of a rule list that takes `delay` over every answer.
+async fn list_server(delay: Duration) -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let _ = s.read(&mut [0; 4096]).await;
+                tokio::time::sleep(delay).await;
+                let body = "payload:\n  - '+.kova-e2e.invalid'\n";
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// Passes the app's requests on to the service on the pipe `to`, from the pipe `name`.
+/// While what it returns is set, a Status gets no answer: Kova has lost contact with a
+/// service whose Mihomo runs on.
+fn relay(name: String, to: String) -> Arc<AtomicBool> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let deaf = Arc::new(AtomicBool::new(false));
+    let unanswered = deaf.clone();
+    let mut next = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+    tokio::spawn(async move {
+        loop {
+            next.connect().await.unwrap();
+            let app = std::mem::replace(&mut next, ServerOptions::new().create(&name).unwrap());
+            let (to, unanswered) = (to.clone(), unanswered.clone());
+            tokio::spawn(async move {
+                let mut app = BufReader::new(app);
+                let mut request = String::new();
+                app.read_line(&mut request).await.ok()?;
+                if request.contains(r#""op":"status""#) && unanswered.load(SeqCst) {
+                    return None;
+                }
+                let service = loop {
+                    match kova_engine::service::open_pipe(&to) {
+                        Ok(open) => break open,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                };
+                let mut service = BufReader::new(service);
+                service.write_all(request.as_bytes()).await.ok()?;
+                let mut answer = String::new();
+                service.read_line(&mut answer).await.ok()?;
+                app.write_all(answer.as_bytes()).await.ok()?;
+                // Until the app has read it and hung up.
+                let _ = tokio::time::timeout(Duration::from_secs(5), app.read_line(&mut String::new())).await;
+                Some(())
+            });
+        }
+    });
+    deaf
 }
 
 /// A server that answers every request with `body`, as a provider's address does.
@@ -116,13 +183,16 @@ async fn engine_runs_mihomo_through_the_service() {
     }
     std::fs::write(svc_cores.join("geodata.json"), r#"{"source":"default","verified":true,"updated_at":0}"#).unwrap();
     let pipe = format!(r"\\.\pipe\kova-test-{}", std::process::id());
+    // The app talks to the service by way of the test, which can then lose its answers.
+    let front = format!("{pipe}-front");
     // SAFETY: set before any other thread reads the environment.
     unsafe {
-        std::env::set_var("KOVA_SERVICE_PIPE", &pipe);
+        std::env::set_var("KOVA_SERVICE_PIPE", &front);
         std::env::set_var("KOVA_FORCE_SERVICE", "1");
     }
     // A release build ignores the variable and would drive the installed service.
-    assert_eq!(kova_engine::service::pipe_name(), pipe, "run these tests as a debug build");
+    assert_eq!(kova_engine::service::pipe_name(), front, "run these tests as a debug build");
+    let deaf = relay(front, pipe.clone());
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(kova_service::serve(pipe.clone(), home.path().to_path_buf(), async {
         let _ = stop_rx.await;
@@ -224,13 +294,90 @@ async fn engine_runs_mihomo_through_the_service() {
     assert!(names.iter().any(|n| n == "Prov WS"), "the provider's server is missing in the service's Mihomo; it lists {names:?}");
     assert_served(&engine, &client, target, "no connection through the provider's server").await;
 
-    // A crash inside the service is noticed by the app. Only the Mihomo this test's
-    // in-process service started is stopped: the machine may be running Kova for real.
-    {
-        let filter = format!("Name='mihomo.exe' AND ParentProcessId={}", std::process::id());
-        let script = format!("Get-CimInstance Win32_Process -Filter \"{filter}\" | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}");
-        let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).output();
-    }
+    // Mihomo loads a rule list before it carries traffic: the connect through the service
+    // waits for that too.
+    let with_list = |list: u16| {
+        format!(
+            "{}rule-providers:\n  late: {{type: http, behavior: domain, url: 'http://127.0.0.1:{list}/list', interval: 0}}\n",
+            with_provider.replace("  - MATCH,Sel\n", "  - RULE-SET,late,REJECT\n  - MATCH,Sel\n")
+        )
+    };
+    let delay = Duration::from_secs(4);
+    let p = engine.add_profile(&with_list(list_server(delay).await), Some("Late".into())).await.unwrap();
+    let began = std::time::Instant::now();
+    engine.set_active_profile(&p.id).await.unwrap_or_else(|e| panic!("the profile with a rule list did not start: {e} / {:?}", engine.status()));
+    assert_served(&engine, &client, target, "connected before the rule list was loaded").await;
+    assert!(began.elapsed() >= delay, "{:?}", began.elapsed());
+    assert_eq!(engine.status().warning, None);
+
+    let until = async |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}: {:?}", engine.status());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let port = s.core.mixed_port;
+    // Switch to the profile `id`, which starts the core over.
+    let switch = |id: String| {
+        let engine = engine.clone();
+        tokio::spawn(async move { engine.set_active_profile(&id).await })
+    };
+    // Until the new connect waits for its Mihomo, whose proxy port is open.
+    let waiting = async || {
+        until("no restart", &|| engine.status().busy && !engine.status().running).await;
+        until("the new core did not open the proxy port", &|| std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).is_ok()).await;
+    };
+
+    // Kova can lose contact with the service while its Mihomo runs on. That ends no wait,
+    // and leaves out nothing a connect does: Global mode would stay on DIRECT. (A group of
+    // a name of its own, which no choice Mihomo remembers can name.)
+    let mut global = engine.settings();
+    global.core.mode = Mode::Global;
+    engine.update_settings(global).await.unwrap();
+    let unheard = with_list(list_server(delay).await).replace("name: Sel,", "name: Unheard,").replace("MATCH,Sel", "MATCH,Unheard");
+    let p = engine.add_profile(&unheard, Some("Unheard".into())).await.unwrap();
+    let restarting = switch(p.id);
+    waiting().await;
+    deaf.store(true, SeqCst);
+    let began = std::time::Instant::now();
+    restarting.await.unwrap().unwrap_or_else(|e| panic!("lost contact failed the connect: {e}"));
+    let waited = began.elapsed();
+    deaf.store(false, SeqCst);
+    assert!(engine.status().running, "{:?}", engine.status());
+    let chosen = engine.proxies().await.unwrap().groups.into_iter().find(|g| g.name == "GLOBAL").unwrap().now;
+    assert_eq!(chosen, "Unheard", "Global mode was left alone, after a wait of {waited:?}");
+    assert!(waited >= Duration::from_secs(2), "lost contact ended the wait: {waited:?}");
+    assert_served(&engine, &client, target, "after contact was lost").await;
+    // The watchdog finds it running again.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(engine.status().running, "{:?}", engine.status());
+    let mut by_rules = engine.settings();
+    by_rules.core.mode = Mode::Rule;
+    engine.update_settings(by_rules).await.unwrap();
+
+    // A core that ends in the service while a connect waits for it is a dropped
+    // connection too: the restart does not fail, and the kill switch brings it back.
+    let mut held = engine.settings();
+    held.kill_switch = true;
+    engine.update_settings(held).await.unwrap();
+    engine.set_ready_wait(Duration::from_secs(60));
+    let p = engine.add_profile(&with_list(list_server(Duration::from_secs(600)).await), Some("Never".into())).await.unwrap();
+    let restarting = switch(p.id);
+    waiting().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(engine.status().busy && !engine.status().running, "{:?}", engine.status());
+    kill_service_core();
+    restarting.await.unwrap().unwrap_or_else(|e| panic!("the restart failed, which leaves nothing for the kill switch to hold: {e}"));
+    until("the drop went unnoticed", &|| !engine.status().running).await;
+    engine.set_ready_wait(Duration::from_secs(2));
+    until("the kill switch did not bring it back", &|| engine.status().running).await;
+    let mut released = engine.settings();
+    released.kill_switch = false;
+    engine.update_settings(released).await.unwrap();
+
+    // A crash inside the service is noticed by the app.
+    kill_service_core();
     let mut noticed = false;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(250)).await;

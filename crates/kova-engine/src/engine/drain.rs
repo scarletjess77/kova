@@ -297,7 +297,7 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -467,12 +467,12 @@ mod tests {
     }
 
     /// Make `e` hold a connection whose controller is `api`.
-    async fn connected(e: &Engine, api: Option<Mihomo>, front_kind: CoreKind, seconds: u32) {
+    pub(in crate::engine) async fn connected(e: &Engine, api: Option<Mihomo>, front_kind: CoreKind, seconds: u32) {
         let dir = e.paths.runtime_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let front = Front::Local(program(&dir, seconds));
         let live = Some(Box::new(live(e, &dir)));
-        *e.run.lock().await = Some(Running { id: next_run_id(), front, front_kind, sidecar: None, shoes: None, tasks: Vec::new(), api, nodes: Vec::new(), clash: None, live, metrics_port: 0, main_group: "PROXY".into(), tun_active: false, warning: None });
+        *e.run.lock().await = Some(Running { id: next_run_id(), front, front_kind, sidecar: None, shoes: None, tasks: Vec::new(), api, nodes: Vec::new(), clash: None, live, metrics_port: 0, main_group: "PROXY".into(), tun_active: false, warning: None, _probe: None, ended: false, unheard: false });
         e.set_status(|s| {
             s.running = true;
             s.core = Some(front_kind);

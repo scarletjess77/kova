@@ -577,6 +577,7 @@ export const ru: Dict = {
   'Choose at least one app': 'Выберите хотя бы одно приложение',
   'Save and reconnect': 'Сохранить и переподключить',
   'Save': 'Сохранить',
+  'Mihomo is still getting ready: sites may not open for a little while': 'Mihomo ещё не готов: сайты могут некоторое время не открываться',
   'Connected without the routing data, which couldn’t be downloaded directly; getting it through the server': 'Подключено без данных маршрутизации: напрямую их скачать не удалось, загружаем через сервер',
   'Routing data downloaded through the server; every rule works now': 'Данные маршрутизации загружены через сервер; теперь работают все правила',
   'Nothing was changed. {problem}': 'Ничего не изменено. {problem}',

@@ -450,6 +450,9 @@ pub struct RuntimeOptions {
     /// checks off, for Xray to pin: Xray no longer accepts "allowInsecure". Set per run.
     #[serde(skip)]
     pub cert_pins: std::collections::HashMap<String, String>,
+    /// Where this run's Mihomo can be asked whether it carries traffic. Set per run.
+    #[serde(skip)]
+    pub ready_tunnel: Option<ReadyTunnel>,
     /// Address that latency tests and the automatic groups check through each server.
     /// Empty: [`TEST_URL`].
     pub test_url: String,
@@ -467,6 +470,17 @@ pub struct RuntimeOptions {
 
 /// User name on the local ports only Kova uses; see [`RuntimeOptions::local_password`].
 pub const LOCAL_USER: &str = "kova";
+
+/// A tunnel in Mihomo's config from one port of this computer to another, which Kova
+/// holds. What is sent into it arrives there once Mihomo carries traffic, in every mode
+/// and whatever the profile's rules say: before that Mihomo closes what comes in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyTunnel {
+    /// Where Mihomo listens.
+    pub port: u16,
+    /// Where it sends what comes in.
+    pub target: u16,
+}
 
 /// Per-run parts of smart routing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,6 +528,7 @@ impl Default for RuntimeOptions {
             anti_dpi_port: None,
             xray_legacy_masks: false,
             cert_pins: Default::default(),
+            ready_tunnel: None,
             test_url: String::new(),
             hidden_countries: Vec::new(),
             hidden_protocols: Vec::new(),

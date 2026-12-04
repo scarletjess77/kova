@@ -20,10 +20,12 @@ use tokio::task::JoinHandle;
 use crate::cores::{self, CoreStatus};
 use crate::mihomo_api::{ConnectionsSnapshot, Mihomo, ProxyGroup, ProxyInfo, ProxySnapshot, Rerouted};
 use crate::process::{CoreProcess, LineSink, check_config};
+use crate::service::CoreState;
 use crate::store::{Paths, Profile, ProfileIndex, Settings, Source, now};
 use crate::{Error, Result, fetch, sysproxy};
 
 mod drain;
+mod ready;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -125,10 +127,10 @@ enum Front {
 }
 
 impl Front {
-    async fn exited(&mut self) -> Option<String> {
+    async fn state(&mut self) -> CoreState {
         match self {
-            Front::Local(p) => p.exited(),
-            Front::Service(s) => s.exited().await,
+            Front::Local(p) => p.exited().map_or(CoreState::Running, CoreState::Stopped),
+            Front::Service(s) => s.state().await,
         }
     }
 
@@ -350,6 +352,15 @@ struct Running {
     main_group: String,
     tun_active: bool,
     warning: Option<String>,
+    /// Kova's end of the tunnel the connect looked through (see [`ready`]), kept while
+    /// the core runs.
+    _probe: Option<Arc<ready::Probe>>,
+    /// The core ended while the connect waited for it to carry traffic: the connection
+    /// is a dropped one before it is reported, which the watchdog is about to see.
+    ended: bool,
+    /// The service gave no word of its core when that wait was over: it may run, or the
+    /// watchdog may be about to take the connection down as dropped.
+    unheard: bool,
 }
 
 impl Running {
@@ -435,6 +446,8 @@ pub struct Engine {
     /// A launch asked the Kova service to start Mihomo; set before the request goes out,
     /// so a cancelled start knows to undo it.
     service_started: std::sync::atomic::AtomicBool,
+    /// How many milliseconds a connect waits for Mihomo to carry traffic (see [`ready`]).
+    ready_wait_ms: std::sync::atomic::AtomicU64,
     events: broadcast::Sender<Event>,
     me: Weak<Engine>,
 }
@@ -845,6 +858,7 @@ impl Engine {
             stops: watch::channel(0).0,
             kept_down: Default::default(),
             service_started: Default::default(),
+            ready_wait_ms: std::sync::atomic::AtomicU64::new(ready::WAIT.as_millis() as u64),
             events,
             me: me.clone(),
         }))
@@ -2192,10 +2206,12 @@ impl Engine {
                 if !strict {
                     self.tun_losses.store(0, std::sync::atomic::Ordering::SeqCst);
                 }
+                let (ended, unheard) = (r.ended, r.unheard);
                 let kind = r.front_kind;
                 let run_id = r.id;
                 let sidecar = r.sidecar.is_some();
-                let api = r.api.clone();
+                // Nothing to ask a core that is gone, and asking can take a while.
+                let api = r.api.clone().filter(|_| !ended);
                 let main_group = r.main_group.clone();
                 // TUN can fail after launch decided to use it (another VPN holds the
                 // adapter address, a driver problem); Mihomo then keeps running without it.
@@ -2219,6 +2235,15 @@ impl Engine {
                 self.strict_run.store(if strict { run_id } else { 0 }, std::sync::atomic::Ordering::SeqCst);
                 // TUN may have failed since it was looked at above.
                 self.check_strict_tun();
+                // The kill switch holds the system proxy only if that is set when the
+                // watchdog takes a core that has ended down, or may have, so it is set
+                // before the watchdog can have the lock.
+                if (ended || unheard)
+                    && self.stop_epoch() == epoch
+                    && let Err(e) = self.apply_system_proxy()
+                {
+                    self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("could not set the system proxy: {e}") });
+                }
                 drop(run);
                 // A disconnect from here on has taken the connection down (or will): leave
                 // it alone, and don't set the system proxy for it.
@@ -2684,6 +2709,9 @@ impl Engine {
                 main_group: PROXY.into(),
                 tun_active: false,
                 warning,
+                _probe: None,
+                ended: false,
+                unheard: false,
             };
             if !quiet {
                 r.tasks.push(self.spawn_xray_metrics(opts.xray_metrics_port));
@@ -2855,6 +2883,16 @@ impl Engine {
             let password = opts.local_password.clone();
             opts.smart = Some(SmartRuntime { lists_url, direct_port: free_port()?, proxy_port: free_port()?, password, scope });
         }
+        // To tell when Mihomo carries traffic. A latency test sends none through it. Its
+        // port is none of those chosen above, which nothing listens on yet.
+        let chosen: Vec<u16> = [opts.mixed_port, opts.controller_port, opts.xray_metrics_port]
+            .into_iter()
+            .chain(bridges.values().copied())
+            .chain(opts.anti_dpi_port)
+            .chain(opts.smart.iter().flat_map(|s| [s.direct_port, s.proxy_port]))
+            .collect();
+        let probe = if quiet { None } else { ready::Probe::new(&chosen).await.map(Arc::new) };
+        opts.ready_tunnel = probe.as_ref().map(|p| p.tunnel());
         let home = run_dir.join("mihomo");
         std::fs::create_dir_all(&home)?;
         self.seed_geodata(&home);
@@ -2932,26 +2970,64 @@ impl Engine {
         };
         let api = Mihomo::new(opts.controller_port, &opts.secret);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(if via_service { 60 } else { 30 });
+        // Set once the controller answers and the proxy port is open.
+        let mut waiting: Option<ready::Wait> = None;
+        let mut late = false;
+        let (mut ended, mut unheard) = (false, false);
         loop {
-            if let Some(msg) = front.exited().await {
-                if let Some(p) = &log_poller {
-                    p.abort();
+            match front.state().await {
+                CoreState::Running => unheard = false,
+                // One that had begun to serve is a connection that dropped, not a connect
+                // that failed: the connect is finished, and the watchdog takes it down as
+                // dropped, which the kill switch holds.
+                CoreState::Stopped(_) if waiting.is_some() => {
+                    ended = true;
+                    break;
                 }
-                if via_service {
-                    crate::service::stop_remote().await;
+                // No word from the service says nothing about its core: the wait goes on.
+                CoreState::NoAnswer(_) if waiting.is_some() => unheard = true,
+                CoreState::Stopped(msg) | CoreState::NoAnswer(msg) => {
+                    if let Some(p) = &log_poller {
+                        p.abort();
+                    }
+                    if via_service {
+                        crate::service::stop_remote().await;
+                    }
+                    if let Some(s) = sidecar {
+                        s.stop().await;
+                    }
+                    return Err(Error::Core(msg));
                 }
-                if let Some(s) = sidecar {
-                    s.stop().await;
-                }
-                return Err(Error::Core(msg));
             }
             // The controller answers before the proxy port is open, and Mihomo runs on
             // when it can't open that one (taken since it was looked at). The tester's
             // is not used.
-            if api.version().await.is_ok() && (quiet || accepts(opts.mixed_port).await) {
-                break;
+            if waiting.is_none() && api.version().await.is_ok() && (quiet || accepts(opts.mixed_port).await) {
+                waiting = Some(ready::Wait::new(self.ready_wait()));
             }
-            if tokio::time::Instant::now() > deadline {
+            // Open, but until it has its providers Mihomo closes what comes in. From
+            // here on the connect does not fail for taking long.
+            if let Some(wait) = &mut waiting {
+                let Some(probe) = &probe else { break };
+                match wait.look(probe).await {
+                    Some(ready::Waited::Carries) => break,
+                    Some(without) => {
+                        // It may have ended during that last look.
+                        let state = front.state().await;
+                        ended = matches!(state, CoreState::Stopped(_));
+                        unheard = matches!(state, CoreState::NoAnswer(_));
+                        if !ended {
+                            if without == ready::Waited::TooLong {
+                                late = true;
+                            } else {
+                                self.emit(Event::Log { source: "kova".into(), level: "info".into(), message: "Mihomo did not open the port Kova checks it through; going on without that check".into() });
+                            }
+                        }
+                        break;
+                    }
+                    None => {}
+                }
+            } else if tokio::time::Instant::now() > deadline {
                 let msg = front.last_error();
                 front.stop().await;
                 if let Some(p) = &log_poller {
@@ -2965,6 +3041,9 @@ impl Engine {
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         poller_guard.0 = None;
+        if late {
+            self.warn_not_ready(&mut warning);
+        }
         let mut r = Running {
             id: next_run_id(),
             front,
@@ -2980,6 +3059,9 @@ impl Engine {
             main_group,
             tun_active: opts.tun.enabled,
             warning,
+            _probe: probe.clone(),
+            ended,
+            unheard,
         };
         r.tasks.extend(log_poller);
         if !quiet {
@@ -2992,6 +3074,9 @@ impl Engine {
             }
             r.tasks.push(self.spawn_mihomo_streams(api));
             r.tasks.push(self.spawn_watchdog());
+            if let Some(probe) = probe.filter(|_| late) {
+                r.tasks.push(self.watch_not_ready(r.id, probe));
+            }
         }
         Ok((r, plan))
     }
@@ -4457,7 +4542,7 @@ mod update_tests {
             #[cfg(not(windows))]
             let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
             let core = CoreProcess::spawn("mihomo", &bin, args, &e.paths.runtime_dir(), &[], Arc::new(|_, _| {}))?;
-            let run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None };
+            let run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, _probe: None, ended: false, unheard: false };
             Ok((run, kova_core::compat::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }))
         };
         e.start_with(e.stop_epoch(), |_| launch).await
@@ -4585,7 +4670,7 @@ mod update_tests {
         let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
         let core = CoreProcess::spawn("mihomo", &bin, args, &dir, &[], Arc::new(|_, _| {})).unwrap();
         let id = next_run_id();
-        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None });
+        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, _probe: None, ended: false, unheard: false });
         id
     }
 

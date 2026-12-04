@@ -92,6 +92,7 @@ const RULES: Rule[] = [
   [/^That combination is taken by another program or by the system/, () => t('That combination is taken by another program or by the system. Choose another one')],
   [/^Could not download the update\. Connect Kova and try again$/, () => t('Could not download the update. Connect Kova and try again')],
   [/^Allow Kova to install apps, then press Download update again$/, () => t('Allow Kova to install apps, then press Download update again')],
+  [/^Mihomo is still getting ready/, () => t('Mihomo is still getting ready: sites may not open for a little while')],
   [/^Connected without the routing data/, () => t('Connected without the routing data, which couldn’t be downloaded directly; getting it through the server')],
   [/^Routing data downloaded through the server/, () => t('Routing data downloaded through the server; every rule works now')],
   [/^Anti-DPI needs the Xray core/, () => t('Anti-DPI needs the Xray core. Install it in Settings, Cores')],

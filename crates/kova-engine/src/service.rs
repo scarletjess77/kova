@@ -378,6 +378,16 @@ pub async fn hello() -> Option<Response> {
     call(&Request::Hello, Duration::from_secs(2)).await.ok()
 }
 
+/// How a core is, as far as can be told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreState {
+    Running,
+    /// It has ended, and why.
+    Stopped(String),
+    /// No word from the service, which says nothing about its Mihomo: it may run on.
+    NoAnswer(String),
+}
+
 /// A Mihomo instance running inside the service.
 #[derive(Clone)]
 pub struct RemoteCore {
@@ -389,21 +399,29 @@ impl RemoteCore {
         Self { tail }
     }
 
-    /// `Some(message)` if the core is no longer running. A single failed request is not
-    /// taken as a crash: the pipe can be briefly busy.
-    pub async fn exited(&self) -> Option<String> {
+    /// What the service says of the core. A single failed request is not taken as no
+    /// answer: the pipe can be briefly busy.
+    pub async fn state(&self) -> CoreState {
         let mut last = String::new();
         for attempt in 0..3 {
             match call(&Request::Status, Duration::from_secs(5)).await {
-                Ok(r) if r.running => return None,
-                Ok(r) => return Some(r.exit.unwrap_or_else(|| "Mihomo stopped in the Kova service".into())),
+                Ok(r) if r.running => return CoreState::Running,
+                Ok(r) => return CoreState::Stopped(r.exit.unwrap_or_else(|| "Mihomo stopped in the Kova service".into())),
                 Err(e) => last = e.to_string(),
             }
             if attempt < 2 {
                 tokio::time::sleep(Duration::from_millis(400)).await;
             }
         }
-        Some(format!("lost contact with the Kova service: {last}"))
+        CoreState::NoAnswer(format!("lost contact with the Kova service: {last}"))
+    }
+
+    /// `Some(message)` if the core is no longer running, or the service no longer says.
+    pub async fn exited(&self) -> Option<String> {
+        match self.state().await {
+            CoreState::Running => None,
+            CoreState::Stopped(why) | CoreState::NoAnswer(why) => Some(why),
+        }
     }
 
     pub fn last_error(&self) -> String {

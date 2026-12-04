@@ -200,6 +200,34 @@ fn apply_smart(doc: &mut Mapping, opts: &RuntimeOptions, main: &str) -> Vec<Stri
     ]
 }
 
+/// The name of [`ReadyTunnel`]'s listener, unless the profile has one of that name.
+const READY_LISTENER: &str = "kova-ready";
+
+/// The listener of [`RuntimeOptions::ready_tunnel`]. One of Mihomo's `listeners`, not of
+/// its `tunnels`: those are opened after the proxy port, so with this a port that is
+/// still closed once the proxy port is open will not open at all.
+fn apply_ready_tunnel(doc: &mut Mapping, opts: &RuntimeOptions) {
+    let Some(tunnel) = opts.ready_tunnel else { return };
+    let mut listeners = match doc.get("listeners") {
+        Some(Yaml::Sequence(s)) => s.clone(),
+        None | Some(Yaml::Null) => Vec::new(),
+        // Not a list: Mihomo refuses the config, as it did.
+        Some(_) => return,
+    };
+    let taken = |name: &str| listeners.iter().any(|l| l.get("name").and_then(Yaml::as_str) == Some(name));
+    // Mihomo refuses two listeners of one name.
+    let mut name = READY_LISTENER.to_string();
+    let mut n = 1;
+    while taken(&name) {
+        n += 1;
+        name = format!("{READY_LISTENER}-{n}");
+    }
+    // Takes no login, and needs none: it leads nowhere but to Kova's port.
+    let listener = json!({ "name": name, "type": "tunnel", "listen": "127.0.0.1", "port": tunnel.port, "network": ["tcp"], "target": format!("127.0.0.1:{}", tunnel.target), "proxy": "DIRECT" });
+    listeners.push(serde_yaml_ng::to_value(listener).expect("json to yaml"));
+    doc.insert(Yaml::String("listeners".into()), Yaml::Sequence(listeners));
+}
+
 /// Who each rule in the config belongs to, by the name Mihomo logs it under, for smart
 /// routing to decide what it may do about a failure. `profile_rules`: an imported
 /// profile's own rules may be corrected.
@@ -279,6 +307,7 @@ pub fn from_nodes(nodes: &[Node], plan: &Plan, bridges: &Bridges, opts: &Runtime
     let mut doc: Mapping = serde_yaml_ng::from_value(serde_yaml_ng::to_value(doc).expect("json to yaml")).expect("an object");
     apply_anti_dpi(&mut doc, opts);
     rules.extend(apply_smart(&mut doc, opts, PROXY));
+    apply_ready_tunnel(&mut doc, opts);
     rules.extend(opts.tail_rules().iter().map(|r| r.to_clash(PROXY)));
     doc.insert(Yaml::String("rules".into()), serde_yaml_ng::to_value(rules).expect("strings"));
     crate::yaml::to_string(&doc).expect("JSON values always serialise to YAML")
@@ -649,6 +678,7 @@ pub fn merge_clash(raw: &str, opts: &RuntimeOptions) -> Result<String, GenError>
     if opts.without_geodata {
         without_geodata(&mut doc);
     }
+    apply_ready_tunnel(&mut doc, opts);
     crate::yaml::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
 }
 
@@ -2093,6 +2123,75 @@ rules:\n  - DOMAIN-SUFFIX,corp.example,Work\n  - RULE-SET,mine,Sel\n  - GEOSITE,
         o.smart = None;
         let plain: Value = serde_yaml_ng::from_str(&from_nodes(&nodes, &p, &Bridges::new(), &o)).unwrap();
         assert!(plain["rule-providers"].is_null() && plain["listeners"].is_null());
+    }
+
+    /// The tunnel Kova looks through goes into every run's config, next to whatever the
+    /// profile listens on itself, and stays what it is through a reload, a start in the
+    /// service and the core left after a disconnect.
+    #[test]
+    fn the_ready_tunnel_is_a_listener_of_this_computer_that_goes_direct() {
+        let ready = json!({ "name": "kova-ready", "type": "tunnel", "listen": "127.0.0.1", "port": 5003, "network": ["tcp"], "target": "127.0.0.1:5004", "proxy": "DIRECT" });
+        let mut o = opts();
+        let nodes = vec![parse_link("trojan://pw@b.example:443#TR").unwrap()];
+        let p = plan(&nodes, CorePreference::Auto);
+        let links = |o: &RuntimeOptions| -> Value { serde_yaml_ng::from_str(&from_nodes(&nodes, &p, &Bridges::new(), o)).unwrap() };
+        assert!(links(&o)["listeners"].is_null());
+        o.ready_tunnel = Some(ReadyTunnel { port: 5003, target: 5004 });
+        assert_eq!(links(&o)["listeners"], json!([ready]));
+
+        // An imported profile keeps its own listeners and tunnels, also one of that name.
+        // LAN sharing opens its listeners to the network, never this one.
+        let raw = "proxies:
+  - {name: A, type: trojan, server: a, port: 443, password: x}
+proxy-groups:
+  - {name: Sel, type: select, proxies: [A]}
+listeners:
+  - {name: kova-ready, type: socks, port: 7000}
+  - {Name: kova-ready-2, type: socks, port: 7001}
+tunnels:
+  - tcp,127.0.0.1:6553,1.1.1.1:53,A
+rules:
+  - MATCH,Sel
+";
+        o.allow_lan = true;
+        o.secret = "0123456789abcdef0123".into();
+        o.smart = Some(SmartRuntime { lists_url: "http://127.0.0.1:5000/t/".into(), direct_port: 5001, proxy_port: 5002, password: "pw".into(), scope: Default::default() });
+        for (apply_rules, without_geodata) in [(false, false), (true, false), (true, true)] {
+            o.apply_rules_to_clash_profiles = apply_rules;
+            o.without_geodata = without_geodata;
+            let merged = merge_clash(raw, &o).unwrap();
+            let service = sanitize_for_service(&merged).unwrap();
+            for text in [&merged, &service] {
+                let doc: Value = serde_yaml_ng::from_str(text).unwrap();
+                let listeners = doc["listeners"].as_array().unwrap();
+                let mut ours = ready.clone();
+                ours["name"] = json!("kova-ready-3");
+                assert_eq!(listeners.last().unwrap(), &ours, "{text}");
+                assert_eq!(listeners.len(), if apply_rules { 5 } else { 3 }, "{text}");
+                assert_eq!(doc["tunnels"], json!(["tcp,127.0.0.1:6553,1.1.1.1:53,A"]));
+            }
+            // A reload keeps it: the settings it works with still have it, and with other
+            // rules the config differs in routing alone, which with another tunnel it
+            // would not.
+            let next = o.with_routing_of(&RuntimeOptions::default());
+            assert_eq!(next.ready_tunnel, o.ready_tunnel);
+            let rerouted = merge_clash(&raw.replace("MATCH,Sel", "MATCH,DIRECT"), &o).unwrap();
+            assert!(rerouted != merged && only_routing_differs(&merged, &rerouted, false));
+            let moved = RuntimeOptions { ready_tunnel: Some(ReadyTunnel { port: 6003, target: 6004 }), ..o.clone() };
+            assert!(!only_routing_differs(&merged, &merge_clash(raw, &moved).unwrap(), false));
+            // Left for the direct connections, it names no proxy and goes by the one rule.
+            let direct: Value = serde_yaml_ng::from_str(&direct_only(&merged).unwrap()).unwrap();
+            assert!(direct["listeners"].as_array().unwrap().iter().all(|l| l.get("proxy").is_none()));
+        }
+
+        // What isn't a list stays as it is, for Mihomo to refuse as before.
+        o.smart = None;
+        let doc: Value = serde_yaml_ng::from_str(&merge_clash("listeners: {name: a}
+", &o).unwrap()).unwrap();
+        assert_eq!(doc["listeners"], json!({ "name": "a" }));
+        let doc: Value = serde_yaml_ng::from_str(&merge_clash("listeners:
+", &o).unwrap()).unwrap();
+        assert_eq!(doc["listeners"].as_array().unwrap().len(), 1);
     }
 
     #[test]

@@ -108,9 +108,17 @@ async fn mihomo_listening(server: &mut tokio::process::Child, name: &str) {
     });
 }
 
-/// A TCP relay in front of `port` that records the sizes of the first reads of each
-/// connection, to see how a client's first bytes (a TLS greeting) arrive.
-async fn recording_relay(port: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Vec<usize>>>>) {
+/// The length of the TLS handshake record that `bytes` begin with, from its header.
+fn first_record(bytes: &[u8]) -> Option<usize> {
+    match bytes {
+        [0x16, 3, _, high, low, ..] => Some(usize::from(u16::from_be_bytes([*high, *low]))),
+        _ => None,
+    }
+}
+
+/// A TCP relay in front of `port` that records what the first reads of each connection
+/// bring, to see how a client's first bytes (a TLS greeting) are cut up.
+async fn recording_relay(port: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = l.local_addr().unwrap().port();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -122,12 +130,12 @@ async fn recording_relay(port: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec
             tokio::spawn(async move {
                 let Ok(mut outbound) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await else { return };
                 // The first few reads, one by one, before relaying the rest both ways.
-                let mut sizes = Vec::new();
+                let mut first = Vec::new();
                 let mut buf = vec![0u8; 16384];
                 for _ in 0..4 {
                     match tokio::time::timeout(Duration::from_millis(300), inbound.read(&mut buf)).await {
                         Ok(Ok(n)) if n > 0 => {
-                            sizes.push(n);
+                            first.extend_from_slice(&buf[..n]);
                             if outbound.write_all(&buf[..n]).await.is_err() {
                                 return;
                             }
@@ -135,7 +143,7 @@ async fn recording_relay(port: u16) -> (u16, std::sync::Arc<std::sync::Mutex<Vec
                         _ => break,
                     }
                 }
-                log.lock().unwrap().push(sizes);
+                log.lock().unwrap().push(first);
                 let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
             });
         }
@@ -830,13 +838,14 @@ async fn anti_dpi_carries_tls_traffic() {
     let body = client.get(format!("http://localhost:{target}/")).send().await.expect("request through Anti-DPI").text().await.unwrap();
     assert_eq!(body, "hello from target");
 
-    // Every connection so far started with its TLS greeting in pieces of at most 205
-    // bytes (Finalmask's fragment: 100-200 bytes, each its own TLS record); whole, it is
-    // well over 1000.
-    let fragmented = |r: &Vec<usize>| r.first().is_some_and(|&n| n <= 205);
+    // Every connection so far started with its TLS greeting cut into records of at most
+    // 200 bytes (Finalmask's fragment: 100-200 bytes, each its own TLS record, which may
+    // arrive several to a read); whole, it is one record well over 1000.
+    let fragmented = |r: &Vec<u8>| first_record(r).is_some_and(|n| n <= 200);
+    let records = |phase: &[Vec<u8>]| phase.iter().map(|r| (first_record(r), r.len())).collect::<Vec<_>>();
     let mihomo_phase = first_reads.lock().unwrap().clone();
     assert!(!mihomo_phase.is_empty(), "no connection reached the server");
-    assert!(mihomo_phase.iter().all(fragmented), "a greeting arrived whole: {mihomo_phase:?}");
+    assert!(mihomo_phase.iter().all(fragmented), "a greeting arrived whole (first record, bytes read): {:?}", records(&mihomo_phase));
 
     // A profile pinned to Xray: Xray itself dials the server through its anti-DPI outbound.
     let patch = kova_engine::engine::ProfilePatch { core: Some(kova_core::CorePreference::Xray), ..Default::default() };
@@ -851,7 +860,7 @@ async fn anti_dpi_carries_tls_traffic() {
     // Through Xray too, and so is Kova's own check of the certificate it pins (the link
     // turns checks off).
     let xray_phase = first_reads.lock().unwrap()[mihomo_phase.len()..].to_vec();
-    assert!(!xray_phase.is_empty() && xray_phase.iter().all(fragmented), "a greeting arrived whole through Xray: {xray_phase:?}");
+    assert!(!xray_phase.is_empty() && xray_phase.iter().all(fragmented), "a greeting arrived whole through Xray (first record, bytes read): {:?}", records(&xray_phase));
     // And Xray had nothing deprecated to warn about in the Direct outbound.
     while let Ok(e) = events.try_recv() {
         if let kova_engine::Event::Log { message, .. } = e {
@@ -1673,6 +1682,204 @@ async fn rules_and_servers_change_without_a_restart() {
     assert!(!applied_live(&mut events));
     assert!(!engine.status().running);
     engine.stop().await.unwrap();
+}
+
+/// The server of a rule list that takes `delay` over every answer, or never gives one.
+async fn list_server(delay: Option<Duration>) -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let _ = s.read(&mut [0; 4096]).await;
+                let Some(delay) = delay else { return std::future::pending().await };
+                tokio::time::sleep(delay).await;
+                let body = "payload:\n  - '+.kova-e2e.invalid'\n";
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            });
+        }
+    });
+    port
+}
+
+/// Mihomo answers on its controller and opens its proxy port before it carries traffic:
+/// first it loads the providers, and closes whatever comes in meanwhile. A connect returns
+/// once requests work, in every mode; one that would wait too long goes on with a warning,
+/// which goes once traffic is carried; a disconnect does not wait. A rule list on this
+/// computer is one Mihomo may download for a profile of the user's own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs real processes"]
+async fn a_connect_returns_once_mihomo_carries_traffic() {
+    let cores_cache = cache_dir();
+    if cores::installed_version(&cores_cache, CoreKind::Mihomo).is_none() || !cores_cache.join("geosite.dat").exists() {
+        ensure_cores().await;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    for file in [cores::binary_name(CoreKind::Mihomo), "geoip.dat", "geosite.dat"] {
+        std::fs::copy(cores_cache.join(file), engine.paths.cores_dir().join(file)).unwrap();
+    }
+    let (server, echo) = (socks_server().await, echo_server().await);
+    let config = |list: u16| {
+        format!("proxies:\n  - {{name: S, type: socks5, server: 127.0.0.1, port: {server}}}\nproxy-groups:\n  - {{name: Sel, type: select, proxies: [S]}}\nrule-providers:\n  late: {{type: http, behavior: domain, url: 'http://127.0.0.1:{list}/list', interval: 0}}\nrules:\n  - RULE-SET,late,REJECT\n  - MATCH,Sel\n")
+    };
+    let mut s = engine.settings();
+    s.system_proxy = false;
+    s.core.mixed_port = free_port();
+    s.core.presets.clear();
+    engine.update_settings(s.clone()).await.unwrap();
+    let port = s.core.mixed_port;
+    let delay = Duration::from_secs(4);
+    let works = async || alive(&mut tunnel(port, "127.0.0.1", echo).await).await;
+
+    for mode in [Mode::Rule, Mode::Global, Mode::Direct] {
+        // An address of its own, so Mihomo has no copy of the list yet.
+        let list = list_server(Some(delay)).await;
+        let profile = engine.add_profile(&config(list), Some(format!("{mode:?}"))).await.unwrap();
+        engine.set_active_profile(&profile.id).await.unwrap();
+        s = engine.settings();
+        s.core.mode = mode;
+        engine.update_settings(s.clone()).await.unwrap();
+        let began = std::time::Instant::now();
+        engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
+        let took = began.elapsed();
+        assert!(works().await, "{mode:?}: connected after {took:?}, but a request fails: {:?}", engine.status());
+        assert!(took >= delay, "{mode:?}: {took:?}");
+        assert_eq!(engine.status().warning, None, "{mode:?}");
+
+        // Loading a config suspends Mihomo the same way, but its controller answers only
+        // once that is over: a change loaded without a restart needs no wait of its own.
+        if mode == Mode::Rule {
+            let running = std::fs::read_to_string(engine.paths.runtime_dir().join("main").join("mihomo").join("config.yaml")).unwrap();
+            let other = list_server(Some(delay)).await;
+            let changed = running.replace(&format!("127.0.0.1:{list}/list"), &format!("127.0.0.1:{other}/list"));
+            assert_ne!(changed, running);
+            let began = std::time::Instant::now();
+            engine.mihomo().await.unwrap().reload(&changed).await.unwrap();
+            assert!(began.elapsed() >= delay, "{:?}", began.elapsed());
+            assert!(works().await, "the config is loaded, but a request fails");
+        }
+        engine.stop().await.unwrap();
+    }
+
+    // A list that gets no answer holds Mihomo for the 20 s it gives a download. A connect
+    // that waits less goes on, says so, and takes that back once requests work.
+    let profile = engine.add_profile(&config(list_server(None).await), Some("Never".into())).await.unwrap();
+    engine.set_active_profile(&profile.id).await.unwrap();
+    s = engine.settings();
+    s.core.mode = Mode::Rule;
+    engine.update_settings(s.clone()).await.unwrap();
+    let wait = Duration::from_secs(3);
+    engine.set_ready_wait(wait);
+    let began = std::time::Instant::now();
+    engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
+    let took = began.elapsed();
+    assert!(took >= wait && took < Duration::from_secs(15), "{took:?}");
+    let st = engine.status();
+    assert!(st.running && st.error.is_none() && st.warning.as_deref().is_some_and(|w| w.starts_with("Mihomo is still getting ready")), "{st:?}");
+    assert!(!works().await, "Mihomo carried traffic before it had given up on the list");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while engine.status().warning.is_some() {
+        assert!(tokio::time::Instant::now() < deadline, "the warning stays: {:?}", engine.status());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(works().await, "the warning went, but a request fails");
+    engine.stop().await.unwrap();
+
+    // A disconnect during the wait ends the connect at once.
+    engine.set_ready_wait(Duration::from_secs(60));
+    let connecting = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.start().await }
+    });
+    // Until the proxy port is open: the wait is on.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
+        assert!(tokio::time::Instant::now() < deadline, "Mihomo did not open the proxy port");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(engine.status().busy && !engine.status().running, "{:?}", engine.status());
+    tokio::time::timeout(Duration::from_secs(5), engine.stop()).await.expect("a disconnect does not wait").unwrap();
+    connecting.await.unwrap().unwrap();
+    let st = engine.status();
+    assert!(!st.running && !st.busy && st.error.is_none(), "{st:?}");
+    // The core of a cancelled connect is killed, which can take Windows a moment.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while matches!(tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(("127.0.0.1", port))).await, Ok(Ok(_))) {
+        assert!(tokio::time::Instant::now() < deadline, "the core still listens");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The proxy port is open before Mihomo carries traffic, so a core can end while a
+/// connect still waits for it. That is a dropped connection, not a failed connect: with
+/// the kill switch on it is held and brought back, also when it happens in a restart,
+/// where a failed connect would give the system proxy back.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs real processes"]
+async fn a_core_that_ends_during_the_wait_is_held_by_the_kill_switch() {
+    let cores_cache = cache_dir();
+    if cores::installed_version(&cores_cache, CoreKind::Mihomo).is_none() || !cores_cache.join("geosite.dat").exists() {
+        ensure_cores().await;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    for file in [cores::binary_name(CoreKind::Mihomo), "geoip.dat", "geosite.dat"] {
+        std::fs::copy(cores_cache.join(file), engine.paths.cores_dir().join(file)).unwrap();
+    }
+    let mut s = engine.settings();
+    s.system_proxy = false;
+    s.kill_switch = true;
+    s.core.mixed_port = free_port();
+    s.core.presets.clear();
+    engine.update_settings(s.clone()).await.unwrap();
+    let port = s.core.mixed_port;
+    let plain = format!("proxies:
+  - {{name: S, type: socks5, server: 127.0.0.1, port: {}}}
+proxy-groups:
+  - {{name: Sel, type: select, proxies: [S]}}
+rules:
+  - MATCH,Sel
+", socks_server().await);
+    let never = format!("{plain}rule-providers:
+  late: {{type: http, behavior: domain, url: 'http://127.0.0.1:{}/list', interval: 0}}
+", list_server(None).await);
+    engine.add_profile(&plain, Some("Plain".into())).await.unwrap();
+    let late = engine.add_profile(&never, Some("Never".into())).await.unwrap();
+    engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
+
+    // Another profile starts the core over, and the connect waits for the new one.
+    engine.set_ready_wait(Duration::from_secs(60));
+    let restarting = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.set_active_profile(&late.id).await }
+    });
+    let until = async |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "{what}: {:?}", engine.status());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    until("no restart", &|| engine.status().busy && !engine.status().running).await;
+    until("the new core did not open the proxy port", &|| std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(500)).is_ok()).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(engine.status().busy && !engine.status().running, "{:?}", engine.status());
+
+    // Stop only the Mihomo this test started (the machine may be running Kova for real).
+    let dir = root.path().file_name().unwrap().to_string_lossy().to_string();
+    let filter = format!("Name='mihomo.exe' AND ParentProcessId={} AND CommandLine LIKE '%{dir}%'", std::process::id());
+    let script = format!("Get-CimInstance Win32_Process -Filter \"{filter}\" | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}");
+    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).output();
+
+    restarting.await.unwrap().unwrap_or_else(|e| panic!("the restart failed, which leaves nothing for the kill switch to hold: {e}"));
+    until("the drop went unnoticed", &|| !engine.status().running).await;
+    engine.set_ready_wait(Duration::from_secs(2));
+    until("the kill switch did not bring it back", &|| engine.status().running).await;
+    engine.stop().await.unwrap();
+    assert!(!engine.status().running);
 }
 
 /// Counts the connections made to the server on `port`, which it passes on to it.
