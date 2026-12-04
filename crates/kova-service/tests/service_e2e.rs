@@ -18,8 +18,53 @@ fn test_cores() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-cores")
 }
 
+/// A port free for TCP and for UDP: Mihomo's proxy port needs both, and the system
+/// hands out TCP ports whose UDP side is taken or reserved.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    // Held until one is found, so the system goes on to other ports.
+    let mut refused = Vec::new();
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+        refused.push(tcp);
+        assert!(refused.len() < 500, "no port is free for both TCP and UDP");
+    }
+}
+
+/// Wait until the test server `server` accepts connections on `port`.
+async fn listening(server: &mut tokio::process::Child, port: u16) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    // Bounded: Windows takes seconds to give up on a port nothing listens on.
+    while !matches!(tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(("127.0.0.1", port))).await, Ok(Ok(_))) {
+        assert!(server.try_wait().unwrap().is_none(), "test server exited");
+        assert!(tokio::time::Instant::now() < deadline, "the test server does not listen on port {port}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(server.try_wait().unwrap().is_none(), "test server exited");
+}
+
+/// Fetch the target's page through the proxy. A failure shows the status and what Mihomo
+/// in the service logged. Mihomo answers 502 with an empty body when it can't carry a
+/// request: with a failed dial in its log, and with no word of the request when it was
+/// not handling traffic yet.
+async fn assert_served(engine: &Engine, client: &reqwest::Client, target: u16, what: &str) {
+    let (status, body) = match client.get(format!("http://localhost:{target}/")).send().await {
+        Ok(r) => (Some(r.status().as_u16()), r.text().await.map_err(|e| format!("{e:?}"))),
+        Err(e) => (None, Err(format!("{e:?}"))),
+    };
+    if status == Some(200) && body.as_deref() == Ok("hello via service") {
+        return;
+    }
+    // Mihomo's last lines may still be on their way to the service.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let log = match call(&Request::Logs { since: 0 }, Duration::from_secs(5)).await {
+        Ok(r) => r.lines.into_iter().map(|(_, line)| line).collect::<Vec<_>>().join("\n"),
+        Err(e) => format!("(not to be had: {e})"),
+    };
+    panic!("{what}: status {status:?}, body {body:?}\nengine: {:?}\nMihomo in the service logged:\n{log}", engine.status());
 }
 
 async fn target_server() -> u16 {
@@ -121,15 +166,25 @@ async fn engine_runs_mihomo_through_the_service() {
     let srv_dir = tempfile::tempdir().unwrap();
     let srv_cfg = srv_dir.path().join("server.json");
     std::fs::write(&srv_cfg, serde_json::json!({
+        // With this Xray also prints a line for every connection it accepts.
+        "log": { "loglevel": "warning" },
         "inbounds": [{ "listen": "127.0.0.1", "port": ws_port, "protocol": "vless", "settings": { "clients": [{ "id": uuid }], "decryption": "none" },
                        "streamSettings": { "network": "ws", "wsSettings": { "path": "/ws" } } }],
         "outbounds": [{ "protocol": "freedom", "settings": { "finalRules": [{ "action": "allow" }] } }]
     }).to_string()).unwrap();
     let mut xray = tokio::process::Command::new(test_cores().join("xray.exe")).args(["run", "-c", srv_cfg.to_str().unwrap()]).kill_on_drop(true).spawn().unwrap();
+    listening(&mut xray, ws_port).await;
     let target = target_server().await;
 
     let root = tempfile::tempdir().unwrap();
     let engine = Engine::new(root.path()).unwrap();
+    // Current routing data in place: a connect without it downloads it, and starts the
+    // core over in the middle of the test when only the proxy can reach it.
+    for f in ["geoip.dat", "geosite.dat"] {
+        std::fs::copy(test_cores().join(f), engine.paths.cores_dir().join(f)).unwrap();
+    }
+    let now = kova_engine::store::now();
+    std::fs::write(engine.paths.cores_dir().join("geodata.json"), format!(r#"{{"source":"default","verified":true,"updated_at":{now}}}"#)).unwrap();
     let mut events = engine.subscribe();
     let mut s = engine.settings();
     s.system_proxy = false;
@@ -141,9 +196,8 @@ async fn engine_runs_mihomo_through_the_service() {
 
     engine.start().await.unwrap_or_else(|e| panic!("start through the service failed: {e}"));
     assert!(engine.status().running);
-    let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", s.core.mixed_port)).unwrap()).build().unwrap();
-    let body = client.get(format!("http://localhost:{target}/")).send().await.unwrap().text().await.unwrap();
-    assert_eq!(body, "hello via service");
+    let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", s.core.mixed_port)).unwrap()).timeout(Duration::from_secs(15)).build().unwrap();
+    assert_served(&engine, &client, target, "through the service").await;
 
     // Mihomo's log lines arrive through the service.
     let mut got_log = false;
@@ -168,12 +222,7 @@ async fn engine_runs_mihomo_through_the_service() {
     assert!(switched.is_ok(), "a profile with a proxy provider did not start through the service: {switched:?} / {:?}", engine.status());
     let names: Vec<String> = engine.proxies().await.map(|s| s.proxies.into_keys().collect()).unwrap_or_default();
     assert!(names.iter().any(|n| n == "Prov WS"), "the provider's server is missing in the service's Mihomo; it lists {names:?}");
-    let body = client.get(format!("http://localhost:{target}/")).send().await.map_err(|e| e.to_string());
-    let body = match body {
-        Ok(r) => r.text().await.map_err(|e| e.to_string()),
-        Err(e) => Err(e),
-    };
-    assert_eq!(body.as_deref(), Ok("hello via service"), "no connection through the provider's server");
+    assert_served(&engine, &client, target, "no connection through the provider's server").await;
 
     // A crash inside the service is noticed by the app. Only the Mihomo this test's
     // in-process service started is stopped: the machine may be running Kova for real.

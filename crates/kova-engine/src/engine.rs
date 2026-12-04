@@ -658,9 +658,44 @@ fn port_available(addr: &str, port: u16) -> Result<()> {
         // Name the program only when the port really is taken; any other failure (an
         // excluded port range, say) is not that program's doing.
         let by = (e.kind() == std::io::ErrorKind::AddrInUse).then(|| port_owner(addr, port)).flatten();
-        let by = by.unwrap_or_else(|| "another program".into());
-        Error::Other(format!("Port {port} is already used by {by}. Close it or choose another port in Settings"))
+        port_taken(port, by)
     })
+}
+
+fn port_taken(port: u16, by: Option<String>) -> Error {
+    let by = by.unwrap_or_else(|| "another program".into());
+    Error::Other(format!("Port {port} is already used by {by}. Close it or choose another port in Settings"))
+}
+
+/// Mihomo's proxy port needs UDP as well: when it can't have that, Mihomo closes the TCP
+/// listener again and runs on with no proxy at all. Kova's other listeners come up
+/// without UDP (a SOCKS UDP association in Xray and Shoes gets a port of its own).
+fn proxy_udp_available(allow_lan: bool, port: u16) -> Result<()> {
+    proxy_udp(allow_lan, port).map(drop).map_err(|_| port_taken(port, None))
+}
+
+/// The UDP socket of Mihomo's proxy port, bound the way Mihomo binds it: on this computer
+/// only, or with LAN sharing as one wildcard socket for IPv6 and IPv4.
+fn proxy_udp(allow_lan: bool, port: u16) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Socket, Type};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+    if !allow_lan {
+        return UdpSocket::bind((Ipv4Addr::LOCALHOST, port));
+    }
+    match Socket::new(Domain::IPV6, Type::DGRAM, None).and_then(|s| s.set_only_v6(false).map(|()| s)) {
+        Ok(both) => {
+            both.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
+            Ok(both.into())
+        }
+        // A system without IPv6: Mihomo listens on IPv4 alone.
+        Err(_) => UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)),
+    }
+}
+
+/// Whether something accepts connections on `port` of this computer.
+async fn accepts(port: u16) -> bool {
+    // Bounded: Windows takes seconds to give up on a port nothing listens on.
+    matches!(tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(("127.0.0.1", port))).await, Ok(Ok(_)))
 }
 
 /// File name of the program listening on `addr:port` (never a full path), if it can be found.
@@ -2586,6 +2621,9 @@ impl Engine {
         if quiet && plan.front == CoreKind::Xray {
             plan = compat::plan(&nodes, CorePreference::Auto);
         }
+        if !quiet && plan.front == CoreKind::Mihomo {
+            proxy_udp_available(opts.allow_lan, opts.mixed_port)?;
+        }
         // Before the servers of a helper core missing here are left out of it.
         let planned = plan.clone();
         let xray_bin = cores::binary_path(&cores_dir, CoreKind::Xray);
@@ -2907,7 +2945,10 @@ impl Engine {
                 }
                 return Err(Error::Core(msg));
             }
-            if api.version().await.is_ok() {
+            // The controller answers before the proxy port is open, and Mihomo runs on
+            // when it can't open that one (taken since it was looked at). The tester's
+            // is not used.
+            if api.version().await.is_ok() && (quiet || accepts(opts.mixed_port).await) {
                 break;
             }
             if tokio::time::Instant::now() > deadline {
@@ -3850,6 +3891,28 @@ fn shoes_drop_reason(available: bool, failure: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Engine, parse_log, live_favorites, shoes_drop_reason};
+
+    #[test]
+    fn a_proxy_port_taken_for_udp_alone_is_reported() {
+        // A port whose TCP side is free: looking at that alone finds nothing wrong.
+        let (holder, port) = loop {
+            let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = u.local_addr().unwrap().port();
+            if super::port_available("127.0.0.1", port).is_ok() {
+                break (u, port);
+            }
+        };
+        let err = super::proxy_udp_available(false, port).unwrap_err().to_string();
+        assert_eq!(err, format!("Port {port} is already used by another program. Close it or choose another port in Settings"));
+        drop(holder);
+        super::proxy_udp_available(false, port).unwrap();
+        // With LAN sharing, against another program that shares its port the same way.
+        let holder = super::proxy_udp(true, 0).unwrap();
+        let port = holder.local_addr().unwrap().port();
+        assert!(super::proxy_udp_available(true, port).is_err());
+        drop(holder);
+        super::proxy_udp_available(true, port).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]

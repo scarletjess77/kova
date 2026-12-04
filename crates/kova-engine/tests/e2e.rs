@@ -18,8 +18,25 @@ fn cache_dir() -> PathBuf {
     d
 }
 
+/// A port free for TCP and for UDP: Mihomo's proxy port and a Hysteria2 server need
+/// UDP, and the system hands out TCP ports whose UDP side is taken or reserved.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    // Held until one is found, so the system goes on to other ports.
+    let mut refused = Vec::new();
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+        refused.push(tcp);
+        assert!(refused.len() < 500, "no port is free for both TCP and UDP");
+    }
+}
+
+/// Whether nothing holds `port` of `addr`, for TCP or for UDP.
+fn free_on(addr: &str, port: u16) -> bool {
+    std::net::TcpListener::bind((addr, port)).is_ok() && std::net::UdpSocket::bind((addr, port)).is_ok()
 }
 
 /// A free port whose next one is free too: Xray in front also listens on the port above
@@ -30,7 +47,7 @@ fn free_port_pair() -> u16 {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u16;
     (0..6000u16)
         .map(|i| 20000 + (seed.wrapping_add(i * 2)) % 12000)
-        .find(|&p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok() && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok())
+        .find(|&p| free_on("127.0.0.1", p) && free_on("127.0.0.1", p + 1))
         .expect("two free ports in a row")
 }
 
@@ -49,6 +66,46 @@ async fn ensure_cores() -> PathBuf {
         }
     }
     dir
+}
+
+/// Wait until the test server `server` accepts connections on every one of `ports`.
+async fn listening(server: &mut tokio::process::Child, ports: &[u16]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    for &port in ports {
+        // Bounded: Windows takes seconds to give up on a port nothing listens on.
+        while !matches!(tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(("127.0.0.1", port))).await, Ok(Ok(_))) {
+            assert!(server.try_wait().unwrap().is_none(), "test server exited");
+            assert!(tokio::time::Instant::now() < deadline, "the test server does not listen on port {port}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert!(server.try_wait().unwrap().is_none(), "test server exited");
+}
+
+/// Wait until the test Mihomo `server` says its listener `name` is up (it serves UDP
+/// only, which can't be tried by connecting), and show what it logs from then on.
+async fn mihomo_listening(server: &mut tokio::process::Child, name: &str) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(server.stdout.take().expect("the server's output is piped")).lines();
+    let up = format!("[{name}] proxy listening at");
+    let wait = async {
+        let mut seen = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let done = line.contains(&up);
+            assert!(!line.contains("listen err"), "{line}");
+            seen.push(line);
+            if done {
+                return;
+            }
+        }
+        panic!("the test server ended before it listened:\n{}", seen.join("\n"));
+    };
+    tokio::time::timeout(Duration::from_secs(30), wait).await.expect("the test server did not say it listens");
+    tokio::spawn(async move {
+        while let Ok(Some(line)) = lines.next_line().await {
+            eprintln!("test server: {line}");
+        }
+    });
 }
 
 /// A TCP relay in front of `port` that records the sizes of the first reads of each
@@ -147,8 +204,7 @@ async fn connects_through_ws_and_bridged_xhttp() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
-    assert!(server.try_wait().unwrap().is_none(), "test server exited");
+    listening(&mut server, &[ws_port, xh_port]).await;
 
     let target = target_server().await;
 
@@ -178,6 +234,13 @@ async fn connects_through_ws_and_bridged_xhttp() {
     {
         let _squatter = std::net::TcpListener::bind(("127.0.0.1", s.core.mixed_port)).unwrap();
         let err = engine.start().await.expect_err("start must fail while the port is taken");
+        assert!(err.to_string().contains("already used"), "unexpected error: {err}");
+        assert!(!engine.status().running);
+    }
+    // Taken for UDP alone too: Mihomo would run on with nothing listening on the port.
+    {
+        let _squatter = std::net::UdpSocket::bind(("127.0.0.1", s.core.mixed_port)).unwrap();
+        let err = engine.start().await.expect_err("start must fail while the port's UDP side is taken");
         assert!(err.to_string().contains("already used"), "unexpected error: {err}");
         assert!(!engine.status().running);
     }
@@ -355,7 +418,7 @@ async fn smart_routing_in_real_mihomo() {
     )
     .unwrap();
     let mut server = tokio::process::Command::new(cores::binary_path(&cores_cache, CoreKind::Xray)).args(["run", "-c", server_cfg.to_str().unwrap()]).kill_on_drop(true).spawn().unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    listening(&mut server, &[ws_port]).await;
     let slow = slow_server().await;
 
     // Never touch the real system proxy; nothing in this test enables TUN.
@@ -496,14 +559,7 @@ async fn switches_away_from_a_dead_node() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while tokio::net::TcpStream::connect(("127.0.0.1", ws_port)).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("Xray did not start listening");
-    assert!(server.try_wait().unwrap().is_none(), "test server exited");
+    listening(&mut server, &[ws_port]).await;
 
     let target = target_server().await;
     let target_url = format!("http://127.0.0.1:{target}/");
@@ -663,7 +719,7 @@ async fn first_start_gets_routing_data_through_the_server() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    listening(&mut server, &[ws_port]).await;
 
     let mut s = engine.settings();
     s.system_proxy = false;
@@ -747,7 +803,7 @@ async fn anti_dpi_carries_tls_traffic() {
     )
     .unwrap();
     let mut server = tokio::process::Command::new(&xray).args(["run", "-c", server_cfg.to_str().unwrap()]).kill_on_drop(true).spawn().unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    listening(&mut server, &[tls_port]).await;
 
     let mut s = engine.settings();
     s.system_proxy = false;
@@ -833,17 +889,18 @@ async fn anti_dpi_carries_hysteria2() {
     std::fs::write(
         server_dir.path().join("config.yaml"),
         format!(
-            "mixed-port: 0\nmode: direct\nlog-level: warning\nlisteners:\n  - name: hy2\n    type: hysteria2\n    listen: 127.0.0.1\n    port: {hy_port}\n    users:\n      kova: testpass\n    certificate: ./cert.pem\n    private-key: ./key.pem\n"
+            "mixed-port: 0\nmode: direct\nlog-level: info\nlisteners:\n  - name: hy2\n    type: hysteria2\n    listen: 127.0.0.1\n    port: {hy_port}\n    users:\n      kova: testpass\n    certificate: ./cert.pem\n    private-key: ./key.pem\n"
         ),
     )
     .unwrap();
     let dir = server_dir.path().to_str().unwrap().to_string();
     let mut server = tokio::process::Command::new(cores::binary_path(&cores_cache, CoreKind::Mihomo))
         .args(["-d", &dir, "-f", &format!("{dir}/config.yaml")])
+        .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    mihomo_listening(&mut server, "hy2").await;
 
     let mut s = engine.settings();
     s.system_proxy = false;
@@ -894,7 +951,7 @@ async fn mobile_data_uses_its_own_server() {
     )
     .unwrap();
     let mut server = tokio::process::Command::new(cores::binary_path(&cores_cache, CoreKind::Xray)).args(["run", "-c", server_cfg.to_str().unwrap()]).kill_on_drop(true).spawn().unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    listening(&mut server, &[ws_port]).await;
 
     let mut s = engine.settings();
     s.system_proxy = false;
@@ -1017,14 +1074,14 @@ async fn xray_shares_with_the_network_only_with_the_login() {
     )
     .unwrap();
     let mut server = tokio::process::Command::new(cores::binary_path(&cores_cache, CoreKind::Xray)).args(["run", "-c", server_cfg.to_str().unwrap()]).kill_on_drop(true).spawn().unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    listening(&mut server, &[ws_port]).await;
     let target = target_server().await;
 
     // Four free ports in a row: proxy, SOCKS above it, and the two for the network.
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u16;
     let base = (0..3000u16)
         .map(|i| 20000 + seed.wrapping_add(i * 4) % 12000)
-        .find(|&p| (p..p + 4).all(|q| std::net::TcpListener::bind(("0.0.0.0", q)).is_ok()))
+        .find(|&p| (p..p + 4).all(|q| free_on("127.0.0.1", q) && free_on("0.0.0.0", q)))
         .expect("four free ports in a row");
     let mut s = engine.settings();
     s.system_proxy = false;
@@ -1105,7 +1162,7 @@ async fn latency_test_streams_results_past_dead_servers() {
     )
     .unwrap();
     let mut server = tokio::process::Command::new(cores::binary_path(&cores_cache, CoreKind::Xray)).args(["run", "-c", server_cfg.to_str().unwrap()]).kill_on_drop(true).spawn().unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    listening(&mut server, &[ws_port]).await;
     let target = target_server().await;
     let mut s = engine.settings();
     s.system_proxy = false;
@@ -1201,7 +1258,7 @@ async fn quality_check_goes_through_the_proxy() {
         )
         .unwrap();
         let mut server = tokio::process::Command::new(cores::binary_path(&cores_cache, CoreKind::Xray)).args(["run", "-c", server_cfg.to_str().unwrap()]).kill_on_drop(true).spawn().unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        listening(&mut server, &[ws_port]).await;
         let (target, reached) = keepalive_target().await;
         let mut s = engine.settings();
         s.system_proxy = false;
@@ -1262,7 +1319,7 @@ async fn combined_profiles_and_protocol_filter() {
     )
     .unwrap();
     let mut server = tokio::process::Command::new(cores::binary_path(&cores_cache, CoreKind::Xray)).args(["run", "-c", server_cfg.to_str().unwrap()]).kill_on_drop(true).spawn().unwrap();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    listening(&mut server, &[ws_port]).await;
     let target = target_server().await;
     let mut s = engine.settings();
     s.system_proxy = false;

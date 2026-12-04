@@ -20,8 +20,20 @@ fn test_cores() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-cores")
 }
 
+/// A port free for TCP and for UDP: Mihomo's proxy port needs both, and the system
+/// hands out TCP ports whose UDP side is taken or reserved.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    // Held until one is found, so the system goes on to other ports.
+    let mut refused = Vec::new();
+    loop {
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+        refused.push(tcp);
+        assert!(refused.len() < 500, "no port is free for both TCP and UDP");
+    }
 }
 
 async fn echo_server() -> u16 {
