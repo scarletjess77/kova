@@ -714,6 +714,7 @@ export const ru: Dict = {
   'Could not start {name}: {detail}': 'Не удалось запустить {name}: {detail}',
   '{name} is not installed. Install it in Settings, Cores': '{name} не установлен. Установите его в Настройки → Ядра',
   'A download failed its checksum check, so it was not installed. Try again': 'Загруженный файл не прошёл проверку контрольной суммы и не был установлен. Попробуйте снова',
+  'The routing data download broke off or arrived damaged. Try again': 'Загрузка геобаз оборвалась, или файлы пришли повреждёнными. Попробуйте снова',
   'The release has no checksum to verify, so Kova did not install it': 'У выпуска нет контрольной суммы для проверки, поэтому Kova его не установила',
   '{name} has no build for this system': 'У {name} нет сборки для этой системы',
   'its Xray configuration is not a JSON object': 'его настройка Xray не является объектом JSON',

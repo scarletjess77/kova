@@ -665,6 +665,7 @@ export const fa: Dict = {
   'Could not start {name}: {detail}': '{name} شروع نشد: {detail}',
   '{name} is not installed. Install it in Settings, Cores': '{name} نصب نیست. آن را در تنظیمات، بخش هسته‌ها نصب کنید',
   'A download failed its checksum check, so it was not installed. Try again': 'یک دانلود در بررسی چک‌سام رد شد، پس نصب نشد. دوباره تلاش کنید',
+  'The routing data download broke off or arrived damaged. Try again': 'دانلود داده‌های مسیریابی قطع شد یا فایل‌ها آسیب‌دیده رسیدند. دوباره تلاش کنید',
   'The release has no checksum to verify, so Kova did not install it': 'این انتشار چک‌سامی برای تأیید ندارد، پس Kova آن را نصب نکرد',
   '{name} has no build for this system': '{name} نسخه‌ای برای این سیستم ندارد',
   'its Xray configuration is not a JSON object': 'پیکربندی Xray آن یک شیء JSON نیست',

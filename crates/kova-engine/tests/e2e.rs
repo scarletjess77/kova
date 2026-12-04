@@ -2036,12 +2036,12 @@ rules:
 
 /// Names and passwords that Go's YAML reader takes for something else when they are not
 /// quoted must reach Mihomo as strings, in every kind of config Kova writes for it.
-#[test]
-#[ignore = "runs real Mihomo from target/test-cores; downloads nothing"]
-fn mihomo_accepts_tricky_strings() {
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads cores and runs real processes"]
+async fn mihomo_accepts_tricky_strings() {
     use kova_core::gen_mihomo;
-    let mihomo = cores::binary_path(&cache_dir(), CoreKind::Mihomo);
-    assert!(mihomo.exists(), "needs Mihomo in target/test-cores (the other tests here put it there)");
+    // Not taken for granted: on a fresh checkout the other tests may not be done fetching it.
+    let mihomo = cores::binary_path(&ensure_cores().await, CoreKind::Mihomo);
 
     let long = "x".repeat(2000);
     let tricky = [

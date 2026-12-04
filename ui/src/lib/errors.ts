@@ -23,6 +23,7 @@ const RULES: Rule[] = [
   [/^the server took too long to answer$/i, () => t('The server took too long to answer')],
   [/^could not connect to the server\. Check the address and your connection$/i, () => t('Could not connect to the server. Check the address and your connection')],
   [/^the server sent something that is not a subscription$/i, () => t('The server sent something that is not a subscription')],
+  [/^the routing data download broke off or arrived damaged\. Try again$/i, () => t('The routing data download broke off or arrived damaged. Try again')],
   [/^the server answered (\d{3})/i, (m) => serverStatus(m[1])],
   [/^GitHub answered (\d{3})/i, (m) => t('GitHub answered {status}. Try again later', { status: m[1] })],
   [/^the content has no proxies we can read$/i, () => t('No servers found in it. Check that it is a subscription or share links')],

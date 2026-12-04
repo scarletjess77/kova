@@ -664,6 +664,7 @@ export const zh: Dict = {
   'Could not start {name}: {detail}': '无法启动 {name}：{detail}',
   '{name} is not installed. Install it in Settings, Cores': '{name} 未安装。请在 设置 → 内核 中安装',
   'A download failed its checksum check, so it was not installed. Try again': '下载的文件未通过校验，因此未安装。请重试',
+  'The routing data download broke off or arrived damaged. Try again': '路由数据下载中断，或下载的内容已损坏。请重试',
   'The release has no checksum to verify, so Kova did not install it': '该版本没有可供校验的校验和，因此 Kova 未安装',
   '{name} has no build for this system': '{name} 没有适用于此系统的版本',
   'its Xray configuration is not a JSON object': '其 Xray 配置不是 JSON 对象',

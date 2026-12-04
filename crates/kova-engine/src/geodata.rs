@@ -11,7 +11,7 @@
 //! is neither in use nor current any more is removed.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use kova_core::options::GeoSource;
 use serde::{Deserialize, Serialize};
@@ -267,11 +267,11 @@ fn install(from: &Path, cores_dir: &Path) -> Result<Marker, Error> {
     marker(cores_dir).ok_or_else(|| Error::Other("the routing data could not be installed".into()))
 }
 
-/// Download `source` again, verify it and make it active.
+/// Fetch `source` again (with published digests, only what changed), verify it and make
+/// it active.
 pub async fn update(cores_dir: &Path, source: &GeoSource, proxy: Option<&str>) -> Result<Marker, Error> {
-    let cache = cache_dir(cores_dir, source);
-    download_into(&cache, source, proxy).await?;
-    install(&cache, cores_dir)
+    download_into(cores_dir, source, proxy).await?;
+    install(&cache_dir(cores_dir, source), cores_dir)
 }
 
 /// Make `source` active, downloading only if there is no current copy of it. Returns
@@ -295,7 +295,7 @@ pub async fn fetch_copy(cores_dir: &Path, source: &GeoSource, proxy: Option<&str
     }
     let cache = cache_dir(cores_dir, source);
     if is_fresh(&cache, source).is_none() {
-        download_into(&cache, source, proxy).await?;
+        download_into(cores_dir, source, proxy).await?;
     }
     Ok(cache)
 }
@@ -303,7 +303,7 @@ pub async fn fetch_copy(cores_dir: &Path, source: &GeoSource, proxy: Option<&str
 /// The first half of [`update`]: download `source` into its cache and verify it, without
 /// touching the active copy. [`install_downloaded`] makes it active.
 pub async fn download(cores_dir: &Path, source: &GeoSource, proxy: Option<&str>) -> Result<Marker, Error> {
-    download_into(&cache_dir(cores_dir, source), source, proxy).await
+    download_into(cores_dir, source, proxy).await
 }
 
 /// The second half of [`update`]: make the copy [`download`] fetched the active one.
@@ -337,14 +337,61 @@ fn big_client(proxy: Option<&str>, read_timeout: std::time::Duration) -> Result<
     Ok(big.build()?)
 }
 
-/// Download both files from `source` into `dir`, verifying and validating them. Nothing
-/// is replaced unless both files check out.
-async fn download_into(dir: &Path, source: &GeoSource, proxy: Option<&str>) -> Result<Marker, Error> {
+/// What a download that breaks off, or an answer that can't be read, is reported as.
+const DAMAGED: &str = "the routing data download broke off or arrived damaged. Try again";
+
+/// A failed request for the routing data. [`Error::Net`] words an unreadable answer for
+/// subscriptions, so that one is worded here.
+fn request_failed(e: reqwest::Error) -> Error {
+    if !e.is_decode() || e.is_timeout() {
+        return e.into();
+    }
+    tracing::warn!("routing data: {}", fetch::describe(&e.without_url()));
+    Error::Other(DAMAGED.into())
+}
+
+/// A file in `paths` whose SHA-256 is `digest`: its path and contents. A copy that is
+/// absent or damaged doesn't match. The lists are big, so this runs off the async threads.
+async fn held_copy(paths: [PathBuf; 2], digest: String) -> Option<(PathBuf, Vec<u8>)> {
+    tokio::task::spawn_blocking(move || {
+        paths.into_iter().find_map(|path| {
+            let data = std::fs::read(&path).ok()?;
+            (fetch::sha256_hex(&data) == digest).then_some((path, data))
+        })
+    })
+    .await
+    .expect("routing data hash")
+}
+
+/// Check `data` against the digest still to be compared, if any, and that it is routing data.
+fn check_file(name: &str, url: &str, data: &[u8], digest: Option<&str>) -> Result<(), Error> {
+    if let Some(expected) = digest {
+        let actual = fetch::sha256_hex(data);
+        if actual != expected {
+            return Err(Error::Other(format!("{name} failed its checksum check (expected {expected}, got {actual})")));
+        }
+    }
+    let cats = kova_core::geodata::categories(data).map_err(|e| Error::Other(format!("{name} from {url}: {e}")))?;
+    tracing::info!("{name}: {} categories, {} bytes", cats.len(), data.len());
+    Ok(())
+}
+
+/// Bring `source`'s cache up to date, verifying and validating both files. Nothing is
+/// replaced unless both files check out.
+async fn download_into(cores_dir: &Path, source: &GeoSource, proxy: Option<&str>) -> Result<Marker, Error> {
+    download_from(cores_dir, source, source.release_api(), source.urls(), proxy).await
+}
+
+/// [`download_into`] with the addresses given: the release that publishes the digests
+/// (`None` for a source without them) and the two files. With digests, a file that Kova
+/// already holds, in the cache or installed, is not downloaded again.
+async fn download_from(cores_dir: &Path, source: &GeoSource, api: Option<&str>, (geoip_url, geosite_url): (String, String), proxy: Option<&str>) -> Result<Marker, Error> {
+    let dir = cache_dir(cores_dir, source);
     let c = fetch::client(proxy, fetch::APP_UA)?;
-    let digests: HashMap<String, String> = match source.release_api() {
+    let digests: HashMap<String, String> = match api {
         Some(api) => {
             let r = c.get(api).header("Accept", "application/vnd.github+json").send().await?.error_for_status()?;
-            let v: serde_json::Value = r.json().await?;
+            let v: serde_json::Value = r.json().await.map_err(request_failed)?;
             v["assets"]
                 .as_array()
                 .into_iter()
@@ -354,31 +401,52 @@ async fn download_into(dir: &Path, source: &GeoSource, proxy: Option<&str>) -> R
         }
         None => HashMap::new(),
     };
-    let (geoip_url, geosite_url) = source.urls();
     if geoip_url.is_empty() || geosite_url.is_empty() {
         return Err(Error::Other("Enter both download addresses for the custom routing data".into()));
     }
+    if api.is_some()
+        && let Some(name) = FILES.iter().find(|f| !digests.contains_key(**f))
+    {
+        return Err(Error::Other(format!("the release has no checksum for {name}; refusing to install it")));
+    }
     let big = big_client(proxy, READ_TIMEOUT)?;
-    let mut downloaded = Vec::new();
-    for (name, url) in [("geoip.dat", geoip_url), ("geosite.dat", geosite_url)] {
-        let data = big.get(&url).send().await?.error_for_status()?.bytes().await?;
-        if let Some(expected) = digests.get(name) {
-            let actual = hex::encode(Sha256::digest(&data));
-            if &actual != expected {
-                return Err(Error::Other(format!("{name} failed its checksum check (expected {expected}, got {actual})")));
+    let mut checked = Vec::new();
+    for (name, url) in FILES.into_iter().zip([geoip_url, geosite_url]) {
+        let mut digest = digests.get(name).cloned();
+        let held = match &digest {
+            Some(d) => held_copy([dir.join(name), cores_dir.join(name)], d.clone()).await,
+            None => None,
+        };
+        let mut cached = false;
+        let data = match held {
+            Some((path, data)) => {
+                tracing::info!("{name}: unchanged, not downloaded");
+                cached = path == dir.join(name);
+                digest = None;
+                data
             }
-        } else if source.release_api().is_some() {
-            return Err(Error::Other(format!("the release has no checksum for {name}; refusing to install it")));
+            None => {
+                let body = async { big.get(&url).send().await?.error_for_status()?.bytes().await };
+                Vec::from(body.await.map_err(request_failed)?)
+            }
+        };
+        let data = tokio::task::spawn_blocking(move || check_file(name, &url, &data, digest.as_deref()).map(|()| data))
+            .await
+            .expect("routing data check")?;
+        checked.push((name, data, cached));
+    }
+    std::fs::create_dir_all(&dir)?;
+    for (name, data, cached) in checked {
+        let to = dir.join(name);
+        // A cached file that matched stays the file it is, with the links to it. Not when
+        // it is itself a link (earlier versions' copies, see `share_cached_copies`): its
+        // bytes would change with whatever it leads to. Looked for again: the cache may
+        // have been removed while the other file downloaded.
+        if !(cached && std::fs::symlink_metadata(&to).is_ok_and(|m| m.is_file())) {
+            write_atomic(&to, &data)?;
         }
-        let cats = kova_core::geodata::categories(&data).map_err(|e| Error::Other(format!("{name} from {url}: {e}")))?;
-        tracing::info!("{name}: {} categories, {} bytes", cats.len(), data.len());
-        downloaded.push((name, data));
     }
-    std::fs::create_dir_all(dir)?;
-    for (name, data) in downloaded {
-        write_atomic(&dir.join(name), &data)?;
-    }
-    let m = Marker { source: source.id(), verified: source.release_api().is_some(), updated_at: now() };
+    let m = Marker { source: source.id(), verified: api.is_some(), updated_at: now() };
     write_atomic(&dir.join(MARKER), &serde_json::to_vec_pretty(&m).expect("json"))?;
     Ok(m)
 }
@@ -454,6 +522,284 @@ mod tests {
         }
         let m = Marker { source: source.id(), verified: true, updated_at: now() - age_secs };
         std::fs::write(dir.join(MARKER), serde_json::to_vec(&m).unwrap()).unwrap();
+    }
+
+    /// A file of routing data with one category.
+    fn data(category: &str) -> Vec<u8> {
+        let n = category.len() as u8;
+        [&[0x0a, n + 2, 0x0a, n][..], category.as_bytes()].concat()
+    }
+
+    /// A local server with a release listing and the two files, noting what is asked of it.
+    #[derive(Clone, Default)]
+    struct Site {
+        base: String,
+        pages: std::sync::Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        /// Pages whose answer breaks off before it is complete.
+        cut: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Site {
+        async fn start() -> Site {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let site = Site { base: format!("http://{}", listener.local_addr().unwrap()), ..Default::default() };
+            let served = site.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    let site = served.clone();
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        let mut buf = [0u8; 1024];
+                        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match s.read(&mut buf).await {
+                                Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                                _ => return,
+                            }
+                        }
+                        let path = String::from_utf8_lossy(&request).split_whitespace().nth(1).unwrap().to_string();
+                        site.asked.lock().unwrap().push(path.clone());
+                        let body = site.pages.lock().unwrap().get(&path).cloned();
+                        let missing = if site.cut.lock().unwrap().contains(&path) { 100 } else { 0 };
+                        let status = if body.is_some() { "200 OK" } else { "404 Not Found" };
+                        let body = body.unwrap_or_default();
+                        let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len() + missing);
+                        let _ = s.write_all(head.as_bytes()).await;
+                        let _ = s.write_all(&body).await;
+                        let _ = s.shutdown().await;
+                    });
+                }
+            });
+            site
+        }
+
+        fn set(&self, path: &str, body: impl Into<Vec<u8>>) {
+            self.pages.lock().unwrap().insert(path.into(), body.into());
+        }
+
+        /// Serve these two files, with a release listing that has their digests.
+        fn publish(&self, geoip: &str, geosite: &str) {
+            let assets: Vec<_> = FILES
+                .iter()
+                .zip([geoip, geosite])
+                .map(|(name, category)| {
+                    self.set(&format!("/{name}"), data(category));
+                    serde_json::json!({ "name": name, "digest": format!("sha256:{}", fetch::sha256_hex(&data(category))) })
+                })
+                .collect();
+            self.set("/release", serde_json::json!({ "assets": assets }).to_string());
+        }
+
+        /// The paths asked for since the last look.
+        fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut self.asked.lock().unwrap())
+        }
+
+        fn urls(&self) -> (String, String) {
+            (format!("{}/geoip.dat", self.base), format!("{}/geosite.dat", self.base))
+        }
+
+        /// [`update`] of a source whose digests this server publishes.
+        async fn update(&self, cores: &Path) -> Result<Marker, Error> {
+            let source = GeoSource::Runetfreedom;
+            download_from(cores, &source, Some(&format!("{}/release", self.base)), self.urls(), None).await?;
+            install_downloaded(cores, &source)
+        }
+    }
+
+    /// Every file in the cache of the tests' source and in use, as it reads now.
+    fn on_disk(cores: &Path) -> Vec<Option<Vec<u8>>> {
+        [cache_dir(cores, &GeoSource::Runetfreedom), cores.to_path_buf()]
+            .iter()
+            .flat_map(|d| FILES.iter().chain([&MARKER]).map(|f| std::fs::read(d.join(f)).ok()))
+            .collect()
+    }
+
+    /// Both places hold `geoip` and `geosite`, and no temporary file is left behind.
+    fn assert_holds(cores: &Path, geoip: &str, geosite: &str) {
+        for dir in [cache_dir(cores, &GeoSource::Runetfreedom), cores.to_path_buf()] {
+            assert_eq!(std::fs::read(dir.join("geoip.dat")).unwrap(), data(geoip), "{}", dir.display());
+            assert_eq!(std::fs::read(dir.join("geosite.dat")).unwrap(), data(geosite), "{}", dir.display());
+            let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
+            assert!(left.is_empty(), "{left:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unchanged_lists_are_not_downloaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cores = dir.path();
+        let site = Site::start().await;
+        site.publish("private", "ads");
+        site.update(cores).await.unwrap();
+        assert_eq!(site.asked(), ["/release", "/geoip.dat", "/geosite.dat"]);
+
+        // Long past the refresh interval.
+        let cache = cache_dir(cores, &GeoSource::Runetfreedom);
+        let old = Marker { updated_at: now() - 30 * 86400, ..marker(&cache).unwrap() };
+        write_atomic(&cache.join(MARKER), &serde_json::to_vec(&old).unwrap()).unwrap();
+        install(&cache, cores).unwrap();
+        for _ in 0..2 {
+            let m = site.update(cores).await.unwrap();
+            assert_eq!(site.asked(), ["/release"]);
+            assert!(m.verified && now() - m.updated_at < 60, "{m:?}");
+            assert!(is_fresh(cores, &GeoSource::Runetfreedom).is_some() && is_fresh(&cache, &GeoSource::Runetfreedom).is_some());
+            assert_holds(cores, "private", "ads");
+        }
+        // The copy in use and the cached one are still one file where links allow it.
+        #[cfg(unix)]
+        assert!(FILES.iter().all(|f| same_file(&cores.join(f), &cache.join(f))));
+    }
+
+    /// Where hard links aren't allowed, an earlier version's cached copy became a link to
+    /// the installed file. Kept so, the cache would follow another source's data.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cached_file_that_is_a_link_becomes_its_own_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cores = dir.path();
+        let cache = cache_dir(cores, &GeoSource::Runetfreedom);
+        let site = Site::start().await;
+        site.publish("private", "ads");
+        site.update(cores).await.unwrap();
+        site.asked();
+        std::fs::remove_file(cache.join("geoip.dat")).unwrap();
+        std::os::unix::fs::symlink(cores.join("geoip.dat"), cache.join("geoip.dat")).unwrap();
+
+        download_from(cores, &GeoSource::Runetfreedom, Some(&format!("{}/release", site.base)), site.urls(), None).await.unwrap();
+        assert_eq!(site.asked(), ["/release"]);
+        assert!(std::fs::symlink_metadata(cache.join("geoip.dat")).unwrap().is_file());
+        assert_eq!(std::fs::read(cache.join("geoip.dat")).unwrap(), data("private"));
+    }
+
+    #[tokio::test]
+    async fn only_the_changed_file_is_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = Site::start().await;
+        site.publish("private", "ads");
+        site.update(dir.path()).await.unwrap();
+        site.asked();
+
+        site.publish("private", "newer");
+        site.update(dir.path()).await.unwrap();
+        assert_eq!(site.asked(), ["/release", "/geosite.dat"]);
+        assert_holds(dir.path(), "private", "newer");
+
+        site.publish("other", "newer");
+        site.update(dir.path()).await.unwrap();
+        assert_eq!(site.asked(), ["/release", "/geoip.dat"]);
+        assert_holds(dir.path(), "other", "newer");
+    }
+
+    #[tokio::test]
+    async fn a_corrupted_local_copy_is_replaced() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let cores = dir.path();
+        let cache = cache_dir(cores, &GeoSource::Runetfreedom);
+        let site = Site::start().await;
+        site.publish("private", "ads");
+        site.update(cores).await.unwrap();
+        site.asked();
+        // A file of its own in place of the one there, so the other place keeps its bytes.
+        let damage = |at: &Path| write_atomic(at, b"damaged").unwrap();
+
+        // Written into: where the two places are one file, both are damaged.
+        std::fs::File::options().append(true).open(cores.join("geosite.dat")).unwrap().write_all(b"x").unwrap();
+        damage(&cache.join("geosite.dat"));
+        damage(&cores.join("geosite.dat"));
+        site.update(cores).await.unwrap();
+        assert_eq!(site.asked(), ["/release", "/geosite.dat"]);
+        assert_holds(cores, "private", "ads");
+
+        // One good copy is enough: the other is made from it.
+        for bad in [cache.join("geoip.dat"), cores.join("geoip.dat")] {
+            damage(&bad);
+            site.update(cores).await.unwrap();
+            assert_eq!(site.asked(), ["/release"], "{}", bad.display());
+            assert_holds(cores, "private", "ads");
+        }
+        std::fs::remove_dir_all(&cache).unwrap();
+        site.update(cores).await.unwrap();
+        assert_eq!(site.asked(), ["/release"]);
+        assert_holds(cores, "private", "ads");
+    }
+
+    #[tokio::test]
+    async fn a_failed_verification_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cores = dir.path();
+        let site = Site::start().await;
+        site.publish("private", "ads");
+        site.update(cores).await.unwrap();
+        let before = on_disk(cores);
+        site.asked();
+
+        // The first file checks out, the second is not what the release lists.
+        site.publish("other", "newer");
+        site.set("/geosite.dat", data("forged"));
+        let e = site.update(cores).await.unwrap_err().to_string();
+        assert!(e.starts_with("geosite.dat failed its checksum check"), "{e}");
+        assert_eq!(on_disk(cores), before);
+
+        // Matching its digest but not routing data.
+        site.publish("other", "newer");
+        let junk = "<html>not routing data</html>";
+        site.set("/geosite.dat", junk);
+        let listing = |name: &str, body: &[u8]| serde_json::json!({ "name": name, "digest": format!("sha256:{}", fetch::sha256_hex(body)) });
+        site.set("/release", serde_json::json!({ "assets": [listing("geoip.dat", &data("other")), listing("geosite.dat", junk.as_bytes())] }).to_string());
+        let e = site.update(cores).await.unwrap_err().to_string();
+        assert!(e.starts_with("geosite.dat from "), "{e}");
+        assert_eq!(on_disk(cores), before);
+        site.asked();
+
+        // A release without a checksum for one file: nothing is even downloaded.
+        site.set("/release", serde_json::json!({ "assets": [listing("geoip.dat", &data("other"))] }).to_string());
+        let e = site.update(cores).await.unwrap_err().to_string();
+        assert!(e.starts_with("the release has no checksum for geosite.dat"), "{e}");
+        assert_eq!(site.asked(), ["/release"]);
+        assert_eq!(on_disk(cores), before);
+
+        // A copy taken from the installed file waits for the other file too.
+        std::fs::remove_dir_all(cache_dir(cores, &GeoSource::Runetfreedom)).unwrap();
+        let before = on_disk(cores);
+        site.publish("private", "newer");
+        site.set("/geosite.dat", data("forged"));
+        assert!(site.update(cores).await.is_err());
+        assert_eq!(on_disk(cores), before);
+    }
+
+    #[tokio::test]
+    async fn a_broken_off_or_unreadable_download_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = Site::start().await;
+        site.publish("private", "ads");
+        site.cut.lock().unwrap().push("/geosite.dat".into());
+        assert_eq!(site.update(dir.path()).await.unwrap_err().to_string(), DAMAGED);
+
+        site.cut.lock().unwrap().clear();
+        site.set("/release", "<html>blocked</html>");
+        assert_eq!(site.update(dir.path()).await.unwrap_err().to_string(), DAMAGED);
+        assert!(on_disk(dir.path()).iter().all(Option::is_none), "nothing was written");
+    }
+
+    #[tokio::test]
+    async fn a_source_without_digests_is_downloaded_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = Site::start().await;
+        site.publish("private", "ads");
+        let (geoip, geosite) = site.urls();
+        let source = GeoSource::Custom { geoip, geosite };
+        for _ in 0..2 {
+            let m = update(dir.path(), &source, None).await.unwrap();
+            assert_eq!(site.asked(), ["/geoip.dat", "/geosite.dat"]);
+            assert!(!m.verified);
+        }
+        site.cut.lock().unwrap().push("/geoip.dat".into());
+        assert_eq!(update(dir.path(), &source, None).await.unwrap_err().to_string(), DAMAGED);
+        assert_eq!(std::fs::read(dir.path().join("geoip.dat")).unwrap(), data("private"));
     }
 
     #[tokio::test]
