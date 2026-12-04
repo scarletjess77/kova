@@ -503,6 +503,16 @@ fn geodata_loaded(cores_dir: &Path, opts: &RuntimeOptions) -> crate::geodata::In
     if opts.without_geodata { Default::default() } else { crate::geodata::installed(cores_dir) }
 }
 
+/// The programs Kova runs as cores: all that ending leftovers, or the cores on a forced
+/// exit, may signal.
+fn core_bins(paths: &Paths) -> Vec<PathBuf> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut bins: Vec<PathBuf> = [CoreKind::Mihomo, CoreKind::Xray, CoreKind::Shoes].iter().map(|c| cores::binary_path(&paths.cores_dir(), *c)).collect();
+    #[cfg(target_os = "linux")]
+    bins.push(crate::tun_linux::mihomo_path());
+    bins
+}
+
 /// Aborts a task when dropped, so a connect that is cancelled doesn't leave it running.
 struct AbortOnDrop(Option<tokio::task::AbortHandle>);
 
@@ -828,11 +838,7 @@ fn parse_log(core: &str, line: &str) -> (String, String) {
 impl Engine {
     pub fn new(root: impl Into<PathBuf>) -> Result<Arc<Self>> {
         let paths = Paths::new(root)?;
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut bins: Vec<PathBuf> = [CoreKind::Mihomo, CoreKind::Xray].iter().map(|c| cores::binary_path(&paths.cores_dir(), *c)).collect();
-        #[cfg(target_os = "linux")]
-        bins.push(crate::tun_linux::mihomo_path());
-        crate::process::end_leftovers(&paths.runtime_dir(), &bins);
+        crate::process::end_leftovers(&paths.runtime_dir(), &core_bins(&paths));
         // After that: a core left running must not pass for another app's proxy.
         match sysproxy::recover_at_startup(&paths.proxy_marker()) {
             Ok(true) => tracing::info!("restored the system proxy left behind by a previous session"),
@@ -2360,12 +2366,19 @@ impl Engine {
     /// back and remove the run configs without waiting for the engine's locks. The caller
     /// keeps connections down and ends the process next. On Windows the cores end with it,
     /// including a core kept for direct connections, and the service stops its Mihomo.
+    /// Elsewhere nothing would end them before the next start, so they are ended here.
     pub fn release_for_exit(&self) -> Result<()> {
         self.lift_hold();
+        // Taken before the cores are asked to quit, so the watchdog can't take it for a
+        // dropped connection while the proxy is being given back.
+        let run = self.run.try_lock();
+        // Before the connect is cancelled: the cores it drops take their pid files along.
+        #[cfg(unix)]
+        let cores = crate::process::end_cores(&self.paths.runtime_dir(), &core_bins(&self.paths));
         self.cancel_start();
         let proxy = if cfg!(target_os = "android") {
             Ok(())
-        } else if let Ok(_run) = self.run.try_lock() {
+        } else if run.is_ok() {
             // Avoid the status locks that release_proxy takes.
             sysproxy::disable(&self.paths.proxy_marker())
         } else {
@@ -2373,6 +2386,11 @@ impl Engine {
             // recovery marker must survive even if the current OS settings look restored.
             Err(Error::Other("the connection is still being changed; proxy recovery is deferred to the next start".into()))
         };
+        // The cores still there after their time to quit are killed.
+        #[cfg(unix)]
+        if let Some(ending) = cores {
+            let _ = ending.join();
+        }
         self.remove_run_configs();
         // The provider lists of an update being compared hold the servers' keys too.
         remove_stale_scratch(&self.paths.runtime_dir());
@@ -4516,6 +4534,71 @@ rules:
         assert!(!st.busy && !st.running && st.error.is_none(), "{st:?}");
         drop(kept);
         assert!(e.start().await.is_err());
+    }
+
+    /// Unix: nothing else ends the cores after a forced exit. They are asked to quit, one
+    /// that doesn't is killed, and a program that is none of ours is left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_forced_exit_leaves_no_core_running() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (cores, runtime) = (e.paths.cores_dir(), e.paths.runtime_dir());
+        // Stand-ins under the cores' names: one quits when asked, one doesn't.
+        let stand_in = |core, program: &str| {
+            let at = crate::cores::binary_path(&cores, core);
+            std::os::unix::fs::symlink(program, &at).unwrap();
+            std::process::Command::new(at)
+        };
+        let start = |mut command: std::process::Command, pid_file: &str| {
+            let child = command.spawn().unwrap();
+            let at = runtime.join(pid_file);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, child.id().to_string()).unwrap();
+            child
+        };
+        let ready = dir.path().join("ready");
+        let mut polite = stand_in(super::CoreKind::Mihomo, "/bin/sleep");
+        polite.arg("30");
+        let mut polite = start(polite, "main/mihomo/mihomo.pid");
+        let mut stubborn = stand_in(super::CoreKind::Shoes, "/bin/sh");
+        stubborn.args(["-c", "trap '' TERM; : > \"$0\"; while :; do sleep 1; done"]).arg(&ready);
+        let mut stubborn = start(stubborn, "main/shoes.pid");
+        // Another program under a number a pid file names.
+        let mut other = std::process::Command::new("/bin/cat");
+        other.stdin(std::process::Stdio::piped());
+        let mut other = start(other, "tester/xray.pid");
+        while !ready.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // The engine's locks are busy: nothing waits for them.
+        let _run = e.run.lock().await;
+        let _status = e.status.write().unwrap();
+        let _settings = e.settings.write().unwrap();
+        let started = std::time::Instant::now();
+        let _ = e.release_for_exit();
+        // The one that doesn't quit has its time, and on Linux all stays inside the 3
+        // seconds a forced exit has there.
+        let (grace, limit) = if cfg!(target_os = "linux") { (2000, 2900) } else { (3000, 4500) };
+        let took = started.elapsed().as_millis();
+        assert!((grace..limit).contains(&took), "{took} ms");
+        let ended = |child: &mut std::process::Child| {
+            for _ in 0..100 {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return status.signal();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = child.kill();
+            None
+        };
+        assert_eq!(ended(&mut polite), Some(libc::SIGTERM));
+        assert_eq!(ended(&mut stubborn), Some(libc::SIGKILL));
+        assert!(other.try_wait().unwrap().is_none(), "not one of ours");
+        let _ = other.kill();
+        let _ = other.wait();
     }
 
     /// A connect that began before a disconnect does not run after it (this is what keeps a

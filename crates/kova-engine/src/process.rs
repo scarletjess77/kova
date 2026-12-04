@@ -228,7 +228,67 @@ pub async fn finish_dropped() {
 /// Only a process still running one of `bins` is ended, so a reused process number is
 /// left alone. Looks for `<core>.pid` files in `dir` and the folders in it.
 pub fn end_leftovers(dir: &Path, bins: &[std::path::PathBuf]) {
-    let bins: Vec<std::path::PathBuf> = bins.iter().map(|b| std::fs::canonicalize(b).unwrap_or_else(|_| b.clone())).collect();
+    let bins = resolved(bins);
+    for path in pid_files(dir) {
+        #[cfg(unix)]
+        if let Some(pid) = core_in(&path, &bins) {
+            // SAFETY: plain signal to a process checked to be one of our cores.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            tracing::info!("ended a core left running by a previous Kova (process {pid})");
+        }
+        #[cfg(not(unix))]
+        let _ = &bins;
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// How long [`end_cores`] gives a core to quit, and to take down TUN and its routes and
+/// firewall rules: as long as [`CoreProcess::stop`] does, but on Linux less, inside the 3
+/// seconds a forced exit has there for its cleanup, which also gives the system proxy back.
+#[cfg(unix)]
+const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(if cfg!(target_os = "linux") { 2 } else { 3 });
+
+/// For an exit that can't wait for [`CoreProcess::stop`] (on Windows the job ends the
+/// cores): ask the cores of the pid files in `dir` that run one of `bins` to quit
+/// (SIGTERM). The thread returned, if there are any, kills those still there after
+/// `EXIT_GRACE`, whatever the caller does meanwhile; join it before the process ends.
+#[cfg(unix)]
+pub(crate) fn end_cores(dir: &Path, bins: &[std::path::PathBuf]) -> Option<std::thread::JoinHandle<()>> {
+    let bins = resolved(bins);
+    let mut cores: Vec<i32> = pid_files(dir).iter().filter_map(|f| core_in(f, &bins)).collect();
+    if cores.is_empty() {
+        return None;
+    }
+    for &pid in &cores {
+        // SAFETY: plain signal to a process checked to be one of our cores.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
+    Some(std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + EXIT_GRACE;
+        loop {
+            // Checked again each time: the number of one that has ended can be reused.
+            cores.retain(|&pid| runs_one_of(pid, &bins));
+            if cores.is_empty() || std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        for pid in cores {
+            // SAFETY: as above.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            tracing::warn!("killed a core that did not quit in time (process {pid})");
+        }
+    }))
+}
+
+/// `bins` as [`image_of`] gives a program: with links resolved.
+fn resolved(bins: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    bins.iter().map(|b| std::fs::canonicalize(b).unwrap_or_else(|_| b.clone())).collect()
+}
+
+/// The `<core>.pid` files in `dir` and the folders in it.
+fn pid_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
     let mut dirs = vec![dir.to_path_buf()];
     let mut i = 0;
     while i < dirs.len() && i < 32 {
@@ -240,23 +300,24 @@ pub fn end_leftovers(dir: &Path, bins: &[std::path::PathBuf]) {
                         dirs.push(path);
                     }
                 } else if path.extension().is_some_and(|x| x == "pid") {
-                    #[cfg(unix)]
-                    if let Some(pid) = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<i32>().ok())
-                        && pid > 1
-                        && image_of(pid).is_some_and(|img| bins.contains(&img))
-                    {
-                        // SAFETY: plain signal to a process checked to be one of our cores.
-                        unsafe { libc::kill(pid, libc::SIGKILL) };
-                        tracing::info!("ended a core left running by a previous Kova (process {pid})");
-                    }
-                    #[cfg(not(unix))]
-                    let _ = bins;
-                    let _ = std::fs::remove_file(&path);
+                    found.push(path);
                 }
             }
         }
         i += 1;
     }
+    found
+}
+
+/// The process the pid file `file` names, if it runs one of `bins`.
+#[cfg(unix)]
+fn core_in(file: &Path, bins: &[std::path::PathBuf]) -> Option<i32> {
+    std::fs::read_to_string(file).ok().and_then(|t| t.trim().parse::<i32>().ok()).filter(|&pid| pid > 1 && runs_one_of(pid, bins))
+}
+
+#[cfg(unix)]
+fn runs_one_of(pid: i32, bins: &[std::path::PathBuf]) -> bool {
+    image_of(pid).is_some_and(|img| bins.contains(&img))
 }
 
 /// The program process `pid` runs.
@@ -266,7 +327,9 @@ fn image_of(pid: i32) -> Option<std::path::PathBuf> {
     {
         let out = std::process::Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output().ok()?;
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+        // The path it was started with, which may lead through links (/var on a Mac).
+        let resolve = |p: std::path::PathBuf| if p.is_absolute() { std::fs::canonicalize(&p).unwrap_or(p) } else { p };
+        (!path.is_empty()).then(|| resolve(std::path::PathBuf::from(path)))
     }
     #[cfg(not(target_os = "macos"))]
     {
