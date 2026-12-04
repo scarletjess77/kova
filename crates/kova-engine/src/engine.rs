@@ -4552,7 +4552,9 @@ rules:
             std::process::Command::new(at)
         };
         let start = |mut command: std::process::Command, pid_file: &str| {
-            let child = command.spawn().unwrap();
+            // None holds the test's output. The input is a pipe the test keeps open.
+            use std::process::Stdio;
+            let child = command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
             let at = runtime.join(pid_file);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             std::fs::write(at, child.id().to_string()).unwrap();
@@ -4563,12 +4565,11 @@ rules:
         polite.arg("30");
         let mut polite = start(polite, "main/mihomo/mihomo.pid");
         let mut stubborn = stand_in(super::CoreKind::Shoes, "/bin/sh");
-        stubborn.args(["-c", "trap '' TERM; : > \"$0\"; while :; do sleep 1; done"]).arg(&ready);
+        // It waits in the shell itself: a program it started would outlive it.
+        stubborn.args(["-c", "trap '' TERM; : > \"$0\"; read -r _"]).arg(&ready);
         let mut stubborn = start(stubborn, "main/shoes.pid");
         // Another program under a number a pid file names.
-        let mut other = std::process::Command::new("/bin/cat");
-        other.stdin(std::process::Stdio::piped());
-        let mut other = start(other, "tester/xray.pid");
+        let mut other = start(std::process::Command::new("/bin/cat"), "tester/xray.pid");
         while !ready.exists() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -4833,29 +4834,35 @@ mod update_tests {
         quiet_settings(&e);
         e.add_profile("trojan://pw@a.example:443#A", Some("one".into())).await.unwrap();
         let (base, pages) = site().await;
-        // A connected engine downloads through its proxy port: the server is that too,
-        // and is then asked for the whole address.
-        // Files with the list every config names, and one that tells them apart.
-        let publish = |mark: &str| {
+        // Files with the list every config names, and one that tells them apart. `at` is
+        // what the server is asked for before their paths.
+        let publish = |at: &str, mark: &str| {
             for path in ["/geoip.dat", "/geosite.dat"] {
                 let list = |name: &str| [&[0x0a, name.len() as u8 + 2, 0x0a, name.len() as u8][..], name.as_bytes()].concat();
-                let body = String::from_utf8([list("private"), list(mark)].concat()).unwrap();
-                set(&pages, path, body.clone());
-                set(&pages, format!("{base}{path}").leak(), body);
+                set(&pages, format!("{at}{path}").leak(), String::from_utf8([list("private"), list(mark)].concat()).unwrap());
             }
         };
-        publish("first");
+        let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
         {
             let mut s = e.settings.write().unwrap();
-            s.core.mixed_port = base.rsplit(':').next().unwrap().parse().unwrap();
+            s.core.mixed_port = port;
             s.core.geodata = GeoSource::Custom { geoip: format!("{base}/geoip.dat"), geosite: format!("{base}/geosite.dat") };
         }
+        publish("", "first");
         assert!(e.update_geodata().await.unwrap().changed, "the first download");
         assert!(!e.update_geodata().await.unwrap().changed, "the same again");
 
+        // A connected engine downloads through its proxy port, which here is the server
+        // too. From now on it only answers what a proxy is asked, the whole address: a
+        // download that went anywhere else, even one passed on to it, finds nothing.
+        pages.lock().unwrap().clear();
+        publish(&base, "first");
         let up = async || {
             let id = connected(&e).await;
-            e.set_status(|s| s.running = true);
+            e.set_status(|s| {
+                s.running = true;
+                s.mixed_port = port;
+            });
             id
         };
         let reconnects = async |why: &str| {
@@ -4866,11 +4873,11 @@ mod update_tests {
         let id = up().await;
         assert!(!e.update_geodata().await.unwrap().changed);
         assert_eq!(e.run_id().await, Some(id), "nothing changed");
-        publish("changed");
+        publish(&base, "changed");
         reconnects("changed upstream").await;
 
         up().await;
-        publish("again");
+        publish(&base, "again");
         // As the background refresh does: installed, and the connection runs on.
         e.refresh_geodata_files(true).await.unwrap();
         reconnects("installed since the connect").await;
