@@ -1,7 +1,12 @@
 // Drives the installed Kova on a throwaway GitHub-hosted Windows runner and checks what
 // unit and engine tests can't: connecting through the Windows service with TUN and the
 // system proxy, traffic, direct connections surviving changes, and quitting.
-// .github/workflows/windows-app-smoke.yml installs the published release first.
+// .github/workflows/windows-app-smoke.yml installs the published release first, or, for
+// .github/workflows/windows-app-smoke-build.yml, an installer built from the branch.
+//
+// KOVA_SMOKE_TUN_READY=1, for a build that waits until Mihomo carries traffic: each
+// connect with TUN is timed and must show in Mihomo's log that the wait's check got
+// through, and check 7 connects with a rule list that takes a while to load.
 //
 // KOVA_SMOKE_ACCOUNT chooses who runs Kova. `admin` (the default): the runner's own
 // elevated account, with the service forced. `standard`: a local user made for this run
@@ -27,6 +32,7 @@ const { randomBytes } = await import('node:crypto');
 
 const ACCOUNT = process.env.KOVA_SMOKE_ACCOUNT || 'admin';
 const STANDARD = ACCOUNT === 'standard';
+const TUN_READY = process.env.KOVA_SMOKE_TUN_READY === '1';
 const TAG = process.env.KOVA_SMOKE_TAG ?? '';
 const VERSION = TAG.replace(/^v/, '');
 const OUT = process.env.KOVA_SMOKE_OUT || path.join(process.env.RUNNER_TEMP, 'kova-smoke-out');
@@ -635,7 +641,7 @@ async function withoutWindow() {
     record('service', 'the standard user can start KovaService', /start-exit=0\b/.test(text) && running,
       `${text.match(/start-exit=\d+/)?.[0] ?? 'no exit code'}, the service is ${found}; ${short}`);
   });
-  for (const [check, name] of [[2, 'connecting'], [3, 'traffic'], [4, 'direct connections survive changes'], [5, 'quitting while connected'], [6, 'quitting while not connected']]) {
+  for (const [check, name] of [[2, 'connecting'], [3, 'traffic'], [4, 'direct connections survive changes'], [5, 'quitting while connected'], [6, 'quitting while not connected'], ...(TUN_READY ? [[7, LATE_LIST]] : [])]) {
     notRun(check, name, 'the app could not be driven as the standard user');
   }
 }
@@ -925,16 +931,65 @@ function watchInternet() {
 }
 
 /** Connect and wait for a state that stays: TUN can report a failure a little later. */
-async function connect() {
+async function connect(check) {
+  const from = TUN_READY ? await eventsFromHere() : 0;
+  const asked = Date.now();
   await invoke('connect', {}, 100000);
+  const took = Date.now() - asked;
   const [ok, why] = await poll(async () => {
     const { status } = await state();
     return [status.running && !status.busy, JSON.stringify(status)];
   }, 30000);
   if (!ok) throw new Error(`not connected: ${why}`);
+  if (TUN_READY) await drainEvents();
   await sleep(6000);
   await ps('ipconfig /flushdns | Out-Null');
   connected = true;
+  if (TUN_READY) await guarded(check, 'what shows that Mihomo carried traffic', () => proveReady(check, from, took));
+}
+
+// What a connect says when it went on without knowing that Mihomo carries traffic: the
+// warning, its log line, and the line for a check that could not be made at all.
+const NOT_READY = ['still getting ready', 'did not open the port Kova checks it through', 'does not carry traffic yet'];
+const CONNECT_LIMIT = 25000;
+// Mihomo's own lines (listener/inbound/tunnel.go and tunnel/tunnel.go): the tunnel Kova
+// adds to the config, with where it leads, and a connection taken through it. Mihomo
+// closes without a line what comes in before it carries traffic, and the target is a
+// port Kova opened for this connect, so only Kova's check leads there.
+const READY_TUNNEL = /^Tunnel\[kova-ready(?:-\d+)?\]\(127\.0\.0\.1:(\d+)\)proxy listening at: tcp:\/\/127\.0\.0\.1:\d+/;
+const throughReadyTunnel = (target) => new RegExp(`^\\[TCP\\] 127\\.0\\.0\\.1:\\d+(?:\\(.*\\))? --> 127\\.0\\.0\\.1:${target} using DIRECT\\b`);
+
+/** Where in `seenEvents` the events from now on will start. */
+async function eventsFromHere() {
+  await drainEvents();
+  return seenEvents.length;
+}
+
+/**
+ * For the connect that took `took` ms, with the events from `from` on: that it was quick
+ * enough, that Mihomo's log shows Kova's check getting through, and that nothing says the
+ * check gave up. Returns Mihomo's lines and which of them is the check (-1: none).
+ */
+async function proveReady(check, from, took) {
+  const seconds = (took / 1000).toFixed(1);
+  record(check, `connecting with TUN took ${seconds} s, no more than ${CONNECT_LIMIT / 1000} s`, took <= CONNECT_LIMIT, `${seconds} s`);
+  let lines = [];
+  let carried = -1;
+  const [found, why] = await poll(async () => {
+    await drainEvents();
+    lines = seenEvents.slice(from).filter((e) => e.type === 'log' && e.source === 'mihomo').map((e) => e.message);
+    const open = lines.findLastIndex((l) => READY_TUNNEL.test(l));
+    if (open < 0) return [false, `no line of a kova-ready tunnel among ${lines.length} lines of Mihomo`];
+    const wanted = throughReadyTunnel(READY_TUNNEL.exec(lines[open])[1]);
+    carried = lines.findIndex((l, i) => i > open && wanted.test(l));
+    return [carried >= 0, carried < 0 ? `no connection through it: ${lines[open]}` : `${lines[open]} | ${lines[carried]}`];
+  }, 10000, 500);
+  record(check, 'Mihomo\'s log shows the kova-ready tunnel open and Kova\'s check going through it', found, why);
+  const { status } = await state();
+  const gaveUp = [status, ...seenEvents.slice(from)].map((e) => JSON.stringify(e)).filter((text) => NOT_READY.some((said) => text.includes(said)));
+  record(check, 'neither the status nor any event says Mihomo was not ready or could not be checked', gaveUp.length === 0,
+    gaveUp.join(' | ') || `none in the status or the ${seenEvents.length - from} events of this connect`);
+  return { lines, carried };
 }
 
 const connectedState = (s) => s.running && !s.busy && s.core === 'mihomo' && s.tun_active && s.system_proxy_active && !s.error && !s.warning;
@@ -997,7 +1052,7 @@ async function checkConnect() {
   const before = await snapshot();
   watchInternet();
   const connectAsked = Date.now();
-  await connect();
+  await connect(2);
   const { status } = await state();
   record(2, 'connected with TUN and system proxy, without an error or warning', connectedState(status), describeStatus(status));
   await assertStillOnline();
@@ -1142,7 +1197,7 @@ async function checkQuitConnected() {
   if (!app || app.exit) await launch();
   let ready = false;
   await guarded(5, 'connecting again before quit', async () => {
-    await connect();
+    await connect(5);
     const { status } = await state();
     const snap = await snapshot();
     sawTun ||= tunAdapters(snap).length > 0;
@@ -1196,6 +1251,82 @@ async function checkQuitDisconnected() {
   await afterQuit(6);
   const crash = path.join(DATA, 'logs', 'crash.log');
   record(6, 'no crash was recorded', !fs.existsSync(crash), fs.existsSync(crash) ? brief(fs.readFileSync(crash, 'utf8')) : 'no crash.log');
+}
+
+const LATE_LIST = 'connecting while a rule list takes 6 s to load';
+const LIST_DELAY = 6000;
+
+/**
+ * A profile of the user's own, whose only way to the test server is a rule list that this
+ * script serves late. Mihomo opens its ports and TUN, then loads the list, and closes
+ * whatever comes in meanwhile: the connect has to last until that is over.
+ */
+async function checkLateList() {
+  cutoff = Date.now() + 90000;
+  const asked = [];
+  const list = http.createServer((req, res) => {
+    const request = { url: req.url, answered: null };
+    asked.push(request);
+    setTimeout(() => {
+      request.answered = Date.now();
+      res.writeHead(200, { 'Content-Type': 'text/yaml', Connection: 'close' }).end(`payload:\n  - '+.${DOMAIN}'\n`);
+    }, LIST_DELAY);
+  });
+  await within(new Promise((resolve, reject) => {
+    list.once('error', reject);
+    list.listen(0, '127.0.0.1', resolve);
+  }), 10000, 'listening for the rule list');
+  webServers.push(list);
+
+  await launch();
+  const [server] = SERVERS;
+  // A path of its own, so Mihomo has no copy of the list yet.
+  const url = `http://127.0.0.1:${list.address().port}/${randomBytes(8).toString('hex')}.yaml`;
+  const input = `proxies:
+  - {name: Smoke Late, type: ss, server: 127.0.0.1, port: ${server.port}, cipher: aes-128-gcm, password: ${server.password}}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [Smoke Late]}
+rule-providers:
+  smoke-late: {type: http, behavior: domain, url: '${url}', interval: 0}
+rules:
+  - RULE-SET,smoke-late,Proxy
+  - MATCH,DIRECT
+`;
+  const profile = await invoke('add_profile', { input, name: 'Smoke late list' }, 30000);
+  await invoke('set_active_profile', { id: profile.id }, 30000);
+  const { settings } = await state();
+  // Or the rule for the test name set above would lead there without the list.
+  settings.core.apply_rules_to_clash_profiles = false;
+  await invoke('save_settings', { settings }, 60000);
+  // Before, not after: the request below is to follow the connect at once.
+  await ps('ipconfig /flushdns | Out-Null');
+
+  const from = await eventsFromHere();
+  const began = Date.now();
+  await invoke('connect', {}, 100000);
+  const done = Date.now();
+  connected = true;
+  const first = await throughTun().then(
+    (a) => ({ ok: a.body === server.id && fakeIp(a.remote), text: `connected to ${a.remote}, HTTP ${a.status} "${brief(a.body, 80)}"` }),
+    (e) => ({ ok: false, text: e.message }));
+  const answeredAfter = Date.now() - done;
+  const took = done - began;
+
+  record(7, `that connect lasted ${(took / 1000).toFixed(1)} s, at least as long as the list takes, and ended after it was served`,
+    took >= LIST_DELAY && asked.length > 0 && asked[0].answered >= began && asked[0].answered <= done,
+    `${asked.length} requests for the list${asked[0]?.answered ? `, the first answered ${((done - asked[0].answered) / 1000).toFixed(1)} s before connect returned` : ''}`);
+  record(7, 'the first request through TUN right after it goes by the late list to the test server', first.ok, `${first.text}, ${answeredAfter} ms after connect returned`);
+  const { status } = await state();
+  record(7, 'connected with TUN and system proxy, without an error or warning', connectedState(status), describeStatus(status));
+  const { lines, carried } = await proveReady(7, from, took);
+  const loading = lines.indexOf('Start initial provider smoke-late');
+  record(7, 'Kova\'s check got through only after Mihomo had started to load the list', loading >= 0 && carried > loading,
+    `Mihomo's lines of this connect: loading the list at ${loading}, the check at ${carried} (-1: no such line)`);
+
+  cutoff = Infinity;
+  await quit(7);
+  connected = false;
+  await afterQuit(7);
 }
 
 // ------------------------------------------------------------------------------- finish
@@ -1305,4 +1436,14 @@ await guarded(6, 'quitting while not connected', async () => {
   }
   await checkQuitDisconnected();
 });
+// Last, as it changes the profile and settings; it has a time limit of its own.
+if (TUN_READY) {
+  await guarded(7, LATE_LIST, async () => {
+    if (app && !app.exit) {
+      await run('taskkill', ['/F', '/PID', String(app.pid)]);
+      await within(app.exited, 10000, 'ending the previous instance');
+    }
+    await checkLateList();
+  });
+}
 await finish();

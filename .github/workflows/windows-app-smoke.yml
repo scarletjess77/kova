@@ -3,7 +3,8 @@
 # connected, quit (scripts/windows-app-smoke.mjs). Nothing is built: the released bytes
 # are what is tested. Runs on pushes to qa/app-smoke, and by hand for another release.
 # Twice, each on its own machine: with Kova run by the runner's administrator account, and
-# by a standard local user made for the run.
+# by a standard local user made for the run. windows-app-smoke-build.yml calls it to test
+# an installer built from a branch in the same way.
 name: Windows app smoke
 
 on:
@@ -16,6 +17,23 @@ on:
         required: true
         default: v0.5.0-beta.1
         type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: The version of the installer, as a tag
+        required: true
+        type: string
+      installer_key:
+        description: Cache key of an installer built by the caller, tested instead of a published one
+        required: true
+        type: string
+      installer_sha256:
+        required: true
+        type: string
+      tun_ready:
+        description: Also check that a connect with TUN waits until Mihomo carries traffic
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -33,6 +51,7 @@ jobs:
     env:
       KOVA_SMOKE_TAG: ${{ inputs.tag || 'v0.5.0-beta.1' }}
       KOVA_SMOKE_ACCOUNT: ${{ matrix.account }}
+      KOVA_SMOKE_TUN_READY: ${{ inputs.tun_ready && '1' || '' }}
     defaults:
       run:
         shell: pwsh
@@ -44,7 +63,30 @@ jobs:
         with:
           node-version: 22
 
+      - name: Fetch the installer built by the caller
+        if: ${{ inputs.installer_key }}
+        timeout-minutes: 5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: smoke-installer
+          key: ${{ inputs.installer_key }}
+          fail-on-cache-miss: true
+
+      - name: Verify the built installer
+        if: ${{ inputs.installer_key }}
+        env:
+          KOVA_INSTALLER_SHA256: ${{ inputs.installer_sha256 }}
+        run: |
+          $path = (Resolve-Path -LiteralPath "smoke-installer\Kova_$($env:KOVA_SMOKE_TAG.TrimStart('v'))_Windows.exe" -ErrorAction Stop).Path
+          $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+          if ($hash -ne $env:KOVA_INSTALLER_SHA256) {
+            throw "The built installer's SHA-256 was $hash, expected $env:KOVA_INSTALLER_SHA256."
+          }
+          Write-Host "Verified $path SHA-256 $hash"
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "KOVA_SMOKE_INSTALLER=$path" -Encoding utf8
+
       - name: Download and verify the released Windows installer
+        if: ${{ !inputs.installer_key }}
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}

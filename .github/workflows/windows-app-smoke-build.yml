@@ -1,0 +1,90 @@
+# The Windows installer built from the branch itself, then installed and driven on
+# throwaway machines the way windows-app-smoke.yml drives a published one, by calling it:
+# the same two accounts and the same script, here also checking that a connect with TUN
+# returns only once Mihomo carries traffic (KOVA_SMOKE_TUN_READY). Nothing is released.
+name: Windows app smoke of a build
+
+on:
+  push:
+    branches: [qa/ready-tun]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'scarletjess77/kova'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.installer.outputs.tag }}
+      key: ${{ steps.installer.outputs.key }}
+      sha256: ${{ steps.installer.outputs.sha256 }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Stage the pinned Windows cores
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo run --locked -q -p kova-engine --example bundle_cores -- src-tauri/resources/cores
+
+      - name: Build the NSIS installer
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $config = Join-Path $env:RUNNER_TEMP 'kova-smoke-bundle.json'
+          '{"bundle":{"createUpdaterArtifacts":false,"resources":{"resources/cores/":"cores/"}}}' |
+            Set-Content -LiteralPath $config
+          npm run tauri -- build --bundles nsis --config $config -- --locked
+
+      - name: Name the installer and take its hash
+        id: installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -Raw -LiteralPath src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ($version -cnotmatch '\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-beta\.[1-9][0-9]*)?\z') {
+            throw "The version in the tree must be X.Y.Z or X.Y.Z-beta.N, not $version."
+          }
+          New-Item -ItemType Directory -Path smoke-installer | Out-Null
+          $path = "smoke-installer/Kova_${version}_Windows.exe"
+          Copy-Item -LiteralPath "target/release/bundle/nsis/Kova_${version}_x64-setup.exe" -Destination $path
+          $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+          Write-Host "Built $path SHA-256 $hash"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8 -Value @(
+            "tag=v$version"
+            "key=app-smoke-installer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            "sha256=$hash"
+          )
+
+      # The cache is how the two test machines get it, with no right beyond reading.
+      - name: Keep the installer for the test machines
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: smoke-installer
+          key: ${{ steps.installer.outputs.key }}
+
+  app:
+    needs: build
+    # `$/`: the file of this same commit.
+    uses: $/.github/workflows/windows-app-smoke.yml
+    with:
+      tag: ${{ needs.build.outputs.tag }}
+      installer_key: ${{ needs.build.outputs.key }}
+      installer_sha256: ${{ needs.build.outputs.sha256 }}
+      tun_ready: true
