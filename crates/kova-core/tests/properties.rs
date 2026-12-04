@@ -156,7 +156,7 @@ fn top_key() -> impl Strategy<Value = &'static str> {
     prop_oneof![
         4 => select(invariants::STRIPPED),
         1 => select(invariants::SERVICE_STRIPPED),
-        6 => select(&["listeners", "tunnels", "dns", "proxy-providers", "rule-providers", "ntp"][..]),
+        6 => select(&["listeners", "tunnels", "dns", "proxy-providers", "rule-providers", "ntp", "tls"][..]),
         2 => select(&["secret", "external-controller", "allow-lan", "bind-address", "geo-auto-update", "tun", "mixed-port", "proxies"][..]),
     ]
 }
@@ -171,6 +171,7 @@ fn value_for(name: &'static str) -> BoxedStrategy<String> {
             .boxed(),
         "ntp" => (field("write-to-system", &["true"]), field("enable", &["true"])).prop_map(|(a, b)| flow_map(vec![a, b])).boxed(),
         "tun" => text(&["{enable: true}", "true"]).boxed(),
+        "tls" => text(&["{custom-certifactes: [x]}", "{custom-certificates: [x], certificate: c.pem}", "{<<: {custom-certifactes: [x]}}"]).boxed(),
         "proxies" => text(&[
             "[{name: A, type: trojan, server: a.example, port: 443, password: x}]",
             "[{name: RU-1, type: vless, server: b, port: 1, uuid: u, reality-opts: {public-key: k}}]",

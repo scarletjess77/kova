@@ -277,6 +277,12 @@ fn mihomo_config(format: Format, body: &str, nodes: &[Node], plan: &Plan, bridge
     if sanitize { gen_mihomo::sanitize_for_service(&yaml).map_err(|e| Error::Config(e.to_string())) } else { Ok(yaml) }
 }
 
+/// Whether `profile` is the user's own config: a local one. The combined list says it is
+/// local too, but it is made of other profiles' servers.
+fn is_own(profile: &Profile) -> bool {
+    profile.id != COMBINED && matches!(profile.source, Source::Local)
+}
+
 /// The servers called `names`, to tell whether a helper core still gets the same ones.
 fn named<'a>(nodes: &'a [Node], names: &[String]) -> Vec<&'a Node> {
     let mut out: Vec<&Node> = nodes.iter().filter(|n| names.contains(&n.name)).collect();
@@ -1444,7 +1450,8 @@ impl Engine {
     pub async fn save_profile_content(&self, id: &str, text: &str) -> Result<()> {
         let parsed = subscription::parse(text)?;
         if parsed.format == Format::Clash {
-            self.validate_clash(text).await?;
+            let own = self.profiles.read().unwrap().get(id).is_some_and(is_own);
+            self.validate_clash(text, own).await?;
         }
         if self.profiles.read().unwrap().get(id).is_none() {
             return Err(Error::Other("profile not found".into()));
@@ -1686,7 +1693,20 @@ impl Engine {
         }
     }
 
-    async fn validate_clash(&self, text: &str) -> Result<()> {
+    /// Say so when the config made from `body` leaves out certificate authorities it
+    /// adds: servers that only those vouch for will not connect.
+    fn report_left_out_authorities(&self, body: &str, opts: &RuntimeOptions) {
+        if opts.own_profile || !gen_mihomo::adds_certificate_authorities(body) {
+            return;
+        }
+        let message = "the subscription's certificate authorities (tls: custom-certifactes) were left out: only a local profile may add them";
+        self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: message.into() });
+        tracing::warn!("{message}");
+    }
+
+    /// Whether Mihomo takes `text` as the Clash config of a profile that is the user's
+    /// own or not (`own_profile`).
+    async fn validate_clash(&self, text: &str, own_profile: bool) -> Result<()> {
         let bin = cores::binary_path(&self.paths.cores_dir(), CoreKind::Mihomo);
         if !bin.exists() {
             return Ok(());
@@ -1694,7 +1714,8 @@ impl Engine {
         let dir = self.paths.runtime_dir().join("check");
         std::fs::create_dir_all(&dir)?;
         self.seed_geodata(&dir);
-        let merged = gen_mihomo::merge_clash(text, &self.settings().core).map_err(|e| Error::Config(e.to_string()))?;
+        let opts = RuntimeOptions { own_profile, ..self.settings().core };
+        let merged = gen_mihomo::merge_clash(text, &opts).map_err(|e| Error::Config(e.to_string()))?;
         let file = dir.join("config.yaml");
         std::fs::write(&file, merged)?;
         let (d, f) = (dir.to_string_lossy().to_string(), file.to_string_lossy().to_string());
@@ -1979,6 +2000,9 @@ impl Engine {
         }
         self.check_geodata(&next.opts).await.ok()?;
         next.config = mihomo_config(profile.format, &next.localized, &nodes, &next.plan, &was.bridges, &next.opts, was.sanitize).ok()?;
+        if profile.format == Format::Clash {
+            self.report_left_out_authorities(&next.body, &next.opts);
+        }
         next.profile = profile;
         // The routing presets also say which resolver answers for their names.
         gen_mihomo::only_routing_differs(&was.config, &next.config, from_settings).then_some((next, nodes))
@@ -2596,6 +2620,7 @@ impl Engine {
         let quiet = purpose == Purpose::Tester;
         // As the user has them, before this run's own values go in.
         let settings = opts.clone();
+        opts.own_profile = is_own(&profile);
         // Internal ports are picked fresh each run so they can't collide with other clients
         // (Clash Verge also defaults its controller to 9097) or with a leftover core.
         opts.controller_port = free_port()?;
@@ -2911,6 +2936,7 @@ impl Engine {
             };
             (localized, provider_files) = self.localize_providers(&body, &home, ProviderRoute::Connect { via_proxy }, sub_url).await;
             clash = runs_clash_config(&profile).then(|| ClashContent::of(&localized, &provider_files));
+            self.report_left_out_authorities(&body, &opts);
         }
         // Kova itself has administrator or root rights (TUN on macOS, or started that
         // way), or the Mihomo it starts has network rights (the Linux TUN copy): its
@@ -4195,6 +4221,19 @@ mod tests {
         assert!(!provider_allowed("http://localhost:25500/p", Some("http://127.0.0.1:25500/sub")));
         // A local profile is the user's own config: nothing is refused.
         assert!(provider_allowed("http://127.0.0.1:25500/p", None));
+    }
+
+    #[tokio::test]
+    async fn only_a_local_profile_is_the_users_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = super::Engine::new(dir.path()).unwrap();
+        // The combined list says it is local, but its servers are other profiles'.
+        let combined = e.combined_profile(0);
+        assert!(!super::is_own(&combined));
+        let local = super::Profile { id: "mine".into(), ..combined };
+        assert!(super::is_own(&local));
+        let source = crate::store::Source::Remote { url: "https://sub.example.com/s".into(), user_agent: None, update_hours: 12, via_proxy: true, headers: Vec::new() };
+        assert!(!super::is_own(&super::Profile { source, ..local }));
     }
 
     /// A refused provider's file is a list Kova reads as having a server.

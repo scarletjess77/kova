@@ -151,6 +151,14 @@ pub fn from_app_link(link: &str) -> Option<String> {
     };
     // An address passed whole may still be percent-encoded.
     let payload = if payload.contains("://") { payload } else { decode(&payload) };
+    // One address or share link and nothing more: with line breaks a link could fill the
+    // import box with a whole config, which would then be taken for the user's own. Only
+    // a share link's name, after `#`, may have spaces (`%20` decoded with the address).
+    let (address, name) = payload.split_once('#').unwrap_or((payload.as_str(), ""));
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if address.contains(|c: char| c.is_whitespace() || breaks(c)) || name.contains(breaks) {
+        return None;
+    }
     let scheme = payload.split("://").next()?;
     let ok = !scheme.is_empty() && scheme.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '+') && payload.len() > scheme.len() + 3;
     (ok && payload.len() <= 8192 && !payload.starts_with("kova://")).then_some(payload)
@@ -845,6 +853,50 @@ mod tests {
         for bad in ["kova://connect", "kova://import/", "kova://import/notalink", "happ://add/https://x", "kova://import/kova://import/https://x", "kova://import?name=x"] {
             assert_eq!(from_app_link(bad), None, "{bad}");
         }
+    }
+
+    /// Encoded spaces in a name are part of an ordinary link, whichever way it was built.
+    #[test]
+    fn app_links_keep_names_with_spaces() {
+        let cases = [
+            ("kova://import/vless://id@203.0.113.1:443#My%20Server", "vless://id@203.0.113.1:443#My%20Server"),
+            ("kova://import/vless://id@203.0.113.1:443#My Server", "vless://id@203.0.113.1:443#My Server"),
+            ("kova://import?url=vless%3A%2F%2Fid%40203.0.113.1%3A443%23My%2520Server", "vless://id@203.0.113.1:443#My%20Server"),
+            ("kova://import?url=vless%3A%2F%2Fid%40203.0.113.1%3A443%23My%20Server", "vless://id@203.0.113.1:443#My Server"),
+            ("kova://import/vless%3A%2F%2Fid%40203.0.113.1%3A443%23My%E3%80%80Server", "vless://id@203.0.113.1:443#My\u{3000}Server"),
+            ("kova://import/https%3A%2F%2Fsub.example.com%2Fa%2520b", "https://sub.example.com/a%20b"),
+            ("  kova://install-config?url=https%3A%2F%2Fs.example%2Fc&name=My%20VPN\n", "https://s.example/c"),
+        ];
+        for (link, input) in cases {
+            assert_eq!(from_app_link(link).as_deref(), Some(input), "{link}");
+        }
+        assert_eq!(parse_link(&from_app_link(cases[3].0).unwrap()).unwrap().name, "My Server");
+    }
+
+    /// A link carries no more than one address or share link: not a config, which the
+    /// import box would take as the user's own.
+    #[test]
+    fn app_links_carry_no_config() {
+        // `x://y: 1`, then a `tls` section and servers: a Clash config to the parser.
+        let config = "x%3A%2F%2Fy%3A%201%0Atls%3A%20%7Bcustom-certifactes%3A%20%5Ba%5D%7D%0Aproxies%3A%20%5B%7Bname%3A%20A%2C%20type%3A%20trojan%2C%20server%3A%20a.example%2C%20port%3A%20443%2C%20password%3A%20x%7D%5D";
+        let decoded = decode(config);
+        assert_eq!(crate::subscription::parse(&decoded).unwrap().format, crate::subscription::Format::Clash, "{decoded}");
+        for link in [format!("kova://import?url={config}"), format!("kova://install-config?url={config}"), format!("kova://import/{config}")] {
+            assert_eq!(from_app_link(&link), None, "{link}");
+        }
+        // Whatever YAML or the import box takes for a new line, and other control
+        // characters, in the address or in the name. Spaces only in the name.
+        for separator in ["%0A", "%0D", "%0D%0A", "%09", "%0B", "%0C", "%00", "%C2%85", "%E2%80%A8", "%E2%80%A9"] {
+            for payload in [format!("x%3A%2F%2Fy{separator}z"), format!("x%3A%2F%2Fy%23n{separator}z")] {
+                for link in [format!("kova://import?url={payload}"), format!("kova://import/{payload}")] {
+                    assert_eq!(from_app_link(&link), None, "{link}");
+                }
+            }
+        }
+        for space in ["%20", "%C2%A0", "%E3%80%80"] {
+            assert_eq!(from_app_link(&format!("kova://import?url=https%3A%2F%2Fa.example%2F{space}b")), None, "{space}");
+        }
+        assert_eq!(from_app_link("kova://import/https://a.example/b\nproxies: []"), None);
     }
 
     use super::*;

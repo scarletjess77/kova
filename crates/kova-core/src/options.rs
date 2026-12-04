@@ -434,6 +434,10 @@ pub struct RuntimeOptions {
     /// through which the data is then fetched. Set per run.
     #[serde(skip)]
     pub without_geodata: bool,
+    /// The profile is a local one, the user's own config, which may add certificate
+    /// authorities for Mihomo to trust; a subscription may not. Set per run.
+    #[serde(skip)]
+    pub own_profile: bool,
     /// Beta. Make connections to the servers harder for DPI to recognise: the TLS
     /// handshake goes out in small pieces and UDP connections start with random packets.
     /// Done by a local Xray that every server connection is dialled through.
@@ -524,6 +528,7 @@ impl Default for RuntimeOptions {
             smart: None,
             tun_fd: None,
             without_geodata: false,
+            own_profile: false,
             anti_dpi: false,
             anti_dpi_port: None,
             xray_legacy_masks: false,

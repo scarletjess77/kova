@@ -1380,6 +1380,108 @@ async fn combined_profiles_and_protocol_filter() {
     let _ = server.kill().await;
 }
 
+/// A subscription can't make Mihomo trust a certificate authority it brings; a local
+/// profile, the user's own config, can. The same config either way, with a server whose
+/// certificate nothing else vouches for.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads cores and runs real processes"]
+async fn only_a_local_profile_adds_a_certificate_authority() {
+    let cores_cache = ensure_cores().await;
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    for file in [cores::binary_name(CoreKind::Mihomo), "geoip.dat", "geosite.dat"] {
+        std::fs::copy(cores_cache.join(file), engine.paths.cores_dir().join(file)).unwrap();
+    }
+    let xray = cores::binary_path(&cores_cache, CoreKind::Xray);
+    let cert = std::process::Command::new(&xray).args(["tls", "cert", "-domain=localhost", "-json"]).output().unwrap();
+    let cert: serde_json::Value = serde_json::from_slice(&cert.stdout).expect("a certificate");
+    let uuid = "b831381d-6324-4d53-ad4f-8cda48b30811";
+    let tls_port = free_port();
+    let server_dir = tempfile::tempdir().unwrap();
+    let server_cfg = server_dir.path().join("server.json");
+    std::fs::write(
+        &server_cfg,
+        serde_json::json!({
+            "log": { "loglevel": "warning" },
+            "inbounds": [{ "listen": "127.0.0.1", "port": tls_port, "protocol": "vless", "settings": { "clients": [{ "id": uuid }], "decryption": "none" },
+                           "streamSettings": { "network": "tcp", "security": "tls",
+                                               "tlsSettings": { "certificates": [{ "certificate": cert["certificate"], "key": cert["key"] }] } } }],
+            "outbounds": [{ "protocol": "freedom", "settings": { "finalRules": [{ "action": "allow" }] } }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut server = tokio::process::Command::new(&xray).args(["run", "-c", server_cfg.to_str().unwrap()]).kill_on_drop(true).spawn().unwrap();
+    listening(&mut server, &[tls_port]).await;
+    let target = target_server().await;
+
+    let (base, pages) = pages_server().await;
+    // An update of the subscription, fetched while connected, must not go through that server.
+    let pages_port = base.rsplit(':').next().unwrap();
+    let authority: String = cert["certificate"].as_array().unwrap().iter().map(|l| format!("      {}\n", l.as_str().unwrap())).collect();
+    let config = format!(
+        "tls:\n  custom-certifactes:\n    - |\n{authority}proxies:\n  - {{name: Signed, type: vless, server: 127.0.0.1, port: {tls_port}, uuid: {uuid}, network: tcp, tls: true, servername: localhost}}\nproxy-groups:\n  - {{name: Proxy, type: select, proxies: [Signed]}}\nrules:\n  - DST-PORT,{pages_port},DIRECT\n  - MATCH,Proxy\n"
+    );
+    pages.lock().unwrap().insert("/sub", config.clone());
+
+    let mut s = engine.settings();
+    s.system_proxy = false;
+    s.core.mixed_port = free_port();
+    s.core.presets.clear();
+    s.core.test_url = format!("http://localhost:{target}/");
+    engine.update_settings(s.clone()).await.unwrap();
+    let subscription = engine.add_profile(&format!("{base}/sub"), Some("subscription".into())).await.unwrap();
+    let local = engine.add_profile(&config, Some("mine".into())).await.unwrap();
+
+    let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", s.core.mixed_port)).unwrap()).timeout(Duration::from_secs(10)).build().unwrap();
+    let mut events = engine.subscribe();
+    // What Kova itself logged since the last look, and whether that says the authority
+    // was left out.
+    let mut logged = move || {
+        let mut said = Vec::new();
+        loop {
+            match events.try_recv() {
+                Ok(kova_engine::Event::Log { source, level, message }) if source == "kova" => said.push((level, message)),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty | tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+                _ => {}
+            }
+        }
+        let left_out = said.iter().any(|(level, message)| level == "warning" && message.contains("certificate authorities"));
+        (left_out, said)
+    };
+    for (profile, trusted) in [(&subscription, false), (&local, true)] {
+        engine.set_active_profile(&profile.id).await.unwrap();
+        logged();
+        // The latency test while disconnected runs a Mihomo of its own.
+        let delays = engine.test_delays(None).await.unwrap();
+        assert_eq!(delays.get("Signed").copied().flatten().is_some(), trusted, "{}: latency test: {delays:?}", profile.name);
+        let (left_out, said) = logged();
+        assert_eq!(left_out, !trusted, "{}: latency test: {said:?}", profile.name);
+
+        engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
+        let (left_out, said) = logged();
+        assert_eq!(left_out, !trusted, "{}: connect: {said:?}", profile.name);
+        let response = client.get(format!("http://localhost:{target}/")).send().await;
+        let body = match response.and_then(|r| r.error_for_status()) {
+            Ok(r) => r.text().await.ok(),
+            Err(_) => None,
+        };
+        assert_eq!(body.as_deref() == Some("hello from target"), trusted, "{}: {body:?}", profile.name);
+        let written = std::fs::read_to_string(root.path().join("runtime/main/mihomo/config.yaml")).unwrap();
+        assert_eq!(written.contains("custom-certifactes"), trusted, "{written}");
+        if !trusted {
+            // A changed subscription loaded into the running core says so too.
+            pages.lock().unwrap().insert("/sub", config.replace("  - MATCH,Proxy\n", "  - DOMAIN,kova.invalid,REJECT\n  - MATCH,Proxy\n"));
+            logged();
+            engine.update_profile(&profile.id).await.unwrap();
+            let (left_out, said) = logged();
+            assert!(left_out && said.iter().any(|(_, m)| m == "the change was applied without reconnecting"), "{said:?}");
+        }
+        engine.stop().await.unwrap();
+    }
+    let _ = server.kill().await;
+}
+
 /// A SOCKS5 server without a login: stands in for a remote server.
 async fn socks_server() -> u16 {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -567,11 +567,47 @@ fn read_yaml(raw: &str) -> Result<Yaml, GenError> {
     Ok(doc)
 }
 
+/// Keys of the `tls` section that add certificate authorities to those the whole Mihomo
+/// process trusts: its connections to every server, resolver and download would then
+/// accept certificates they issued. The first is Mihomo's own spelling; the second is
+/// the correct one, should it come to take that too.
+const TRUST_KEYS: [&str; 2] = ["custom-certifactes", "custom-certificates"];
+
+/// Take out of `doc` the certificate authorities it adds (see [`TRUST_KEYS`]), from
+/// every section called `tls` in any case; whether there were any.
+fn remove_added_trust(doc: &mut Mapping) -> bool {
+    let mut added = false;
+    for (key, section) in doc.iter_mut() {
+        if key.as_str().is_some_and(|k| crate::fold_key(k) == "tls")
+            && let Yaml::Mapping(tls) = section
+        {
+            tls.retain(|k, v| {
+                let trust = k.as_str().is_some_and(|k| TRUST_KEYS.iter().any(|t| k.eq_ignore_ascii_case(t)));
+                // An empty list adds none.
+                added |= trust && !v.is_null() && v.as_sequence().is_none_or(|s| !s.is_empty());
+                !trust
+            });
+        }
+    }
+    added
+}
+
+/// Whether the Clash config `raw` adds certificate authorities, which [`merge_clash`]
+/// leaves out unless the profile is the user's own.
+pub fn adds_certificate_authorities(raw: &str) -> bool {
+    let Ok(Yaml::Mapping(mut doc)) = read_yaml(raw) else { return false };
+    remove_added_trust(&mut doc)
+}
+
 /// Take an imported Clash config and apply app-controlled settings on top.
 pub fn merge_clash(raw: &str, opts: &RuntimeOptions) -> Result<String, GenError> {
     let Yaml::Mapping(mut doc) = read_yaml(raw)? else { return Err(GenError::Yaml("the profile is not a mapping".into())) };
     for k in STRIP {
         doc.remove(*k);
+    }
+    // Only the user's own config says which certificate authorities are trusted.
+    if !opts.own_profile {
+        remove_added_trust(&mut doc);
     }
     confine_inbounds(&mut doc, opts.allow_lan);
     // Before Kova adds its own providers, which keep the paths they are given.
@@ -2433,6 +2469,60 @@ rules:
 ";
         let doc: Value = serde_yaml_ng::from_str(&merge_clash(plain, &opts()).unwrap()).unwrap();
         assert_eq!(doc["proxies"][1]["server"], "a");
+    }
+
+    #[test]
+    fn a_subscription_adds_no_certificate_authority() {
+        let cases = [
+            ("Mihomo's spelling", "tls:\n  custom-certifactes:\n    - x\n"),
+            ("the correct spelling", "tls: {custom-certificates: [x]}\n"),
+            ("capitals", "tls: {Custom-Certifactes: [x], CUSTOM-CERTIFICATES: [x]}\n"),
+            ("escapes", "\"t\\x6Cs\": {\"custom-certifact\\x65s\": [x]}\n"),
+            ("standard tags", "!!str tls: !!map {!!str custom-certifactes: [x]}\n"),
+            ("an alias", "x-a: &a {custom-certifactes: [x]}\ntls: *a\n"),
+            ("an alias as the key", "x-a: &a custom-certifactes\ntls: {*a : [x]}\n"),
+            ("a merge key", "x-a: &a {custom-certifactes: [x]}\ntls: {<<: *a}\n"),
+            ("a list of merges", "x-a: &a {custom-certifactes: [x]}\ntls: {<<: [{ech-key: k}, *a]}\n"),
+            ("nested merges", "tls: {<<: {<<: {custom-certifactes: [x]}}}\n"),
+            ("a merge at the root", "<<: {tls: {custom-certifactes: [x]}}\n"),
+            ("the section in capitals", "TLS: {custom-certifactes: [x]}\n"),
+            ("two sections", "tls: {ech-key: k}\nTls: {custom-certifactes: [x]}\n"),
+            ("a long s", "tl\u{17f}: {custom-certifactes: [x]}\n"),
+        ];
+        let rules = "rules:\n  - MATCH,DIRECT\n";
+        let added = |out: &str| {
+            let doc: Mapping = serde_yaml_ng::from_str(out).unwrap();
+            let sections: Vec<&Mapping> = doc.iter().filter(|(k, _)| k.as_str().is_some_and(|k| crate::fold_key(k) == "tls")).filter_map(|(_, v)| v.as_mapping()).collect();
+            assert!(!sections.is_empty(), "the tls section is gone:\n{out}");
+            sections.iter().any(|tls| tls.keys().any(|k| TRUST_KEYS.iter().any(|t| k.as_str().is_some_and(|k| k.eq_ignore_ascii_case(t)))))
+        };
+        let own = RuntimeOptions { own_profile: true, ..opts() };
+        for (what, tls) in cases {
+            let raw = format!("{tls}{rules}");
+            let out = merge_clash(&raw, &opts()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(!added(&out), "{what}:\n{out}");
+            // So that the log can say it was left out.
+            assert!(adds_certificate_authorities(&raw) && !adds_certificate_authorities(&out), "{what}");
+            // Nor after what a Mihomo with more rights, or one left for direct
+            // connections, gets.
+            let secret = RuntimeOptions { secret: "0123456789abcdef".into(), ..opts() };
+            let service = sanitize_for_service(&merge_clash(&raw, &secret).unwrap()).unwrap();
+            assert!(!added(&service) && !added(&direct_only(&out).unwrap()), "{what}:\n{service}");
+            // A local profile is the user's own config.
+            let out = merge_clash(&raw, &own).unwrap();
+            assert!(added(&out), "{what}:\n{out}");
+        }
+        // The rest of the section stays.
+        let raw = format!("tls: {{certificate: c.pem, private-key: k.pem, custom-certifactes: [x]}}\n{rules}");
+        let doc: Value = serde_yaml_ng::from_str(&merge_clash(&raw, &opts()).unwrap()).unwrap();
+        assert_eq!(doc["tls"], json!({ "certificate": "c.pem", "private-key": "k.pem" }));
+        for none in ["", "tls: {certificate: c.pem}\n", "tls: {custom-certifactes: []}\n", "tls: {custom-certifactes: }\n"] {
+            assert!(!adds_certificate_authorities(&format!("{none}{rules}")), "{none}");
+        }
+        // A tag that could hide the key refuses the profile.
+        for tls in ["tls: !x {custom-certifactes: [x]}\n", "tls: {!x custom-certifactes: [x]}\n", "!x tls: {custom-certifactes: [x]}\n"] {
+            assert!(merge_clash(&format!("{tls}{rules}"), &opts()).is_err(), "{tls}");
+        }
     }
 
     /// A provider that may not be fetched stays a server that can't connect: nothing

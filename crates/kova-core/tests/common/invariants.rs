@@ -157,11 +157,17 @@ fn providers(doc: &Mapping, smart_paths: bool, out: &str) {
     }
 }
 
-/// `out` is what `merge_clash` made with a controller on 127.0.0.1:`port` with `secret`,
-/// and with LAN sharing as `allow_lan` says. Not for configs with smart routing on, whose
-/// providers Kova adds itself.
+/// `out` is what `merge_clash` made of a subscription with a controller on
+/// 127.0.0.1:`port` with `secret`, and with LAN sharing as `allow_lan` says. Not for
+/// configs with smart routing on, whose providers Kova adds itself.
 pub fn merged(out: &str, allow_lan: bool, port: u16, secret: &str) {
     let doc = top(out);
+    for (_, section) in read_as(&doc, "tls", false) {
+        let Value::Mapping(tls) = section else { continue };
+        for name in ["custom-certifactes", "custom-certificates"] {
+            assert!(read_as(tls, name, false).is_empty(), "the subscription adds a certificate authority:\n{out}");
+        }
+    }
     for k in STRIPPED {
         // With LAN sharing on Kova asks other devices for its own login.
         if allow_lan && (*k == "authentication" || *k == "skip-auth-prefixes") {
