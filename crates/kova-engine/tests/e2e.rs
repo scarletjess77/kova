@@ -1607,6 +1607,23 @@ fn applied_live(events: &mut tokio::sync::broadcast::Receiver<kova_engine::Event
     }
 }
 
+/// [`Engine::start`]; one that fails shows what there is to go by: the error, the engine's
+/// status and what Kova and the cores logged since `events` was last read.
+async fn start_or_explain(engine: &Engine, events: &mut tokio::sync::broadcast::Receiver<kova_engine::Event>) {
+    let Err(e) = engine.start().await else { return };
+    // The cores' last lines are read on other tasks.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let mut log = Vec::new();
+    loop {
+        match events.try_recv() {
+            Ok(kova_engine::Event::Log { source, level, message }) => log.push(format!("{source} {level}: {message}")),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty | tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+            _ => {}
+        }
+    }
+    panic!("start failed: {e}\nstatus: {:?}\nlog:\n{}", engine.status(), log.join("\n"));
+}
+
 /// Rule changes and subscription updates reach a running Mihomo without a restart: new
 /// connections follow the new rules, and open ones stay unless their route is gone. Closed
 /// are those through a server that went away or changed and, when the rules changed, those
@@ -1649,7 +1666,7 @@ async fn rules_and_servers_change_without_a_restart() {
     s.core.presets.clear();
     engine.update_settings(s.clone()).await.unwrap();
     let profile = engine.add_profile(&format!("{base}/sub"), Some("live".into())).await.unwrap();
-    engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
+    start_or_explain(&engine, &mut events).await;
     engine.select("Other", "REJECT").await.unwrap();
     let port = s.core.mixed_port;
 
