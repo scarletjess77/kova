@@ -95,6 +95,8 @@ class AppState {
   toast = $state<string | null>(null);
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
   coresVersion = $state(0);
+  /** Counts routing-data updates, successful or not. */
+  geodataVersion = $state(0);
   /** Running on a phone (Android): no window, tray, system proxy or in-app updates. */
   mobile = $state(false);
   /** The operating system: "windows", "linux", "macos", "android", ... */
@@ -417,6 +419,9 @@ class AppState {
       case 'profiles':
         void api.getState().then((s) => { this.profiles = s.profiles; this.settings = s.settings; });
         void this.refreshProxies();
+        break;
+      case 'geodata':
+        this.geodataVersion++;
         break;
       case 'delays': {
         // Results stream in while a test runs: each server stops showing "…" as it answers.

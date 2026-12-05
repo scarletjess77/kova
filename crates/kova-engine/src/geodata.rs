@@ -45,6 +45,9 @@ pub struct GeoInfo {
     pub files: Vec<FileInfo>,
     /// Categories the enabled presets need but the files don't have, e.g. `geosite:ru-blocked`.
     pub missing: Vec<String>,
+    /// The last update of the chosen source's data failed (the engine knows; see
+    /// `Engine::geodata_info`).
+    pub update_failed: bool,
 }
 
 /// What "Update now" did: the marker of the data it left installed, and whether anything
@@ -115,7 +118,7 @@ pub fn info(cores_dir: &Path, needed_site: &[&str], needed_ip: &[&str]) -> GeoIn
         }
         files.push(FileInfo { name: name.to_string(), size, categories: cats.len() });
     }
-    GeoInfo { installed: marker(cores_dir), files, missing }
+    GeoInfo { installed: marker(cores_dir), files, missing, update_failed: false }
 }
 
 /// Of the categories in `site` and `ip`, those the files in `dir` don't have although

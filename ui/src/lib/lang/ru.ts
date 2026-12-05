@@ -474,6 +474,7 @@ export const ru: Dict = {
   'Installed': 'Установлено',
   'Bundled with Xray': 'Входят в комплект Xray',
   'Not downloaded yet': 'Ещё не загружены',
+  'last update failed': 'последнее обновление не удалось',
   'Checksum': 'Контрольная сумма',
   'Verified against the publisher': 'Сверена с издателем',
   'Not available for this source': 'Недоступна для этого источника',

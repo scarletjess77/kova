@@ -426,6 +426,7 @@ export const fa: Dict = {
   'Installed': 'نصب‌شده',
   'Bundled with Xray': 'همراه با Xray',
   'Not downloaded yet': 'هنوز دانلود نشده',
+  'last update failed': 'آخرین به‌روزرسانی ناموفق بود',
   'Checksum': 'چک‌سام',
   'Verified against the publisher': 'با ناشر تطبیق داده شد',
   'Not available for this source': 'برای این منبع موجود نیست',

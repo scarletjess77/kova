@@ -19,7 +19,7 @@ export interface Probe {
 export interface SiteResult { url: string; via_kova: Probe | null; direct: Probe }
 export interface ServiceView { supported: boolean; installed: boolean; running: boolean; ready: boolean; version: string | null; app_version: string; core_version: string | null; outdated: boolean }
 export interface GeoMarker { source: string; verified: boolean; updated_at: number }
-export interface GeoInfo { installed: GeoMarker | null; files: { name: string; size: number; categories: number }[]; missing: string[] }
+export interface GeoInfo { installed: GeoMarker | null; files: { name: string; size: number; categories: number }[]; missing: string[]; update_failed: boolean }
 export type RuleKind = 'domain' | 'domain-suffix' | 'domain-keyword' | 'geosite' | 'geoip' | 'ip-cidr' | 'process-name' | 'match';
 
 export interface Rule { kind: RuleKind; value: string; target: string }
@@ -204,6 +204,7 @@ export type EngineEvent =
   | { type: 'log'; source: string; level: string; message: string }
   | { type: 'memory'; bytes: number }
   | { type: 'profiles' }
+  | { type: 'geodata' }
   | { type: 'delays'; delays: Record<string, number | null> }
   | { type: 'learned'; domain: string; route: Route; reason: string }
   | { type: 'notice'; text: string }

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -22,6 +23,8 @@ pub struct Mihomo {
     stream_http: reqwest::Client,
     /// Which proxy provider each provider server belongs to (see `proxies`).
     owners: Owners,
+    /// See `interruptions`; the clones count together.
+    interruptions: std::sync::Arc<AtomicU64>,
 }
 
 fn seg(s: &str) -> String {
@@ -330,7 +333,18 @@ impl Mihomo {
     pub fn new(port: u16, secret: &str) -> Self {
         let http = crate::fetch::builder().no_proxy().timeout(Duration::from_secs(15)).build().expect("client");
         let stream_http = crate::fetch::builder().no_proxy().build().expect("client");
-        Self { base: format!("http://127.0.0.1:{port}"), secret: secret.to_string(), http, stream_http, owners: Default::default() }
+        Self { base: format!("http://127.0.0.1:{port}"), secret: secret.to_string(), http, stream_http, owners: Default::default(), interruptions: Default::default() }
+    }
+
+    /// How often Kova has closed connections of this core, or given it a config, which
+    /// closes some: what breaks off then says nothing about its other end.
+    pub(crate) fn interruptions(&self) -> u64 {
+        self.interruptions.load(Ordering::SeqCst)
+    }
+
+    /// Count one (see `interruptions`), before it is made.
+    pub(crate) fn note_interruption(&self) {
+        self.interruptions.fetch_add(1, Ordering::SeqCst);
     }
 
     fn req(&self, c: &reqwest::Client, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
@@ -501,11 +515,13 @@ impl Mihomo {
     }
 
     pub async fn close_connection(&self, id: &str) -> Result<(), Error> {
+        self.note_interruption();
         self.req(&self.http, reqwest::Method::DELETE, &format!("/connections/{}", seg(id))).send().await?;
         Ok(())
     }
 
     pub async fn close_all(&self) -> Result<(), Error> {
+        self.note_interruption();
         self.req(&self.http, reqwest::Method::DELETE, "/connections").send().await?;
         Ok(())
     }

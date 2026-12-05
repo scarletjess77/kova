@@ -425,6 +425,7 @@ export const zh: Dict = {
   'Installed': '已安装',
   'Bundled with Xray': '随 Xray 附带',
   'Not downloaded yet': '尚未下载',
+  'last update failed': '上次更新失败',
   'Checksum': '校验和',
   'Verified against the publisher': '已与发布者核对',
   'Not available for this source': '此来源不提供',

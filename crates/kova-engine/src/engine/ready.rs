@@ -114,6 +114,12 @@ impl Probe {
         self.tunnel
     }
 
+    /// Whether Mihomo closes what comes in just now. Without a tunnel to look through
+    /// there is no telling, which counts as no.
+    pub(super) async fn shut(&self) -> bool {
+        self.look().await == Look::NotYet
+    }
+
     async fn look(&self) -> Look {
         let Ok(Ok(mut s)) = tokio::time::timeout(REACH, TcpStream::connect(("127.0.0.1", self.tunnel.port))).await else { return Look::Closed };
         let asked = async {

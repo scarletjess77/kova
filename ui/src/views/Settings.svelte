@@ -266,7 +266,7 @@
   let customOpen = $state(false);
   let draft = $state({ geoip: '', geosite: '' });
   const loadGeo = async () => { geo = (await app.run(() => api.geodataInfo())) ?? geo; };
-  $effect(() => { void app.settings?.core.presets; void loadGeo(); });
+  $effect(() => { void app.settings?.core.presets; void app.geodataVersion; void loadGeo(); });
   let geoKind = $derived(customOpen ? 'custom' : (s?.core.geodata.kind ?? 'default'));
   let GEO_LABEL = $derived<Record<string, string>>({ default: t('Standard (MetaCubeX)'), runetfreedom: t('Russia (runetfreedom)') });
   const geoSourceName = (id: string) => GEO_LABEL[id] ?? (id.startsWith('custom') ? t('Custom') : id);
@@ -401,7 +401,7 @@
         {#if geo}
           <dl class="kv gap">
             <dt>{t('Installed')}</dt>
-            <dd>{geo.installed ? `${geoSourceName(geo.installed.source)} · ${fmtAgo(geo.installed.updated_at)}` : geo.files.length ? t('Bundled with Xray') : t('Not downloaded yet')}</dd>
+            <dd>{geo.installed ? `${geoSourceName(geo.installed.source)} · ${fmtAgo(geo.installed.updated_at)}` : geo.files.length ? t('Bundled with Xray') : t('Not downloaded yet')}{#if geo.update_failed} · <span class="warn-text">{t('last update failed')}</span>{/if}</dd>
             {#if geo.installed}<dt>{t('Checksum')}</dt><dd>{geo.installed.verified ? t('Verified against the publisher') : t('Not available for this source')}</dd>{/if}
             {#each geo.files as f (f.name)}<dt class="mono">{f.name}</dt><dd>{fmtBytes(f.size)} · {tn(f.categories, '{n} category', '{n} categories')}</dd>{/each}
           </dl>

@@ -35,6 +35,8 @@ pub enum Event {
     Log { source: String, level: String, message: String },
     Memory { bytes: u64 },
     Profiles,
+    /// A routing-data update succeeded or failed (see [`Engine::geodata_info`]).
+    Geodata,
     Delays { delays: HashMap<String, Option<u32>> },
     /// Smart routing learned a site.
     Learned { domain: String, route: kova_core::smart::Route, reason: String },
@@ -360,7 +362,7 @@ struct Running {
     warning: Option<String>,
     /// Kova's end of the tunnel the connect looked through (see [`ready`]), kept while
     /// the core runs.
-    _probe: Option<Arc<ready::Probe>>,
+    probe: Option<Arc<ready::Probe>>,
     /// The routing data the cores were started with (see [`Engine::update_geodata`]).
     geodata: crate::geodata::Installed,
     /// The core ended while the connect waited for it to carry traffic: the connection
@@ -384,7 +386,40 @@ impl Running {
             s.stop().await;
         }
     }
+
+    /// Why a local process of this connection ended, if one did; and the service's core,
+    /// which is asked without the `run` lock, as that can take seconds and everything
+    /// else waits on it.
+    fn look(&mut self) -> (Option<String>, Option<crate::service::RemoteCore>) {
+        let local = match &mut self.front {
+            Front::Local(p) => p.exited(),
+            Front::Service(_) => None,
+        };
+        let local = local.or_else(|| self.sidecar.as_mut().and_then(|s| s.exited())).or_else(|| self.shoes.as_mut().and_then(|s| s.exited()));
+        let remote = match &self.front {
+            Front::Service(s) => Some(s.clone()),
+            Front::Local(_) => None,
+        };
+        (local, remote)
+    }
 }
+
+/// A routing-data update that failed.
+#[derive(Clone)]
+struct GeodataFailure {
+    source: kova_core::options::GeoSource,
+    /// Unix seconds.
+    at: i64,
+    /// How many more downloads connections may start for it (see `Engine::retry_geodata`).
+    tries: u8,
+}
+
+/// The downloads a failed routing-data update gets through connections, those cut off
+/// included: a link that keeps dropping must not download the data for ever.
+const GEODATA_TRIES: u8 = 3;
+/// How long a connection stays up before it tries one, so one that drops at once uses
+/// none; also how long until it looks again when it can't try yet.
+const GEODATA_SETTLE: Duration = Duration::from_secs(10);
 
 /// While it lives, connecting does nothing (see [`Engine::keep_disconnected`]).
 #[must_use]
@@ -423,9 +458,11 @@ pub struct Engine {
     on_mobile: std::sync::atomic::AtomicBool,
     /// A restart after the network came back is under way.
     network_restarting: std::sync::atomic::AtomicBool,
-    /// When (unix seconds) the last routing-data update failed, 0 if none has: the
-    /// background updater waits an hour before trying again (see `geodata_due`).
-    geodata_failed: std::sync::atomic::AtomicI64,
+    /// The last routing-data update, when it failed: the background updater waits an
+    /// hour before trying again (see `geodata_due`).
+    geodata_failed: std::sync::Mutex<Option<GeodataFailure>>,
+    /// [`GEODATA_SETTLE`] in milliseconds; tests shorten it.
+    geodata_settle_ms: std::sync::atomic::AtomicU64,
     /// Subscription updates that failed, by profile id: how many in a row and when
     /// (unix seconds) the last one did (see `profiles_due`).
     update_failures: std::sync::Mutex<HashMap<String, (u32, i64)>>,
@@ -634,8 +671,7 @@ impl Engine {
             }
         } else if self.has_geodata() && !self.has_geodata_of(&new.geodata) {
             // The chosen source couldn't be downloaded before; what is added may be in it.
-            let done = self.refresh_geodata_locked(false).await;
-            self.note_geodata(&done);
+            let _ = self.refresh_geodata_locked(false).await;
         }
         let missing = tokio::task::spawn_blocking(move || {
             let site: Vec<&str> = site.iter().map(String::as_str).collect();
@@ -867,6 +903,7 @@ impl Engine {
             on_mobile: Default::default(),
             network_restarting: Default::default(),
             geodata_failed: Default::default(),
+            geodata_settle_ms: std::sync::atomic::AtomicU64::new(GEODATA_SETTLE.as_millis() as u64),
             update_failures: Default::default(),
             delay_run: Default::default(),
             network_dns: Default::default(),
@@ -942,6 +979,10 @@ impl Engine {
         let before = self.settings();
         let (geodata, download_failed) = self.check_new_lists(&new.core).await?;
         let old = self.store_settings(&before, new)?;
+        // Noted under the lock, so a connection that comes up now knows of it.
+        if download_failed.is_some() {
+            self.note_geodata(self.settings().core.geodata, false, true);
+        }
         drop(geodata);
         self.apply_change_from(old, download_failed).await
     }
@@ -1000,9 +1041,7 @@ impl Engine {
         // updater tries again) and the rest of the change still applies; the error is
         // returned at the end.
         let mut geodata_error = download_failed;
-        if geodata_error.is_some() {
-            self.geodata_failed.store(now(), std::sync::atomic::Ordering::Relaxed);
-        } else if old.core.geodata != new.core.geodata {
+        if geodata_error.is_none() && old.core.geodata != new.core.geodata {
             geodata_error = self.refresh_geodata_files(false).await.err();
         }
         // Turning the kill switch (or the system proxy) off lets go of a hold.
@@ -2024,6 +2063,7 @@ impl Engine {
 
     /// Give the running Mihomo the config in `next`, itself or through the service.
     async fn load_config(&self, api: &Mihomo, next: &Live, service: bool) -> Result<()> {
+        api.note_interruption();
         if service {
             // The service's gate lets no config through to its Mihomo: it takes it
             // itself, and treats it as it does a Start's.
@@ -2300,16 +2340,16 @@ impl Engine {
                 {
                     // The lock again: a disconnect that comes after this check waits for the
                     // proxy to be set, then releases it.
-                    let run = self.run.lock().await;
-                    if self.stop_epoch() != epoch || run.as_ref().map(|r| r.id) != Some(run_id) {
-                        return Ok(());
-                    }
+                    let mut run = self.run.lock().await;
+                    let Some(r) = run.as_mut().filter(|r| r.id == run_id && self.stop_epoch() == epoch) else { return Ok(()) };
                     if let Err(e) = self.apply_system_proxy() {
                         self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("could not set the system proxy: {e}") });
                     }
-                }
-                if !self.has_geodata() {
-                    self.fetch_geodata_through_proxy(epoch, run_id);
+                    if self.has_geodata() {
+                        r.tasks.push(self.retry_geodata(epoch, run_id));
+                    } else {
+                        self.fetch_geodata_through_proxy(epoch, run_id);
+                    }
                 }
                 Ok(())
             }
@@ -2515,8 +2555,11 @@ impl Engine {
     }
 
     pub fn geodata_info(&self) -> crate::geodata::GeoInfo {
-        let (site, ip) = self.settings().core.needed_categories();
-        crate::geodata::info(&self.paths.cores_dir(), &site, &ip)
+        let core = self.settings().core;
+        let (site, ip) = core.needed_categories();
+        let mut info = crate::geodata::info(&self.paths.cores_dir(), &site, &ip);
+        info.update_failed = self.geodata_failure(&core.geodata).is_some();
+        info
     }
 
     /// Make the chosen source's routing data active and hand it to every Mihomo home.
@@ -2524,26 +2567,48 @@ impl Engine {
     /// Running cores keep their loaded copy until they restart.
     pub async fn refresh_geodata_files(&self, force: bool) -> Result<crate::geodata::Marker> {
         let _one_at_a_time = self.geodata_lock.lock().await;
-        let done = self.refresh_geodata_locked(force).await;
-        self.note_geodata(&done);
-        done
+        self.refresh_geodata_locked(force).await
     }
 
-    /// Remember a failed update (see `geodata_due`).
-    fn note_geodata(&self, done: &Result<crate::geodata::Marker>) {
-        self.geodata_failed.store(if done.is_err() { now() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    /// Remember how an update of `source`'s data went (see `geodata_due`). After a
+    /// failure with `retry`, connections try again (see `retry_geodata`).
+    fn note_geodata(&self, source: kova_core::options::GeoSource, done: bool, retry: bool) {
+        let tries = if retry { GEODATA_TRIES } else { 0 };
+        *self.geodata_failed.lock().unwrap() = (!done).then(|| GeodataFailure { source, at: now(), tries });
+        self.emit(Event::Geodata);
+    }
+
+    /// Use up one of the tries connections have at the failed update. The caller holds
+    /// `geodata_lock` and saw that one is left.
+    fn take_geodata_try(&self) {
+        if let Some(f) = self.geodata_failed.lock().unwrap().as_mut() {
+            f.tries = f.tries.saturating_sub(1);
+        }
+    }
+
+    /// The last routing-data update, if it failed and was for `source`.
+    fn geodata_failure(&self, source: &kova_core::options::GeoSource) -> Option<GeodataFailure> {
+        self.geodata_failed.lock().unwrap().clone().filter(|f| f.source == *source)
     }
 
     /// [`Engine::refresh_geodata_files`] for a caller that holds `geodata_lock`.
     async fn refresh_geodata_locked(&self, force: bool) -> Result<crate::geodata::Marker> {
         let source = self.settings().core.geodata;
-        let (dir, proxy) = (self.paths.cores_dir(), self.fetch_proxy(true));
+        let done = self.install_geodata(&source, force, self.fetch_proxy(true)).await;
+        self.note_geodata(source, done.is_ok(), true);
+        done
+    }
+
+    /// Make `source`'s data active, downloaded through `proxy` where it has to be. The
+    /// caller holds `geodata_lock` and notes how it went.
+    async fn install_geodata(&self, source: &kova_core::options::GeoSource, force: bool, proxy: Option<String>) -> Result<crate::geodata::Marker> {
+        let dir = self.paths.cores_dir();
         // The data to put in use: downloaded now, or a current copy.
         let copy = if force {
-            crate::geodata::download(&dir, &source, proxy.as_deref()).await?;
-            crate::geodata::cache_dir(&dir, &source)
+            crate::geodata::download(&dir, source, proxy.as_deref()).await?;
+            crate::geodata::cache_dir(&dir, source)
         } else {
-            crate::geodata::fetch_copy(&dir, &source, proxy.as_deref()).await?
+            crate::geodata::fetch_copy(&dir, source, proxy.as_deref()).await?
         };
         let m = if copy == dir {
             crate::geodata::marker(&dir).ok_or_else(|| Error::Other("the routing data could not be read".into()))?
@@ -2562,7 +2627,7 @@ impl Engine {
             if !lost.is_empty() {
                 return Err(Error::Other(format!("{}. The routing data from before stays in use", missing_lists(&lost))));
             }
-            crate::geodata::install_downloaded(&dir, &source)?
+            crate::geodata::install_downloaded(&dir, source)?
         };
         let rt = self.paths.runtime_dir();
         for home in [rt.join("main").join("mihomo"), rt.join("tester").join("mihomo"), rt.join("check")] {
@@ -2581,7 +2646,6 @@ impl Engine {
             let _one_at_a_time = self.geodata_lock.lock().await;
             let before = crate::geodata::installed(&dir);
             let done = self.refresh_geodata_locked(true).await;
-            self.note_geodata(&done);
             (done?, crate::geodata::installed(&dir) != before)
         };
         let epoch = self.stop_epoch();
@@ -2598,9 +2662,82 @@ impl Engine {
     /// Whether the background updater should fetch routing data now.
     pub fn geodata_due(&self) -> bool {
         let source = self.settings().core.geodata;
+        let failed = self.geodata_failure(&source).map_or(0, |f| f.at);
+        self.geodata_due_after(&source, failed)
+    }
+
+    /// [`geodata_due_at`] for the installed files; `failed` is 0 to leave a failure aside.
+    fn geodata_due_after(&self, source: &kova_core::options::GeoSource, failed: i64) -> bool {
         let dir = self.paths.cores_dir();
-        let failed = self.geodata_failed.load(std::sync::atomic::Ordering::Relaxed);
-        geodata_due_at(&source, crate::geodata::marker(&dir).as_ref(), geodata_age(&dir, now()), now(), failed)
+        geodata_due_at(source, crate::geodata::marker(&dir).as_ref(), geodata_age(&dir, now()), now(), failed)
+    }
+
+    /// Connection `run_id`, made at stop count `epoch`, just came up: when the last update
+    /// of the chosen source's routing data failed and the data is still due, try again
+    /// through it, once it has stayed up a moment and carries traffic, after any update in
+    /// progress. A try that fails ends this: back to the hourly schedule. One cut off,
+    /// with the connection or by Kova closing connections, is not such a failure, but all
+    /// told a failed update gets only [`GEODATA_TRIES`]. The task is one of the
+    /// connection's own (see `Running::tasks`) and ends with it. Like the background
+    /// refresh, it doesn't reconnect.
+    fn retry_geodata(&self, epoch: u64, run_id: u64) -> JoinHandle<()> {
+        let me = self.me.clone();
+        tokio::spawn(async move {
+            let Some(e) = me.upgrade() else { return };
+            loop {
+                tokio::time::sleep(Duration::from_millis(e.geodata_settle_ms.load(std::sync::atomic::Ordering::Relaxed))).await;
+                let _one_at_a_time = e.geodata_lock.lock().await;
+                let source = e.settings().core.geodata;
+                if !e.geodata_failure(&source).is_some_and(|f| f.tries > 0) || !e.geodata_due_after(&source, 0) {
+                    return;
+                }
+                // Read before the looks, so it is this connection's port and never a later
+                // one's. Without it nothing is tried: that would go direct.
+                let Some(proxy) = e.proxy_url() else { return };
+                let Some((probe, api)) = e.run.lock().await.as_ref().filter(|r| r.id == run_id).map(|r| (r.probe.clone(), r.api.clone())) else { return };
+                let interruptions = || api.as_ref().map_or(0, Mihomo::interruptions);
+                let before = interruptions();
+                // A connect may go on before Mihomo carries traffic, and a change loaded
+                // since may have it closing what comes in again: a try would only fail.
+                if let Some(p) = &probe
+                    && p.shut().await
+                {
+                    continue;
+                }
+                if !e.still_up(epoch, run_id).await {
+                    return;
+                }
+                // Counted before it starts, as one cut off with the connection ends here.
+                e.take_geodata_try();
+                let done = e.install_geodata(&source, false, Some(proxy)).await;
+                if let Err(err) = &done {
+                    // Cut off with the connection: the next one goes on.
+                    if !e.still_up(epoch, run_id).await {
+                        return;
+                    }
+                    if interruptions() != before {
+                        tracing::info!("routing data update after connecting was cut off by a change: {err}");
+                        continue;
+                    }
+                    tracing::warn!("routing data update after connecting failed: {err}");
+                }
+                e.note_geodata(source, done.is_ok(), false);
+                return;
+            }
+        })
+    }
+
+    /// Whether connection `id`, made at stop count `epoch`, is still up: no disconnect
+    /// since, still the current one, and none of its cores has ended, which the watchdog
+    /// may not have seen yet.
+    async fn still_up(&self, epoch: u64, id: u64) -> bool {
+        let looked = self.run.lock().await.as_mut().filter(|r| r.id == id).map(|r| r.look());
+        let up = match looked {
+            Some((None, Some(service))) => service.exited().await.is_none(),
+            Some((ended, None)) => ended.is_none(),
+            _ => false,
+        };
+        up && self.stop_epoch() == epoch
     }
 
     fn note_tun_failure(&self, message: &str) {
@@ -2774,7 +2911,7 @@ impl Engine {
                 main_group: PROXY.into(),
                 tun_active: false,
                 warning,
-                _probe: None,
+                probe: None,
                 geodata,
                 ended: false,
                 unheard: false,
@@ -3128,7 +3265,7 @@ impl Engine {
             main_group,
             tun_active: opts.tun.enabled,
             warning,
-            _probe: probe.clone(),
+            probe: probe.clone(),
             geodata,
             ended,
             unheard,
@@ -3365,21 +3502,10 @@ impl Engine {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 let Some(engine) = me.upgrade() else { return };
-                // Local processes are looked at under the lock; the service is asked
-                // without it, as that can take seconds and everything else waits on it.
-                let (id, local, remote) = {
+                let (id, (local, remote)) = {
                     let mut guard = engine.run.lock().await;
                     let Some(r) = guard.as_mut() else { return };
-                    let local = match &mut r.front {
-                        Front::Local(p) => p.exited(),
-                        Front::Service(_) => None,
-                    };
-                    let local = local.or_else(|| r.sidecar.as_mut().and_then(|s| s.exited())).or_else(|| r.shoes.as_mut().and_then(|s| s.exited()));
-                    let remote = match &r.front {
-                        Front::Service(s) => Some(s.clone()),
-                        Front::Local(_) => None,
-                    };
-                    (r.id, local, remote)
+                    (r.id, r.look())
                 };
                 let died = match (local, remote) {
                     (Some(m), _) => Some(m),
@@ -4680,6 +4806,11 @@ mod update_tests {
     /// decides as `launch` does when TUN can't be had (`unavailable`). `tun_failure` is
     /// what Mihomo has said about TUN by the time it answers.
     async fn fake_start(e: &Engine, tun: bool, unavailable: bool, tun_failure: Option<&str>) -> crate::Result<()> {
+        fake_start_with(e, tun, unavailable, tun_failure, |_| {}).await
+    }
+
+    /// [`fake_start`], with `with` changing what the launch gives.
+    async fn fake_start_with(e: &Engine, tun: bool, unavailable: bool, tun_failure: Option<&str>, with: impl FnOnce(&mut Running)) -> crate::Result<()> {
         use std::sync::atomic::Ordering::SeqCst;
         let launch = async {
             *e.tun_error.write().unwrap() = tun_failure.map(str::to_string);
@@ -4691,7 +4822,8 @@ mod update_tests {
             #[cfg(not(windows))]
             let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
             let core = CoreProcess::spawn("mihomo", &bin, args, &e.paths.runtime_dir(), &[], Arc::new(|_, _| {}))?;
-            let run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, _probe: None, geodata: Default::default(), ended: false, unheard: false };
+            let mut run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
+            with(&mut run);
             Ok((run, kova_core::compat::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }))
         };
         e.start_with(e.stop_epoch(), |_| launch).await
@@ -4820,7 +4952,7 @@ mod update_tests {
         let core = CoreProcess::spawn("mihomo", &bin, args, &dir, &[], Arc::new(|_, _| {})).unwrap();
         let id = next_run_id();
         let geodata = crate::geodata::installed(&e.paths.cores_dir());
-        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, _probe: None, geodata, ended: false, unheard: false });
+        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, probe: None, geodata, ended: false, unheard: false });
         id
     }
 
@@ -4885,6 +5017,423 @@ mod update_tests {
         up().await;
         e.run.lock().await.as_mut().unwrap().geodata = Default::default();
         reconnects("connected without the routing data").await;
+    }
+
+    /// What the server of [`blocked_routing_data`] does with a request.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answer {
+        Hold,
+        Fail,
+        Serve,
+    }
+
+    struct Mirror {
+        /// For a request that came straight to it, which it never serves.
+        direct: tokio::sync::watch::Sender<Answer>,
+        /// For one it got as a proxy, which asks for the whole address.
+        proxied: tokio::sync::watch::Sender<Answer>,
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Mirror {
+        fn asked(&self, through_proxy: bool) -> usize {
+            self.asked.lock().unwrap().iter().filter(|a| a.starts_with("http://") == through_proxy).count()
+        }
+    }
+
+    /// Routing data whose one list beside the needed one is `mark`.
+    fn routing_data(mark: &str) -> String {
+        let list = |name: &str| [&[0x0a, name.len() as u8 + 2, 0x0a, name.len() as u8][..], name.as_bytes()].concat();
+        String::from_utf8([list("private"), list(mark)].concat()).unwrap()
+    }
+
+    /// An engine with old routing data, whose chosen source is reached only through the
+    /// proxy port. That port is the test's own server, in the settings and in the status,
+    /// so nothing goes to another program's.
+    async fn blocked_routing_data(dir: &std::path::Path) -> (Arc<Engine>, Mirror) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (direct, from_direct) = tokio::sync::watch::channel(Answer::Fail);
+        let (proxied, from_proxied) = tokio::sync::watch::channel(Answer::Serve);
+        let mirror = Mirror { direct, proxied, asked: Default::default() };
+        let asked = mirror.asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (asked, from_direct, from_proxied) = (asked.clone(), from_direct.clone(), from_proxied.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let target = String::from_utf8_lossy(&buf[..n]).split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let mut answer = if target.starts_with("http://") { from_proxied } else { from_direct };
+                    asked.lock().unwrap().push(target);
+                    let Ok(answer) = answer.wait_for(|a| *a != Answer::Hold).await.map(|a| *a) else { return };
+                    let (status, body) = if answer == Answer::Serve { ("200 OK", routing_data("new")) } else { ("404 Not Found", String::new()) };
+                    let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        let e = Engine::new(dir).unwrap();
+        quiet_settings(&e);
+        {
+            let mut s = e.settings.write().unwrap();
+            s.core.mixed_port = port;
+            let base = format!("http://127.0.0.1:{port}");
+            s.core.geodata = GeoSource::Custom { geoip: format!("{base}/geoip.dat"), geosite: format!("{base}/geosite.dat") };
+        }
+        e.set_status(|s| s.mixed_port = port);
+        // Short, so that no test waits for it.
+        e.geodata_settle_ms.store(20, std::sync::atomic::Ordering::Relaxed);
+        std::fs::create_dir_all(e.paths.runtime_dir()).unwrap();
+        std::fs::create_dir_all(e.paths.cores_dir()).unwrap();
+        for f in crate::geodata::FILES {
+            std::fs::write(e.paths.cores_dir().join(f), routing_data("old")).unwrap();
+        }
+        (e, mirror)
+    }
+
+    fn has_new_routing_data(e: &Engine) -> bool {
+        crate::geodata::FILES.iter().all(|f| std::fs::read(e.paths.cores_dir().join(f)).is_ok_and(|d| d == routing_data("new").as_bytes()))
+    }
+
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !done() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect(what);
+    }
+
+    /// Wait for what the connection that is up started beside its core to be over.
+    async fn settled(e: &Engine) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !e.run.lock().await.as_ref().unwrap().tasks.iter().all(|t| t.is_finished()) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the retry ends");
+    }
+
+    async fn connect(e: &Engine) {
+        fake_start(e, false, false, None).await.unwrap();
+    }
+
+    /// A routing-data update that failed doesn't wait out its hour once a connection that
+    /// can fetch the data is up.
+    #[tokio::test]
+    async fn blocked_routing_data_is_fetched_soon_after_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        e.refresh_geodata_files(false).await.expect_err("blocked without a connection");
+        assert!(!e.geodata_due(), "the background updater waits an hour");
+        assert!(e.geodata_info().update_failed);
+
+        let mut events = e.subscribe();
+        connect(&e).await;
+        let id = e.run_id().await.unwrap();
+        until("the data is updated", || has_new_routing_data(&e)).await;
+        settled(&e).await;
+        assert!(!e.geodata_info().update_failed);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|ev| matches!(ev, crate::engine::Event::Geodata)), "the card is told");
+        assert_eq!(e.run_id().await, Some(id), "no reconnect");
+        assert_eq!(mirror.asked(true), 2, "each file once");
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_direct_update_still_under_way_at_the_connect_is_retried_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        mirror.direct.send_replace(Answer::Hold);
+        let direct = tokio::spawn({
+            let e = e.clone();
+            async move { e.refresh_geodata_files(false).await.map(drop) }
+        });
+        until("the direct update asks", || mirror.asked(false) == 1).await;
+        connect(&e).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(mirror.asked(true), 0, "it waits for the update under way");
+        mirror.direct.send_replace(Answer::Fail);
+        direct.await.unwrap().expect_err("blocked");
+        until("the data is updated", || has_new_routing_data(&e)).await;
+        e.stop().await.unwrap();
+    }
+
+    /// A flapping connection must not download the data again and again.
+    #[tokio::test]
+    async fn a_failed_update_is_retried_through_one_connection_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        mirror.proxied.send_replace(Answer::Fail);
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        for _ in 0..3 {
+            connect(&e).await;
+            settled(&e).await;
+            assert_eq!(mirror.asked(true), 1);
+            assert!(e.geodata_info().update_failed && !e.geodata_due(), "back to the hourly schedule");
+            e.stop().await.unwrap();
+        }
+        // The next failure has its own.
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        connect(&e).await;
+        settled(&e).await;
+        assert_eq!(mirror.asked(true), 2);
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retry_cut_off_with_its_connection_goes_to_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        mirror.proxied.send_replace(Answer::Hold);
+        // A disconnect while it downloads.
+        connect(&e).await;
+        until("the retry asks", || mirror.asked(true) == 1).await;
+        e.stop().await.unwrap();
+
+        // A core that ends while it downloads, which the watchdog has not seen yet.
+        connect(&e).await;
+        until("the retry asks", || mirror.asked(true) == 2).await;
+        #[cfg(windows)]
+        let (bin, args) = (std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe"), ["/c", "exit"]);
+        #[cfg(not(windows))]
+        let (bin, args) = (std::path::PathBuf::from("/bin/sh"), ["-c", "exit"]);
+        let gone = tempfile::tempdir().unwrap();
+        let mut core = CoreProcess::spawn("mihomo", &bin, &args, gone.path(), &[], Arc::new(|_, _| {})).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while core.exited().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the core ends");
+        e.run.lock().await.as_mut().unwrap().front = Front::Local(core);
+        mirror.proxied.send_replace(Answer::Fail);
+        settled(&e).await;
+        e.stop().await.unwrap();
+
+        mirror.proxied.send_replace(Answer::Serve);
+        connect(&e).await;
+        until("the data is updated", || has_new_routing_data(&e)).await;
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_queued_retry_never_uses_a_connection_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        // Long enough for a retry to have stayed up and to wait for the lock.
+        let queue = || tokio::time::sleep(std::time::Duration::from_millis(100));
+        let busy = e.geodata_lock.lock().await;
+        connect(&e).await;
+        queue().await;
+        // A disconnect that still waits for its turn.
+        e.cancel_start();
+        drop(busy);
+        settled(&e).await;
+        assert_eq!(mirror.asked(true), 0);
+        e.stop().await.unwrap();
+
+        // One disconnected, and one that replaced it: only the one up is used, once.
+        let busy = e.geodata_lock.lock().await;
+        connect(&e).await;
+        queue().await;
+        e.stop().await.unwrap();
+        connect(&e).await;
+        queue().await;
+        drop(busy);
+        until("the data is updated", || has_new_routing_data(&e)).await;
+        settled(&e).await;
+        assert_eq!(mirror.asked(true), 2, "each file once");
+        e.stop().await.unwrap();
+    }
+
+    /// Fail the request the server holds. Returns the routing data's lock, taken as the
+    /// try that asked gives it up, so that nothing asks again before the caller lets go.
+    async fn fail_held<'a>(e: &'a Engine, mirror: &Mirror) -> tokio::sync::MutexGuard<'a, ()> {
+        let mut next = std::pin::pin!(e.geodata_lock.lock());
+        assert!(futures_util::poll!(next.as_mut()).is_pending(), "a try is under way");
+        mirror.proxied.send_replace(Answer::Fail);
+        tokio::time::timeout(std::time::Duration::from_secs(10), next).await.expect("the try ends")
+    }
+
+    /// A controller of the test's own that takes whatever it is asked, and a connection
+    /// that has it.
+    async fn connect_with_controller(e: &Engine) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let _ = s.read(&mut [0; 4096]).await;
+                    let _ = s.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n").await;
+                });
+            }
+        });
+        fake_start_with(e, false, false, None, |r| r.api = Some(crate::mihomo_api::Mihomo::new(port, "secret"))).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_must_stay_up_a_moment_before_it_retries() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let fresh = tempfile::tempdir().unwrap();
+        let settle = Engine::new(fresh.path()).unwrap().geodata_settle_ms.load(Relaxed);
+        assert!((5_000..=30_000).contains(&settle), "a moment, and well under a minute: {settle} ms");
+
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        e.geodata_settle_ms.store(3_600_000, Relaxed);
+        for _ in 0..5 {
+            connect(&e).await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            e.stop().await.unwrap();
+        }
+        assert_eq!(mirror.asked(true), 0);
+        assert_eq!(e.geodata_failure(&e.settings().core.geodata).unwrap().tries, super::GEODATA_TRIES, "none used up");
+    }
+
+    /// A link that keeps dropping must not download the data for ever.
+    #[tokio::test]
+    async fn retries_cut_off_with_their_connections_are_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        mirror.proxied.send_replace(Answer::Hold);
+        for n in 1..=3 {
+            connect(&e).await;
+            until("the retry asks", || mirror.asked(true) == n).await;
+            e.stop().await.unwrap();
+        }
+        for _ in 0..3 {
+            connect(&e).await;
+            settled(&e).await;
+            assert_eq!(mirror.asked(true), 3);
+            e.stop().await.unwrap();
+        }
+        assert!(e.geodata_info().update_failed && !e.geodata_due(), "back to the hourly schedule");
+        // The next failure has its own.
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        connect(&e).await;
+        until("the retry asks", || mirror.asked(true) == 4).await;
+        e.stop().await.unwrap();
+    }
+
+    /// A connect that went on while Mihomo still closed what came in: a try then would
+    /// only fail.
+    #[tokio::test]
+    async fn a_retry_waits_for_mihomo_to_carry_traffic() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        let probe = super::ready::Probe::new(&[7890]).await.unwrap();
+        let tunnel = probe.tunnel();
+        // Stand in for Mihomo's end of the tunnel.
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", tunnel.port)).await.unwrap();
+        let (carries, looks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+        let (on, seen) = (carries.clone(), looks.clone());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let through = on.load(SeqCst);
+                seen.fetch_add(1, SeqCst);
+                if through {
+                    tokio::spawn(async move {
+                        let mut to = tokio::net::TcpStream::connect(("127.0.0.1", tunnel.target)).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut s, &mut to).await;
+                    });
+                }
+            }
+        });
+        fake_start_with(&e, false, false, None, |r| r.probe = Some(Arc::new(probe))).await.unwrap();
+        until("it is looked at again and again", || looks.load(SeqCst) >= 4).await;
+        assert_eq!(mirror.asked(true), 0);
+        assert_eq!(e.geodata_failure(&e.settings().core.geodata).unwrap().tries, super::GEODATA_TRIES, "none used up");
+        carries.store(true, SeqCst);
+        until("the data is updated", || has_new_routing_data(&e)).await;
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_a_change_cut_off_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        mirror.proxied.send_replace(Answer::Hold);
+        connect_with_controller(&e).await;
+        let id = e.run_id().await.unwrap();
+        until("the retry asks", || mirror.asked(true) == 1).await;
+        // A new routing mode closes the connections, the download's among them.
+        let mut s = e.settings();
+        s.core.mode = kova_core::options::Mode::Global;
+        e.update_settings(s).await.unwrap();
+        let next = fail_held(&e, &mirror).await;
+        mirror.proxied.send_replace(Answer::Serve);
+        drop(next);
+        until("the data is updated", || has_new_routing_data(&e)).await;
+        assert_eq!(e.run_id().await, Some(id));
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retries_that_changes_keep_cutting_off_are_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        mirror.proxied.send_replace(Answer::Hold);
+        connect_with_controller(&e).await;
+        for n in 1..=3 {
+            until("the retry asks", || mirror.asked(true) == n).await;
+            e.close_all_connections().await.unwrap();
+            let next = fail_held(&e, &mirror).await;
+            mirror.proxied.send_replace(Answer::Hold);
+            drop(next);
+        }
+        settled(&e).await;
+        assert_eq!(mirror.asked(true), 3);
+        assert!(e.geodata_info().update_failed && !e.geodata_due());
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_data_that_is_due_and_not_fetched_otherwise_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let (e, mirror) = blocked_routing_data(dir.path()).await;
+        let source = e.settings().core.geodata;
+        // "Update now" failed, while the data in place is current.
+        let marker = crate::geodata::Marker { source: source.id(), verified: false, updated_at: crate::store::now() };
+        std::fs::write(e.paths.cores_dir().join("geodata.json"), serde_json::to_vec(&marker).unwrap()).unwrap();
+        e.update_geodata().await.expect_err("blocked");
+        connect(&e).await;
+        settled(&e).await;
+        assert_eq!(mirror.asked(true), 0);
+        assert!(e.geodata_info().update_failed);
+        e.stop().await.unwrap();
+
+        // A failure says nothing about another source.
+        e.settings.write().unwrap().core.geodata = GeoSource::Runetfreedom;
+        assert!(!e.geodata_info().update_failed && e.geodata_due());
+        e.settings.write().unwrap().core.geodata = source;
+
+        // Without any data, a connection fetches it its own way, and only that way.
+        for f in crate::geodata::FILES {
+            std::fs::remove_file(e.paths.cores_dir().join(f)).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(e.paths.cores_dir().join("geodata-cache"));
+        e.refresh_geodata_files(false).await.expect_err("blocked");
+        mirror.proxied.send_replace(Answer::Fail);
+        connect(&e).await;
+        until("the data is asked for", || mirror.asked(true) == 1).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(mirror.asked(true), 1);
+        assert!(e.run.lock().await.as_ref().unwrap().tasks.is_empty());
+        e.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -5245,6 +5794,7 @@ mod update_tests {
         e.update_settings(s).await.expect_err("the download is reported");
         // The choice stays, and everything else about the change is in effect.
         assert_eq!(e.settings().core.geodata, unreachable_source());
+        assert!(e.geodata_info().update_failed);
         assert_eq!(e.status().mixed_port, 7999);
         assert_eq!(Engine::new(dir.path()).unwrap().settings().core.mixed_port, 7999);
     }
