@@ -113,7 +113,7 @@ async fn clear_learned(engine: Eng<'_>) -> R<()> {
 }
 
 #[tauri::command]
-fn smart_suggestions(engine: Eng) -> Vec<kova_core::smart::Suggestion> {
+fn smart_suggestions(engine: Eng) -> Vec<kova_engine::smart::ShownSuggestion> {
     engine.smart_suggestions()
 }
 

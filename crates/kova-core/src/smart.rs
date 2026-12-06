@@ -3,7 +3,7 @@
 //! proxy goes direct. This module is the pure part: reading what Mihomo reports and
 //! keeping the learned list. The engine watches, probes and applies.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
@@ -62,9 +62,17 @@ pub struct DialFailure {
 pub fn parse_dial_failure(line: &str) -> Option<DialFailure> {
     let rest = line.strip_prefix("[TCP] dial ")?;
     let (proxy, rest) = rest.split_once(" (match ")?;
-    let (rule, rest) = rest.split_once(") ")?;
-    let (_source, rest) = rest.split_once(" --> ")?;
-    let (dest, _error) = rest.split_once(" error: ")?;
+    // The destination's arrow is the first with `host:port error: ` right after it: a
+    // program's name may hold an arrow of its own, and the error text anything.
+    let (matched, dest) = rest.match_indices(" --> ").find_map(|(i, arrow)| {
+        let (dest, tail) = rest[i + arrow.len()..].split_once(' ')?;
+        tail.starts_with("error: ").then_some((&rest[..i], dest))
+    })?;
+    // A program's name in the rule may hold ") " itself: the rule ends where the
+    // connection's source, which starts with its address, follows.
+    let source_follows = |i: &usize| matched[i + 2..].split(['(', ' ']).next().is_some_and(|a| a.parse::<SocketAddr>().is_ok());
+    let end = matched.match_indices(") ").map(|(i, _)| i).find(source_follows).or_else(|| matched.find(") "))?;
+    let rule = &matched[..end];
     let (host, port) = dest.rsplit_once(':')?;
     if proxy == "REJECT" || proxy.starts_with("REJECT-") {
         return None;
@@ -311,6 +319,21 @@ mod tests {
         assert!(!p.direct);
         assert_eq!(p.rule, "GeoSite(ru-blocked)");
         assert_eq!(p.host, "x.com");
+
+        // A program's name with ") " in it, in the rule and again in the source.
+        for source in ["127.0.0.1:55513(My (x86) App.exe)", "[::1]:55513(My (x86) App.exe)"] {
+            let m = parse_dial_failure(&format!("[TCP] dial DIRECT (match ProcessName/my (X86) app.exe) {source} --> b.com:443 error: x")).unwrap();
+            assert_eq!(m.rule, "ProcessName(my (X86) app.exe)", "{source}");
+        }
+
+        // Error text that looks like the end of a rule leaves the rule alone, also behind a
+        // source that isn't read as an address.
+        let m = parse_dial_failure("[TCP] dial DIRECT (match GeoSite/cn) [fe80::1%Ethernet]:5 --> b.com:443 error: x (y) 127.0.0.1:1 --> c.com:1 error: z").unwrap();
+        assert_eq!((m.rule.as_str(), m.host.as_str()), ("GeoSite(cn)", "b.com"));
+
+        // A program's name with an arrow in it.
+        let m = parse_dial_failure("[TCP] dial DIRECT (match ProcessName/a --> b) 127.0.0.1:5(a --> b) --> b.com:443 error: x").unwrap();
+        assert_eq!((m.rule.as_str(), m.host.as_str()), ("ProcessName(a --> b)", "b.com"));
 
         assert!(parse_dial_failure("[TCP] dial REJECT (match GeoSite/category-ads-all) a --> ads.example:443 error: x").is_none());
         assert!(parse_dial_failure("[UDP] dial DIRECT (match Match/) a --> b.com:443 error: x").is_none());

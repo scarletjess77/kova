@@ -67,7 +67,11 @@ export interface Learned { domain: string; route: Route; reason: string; learned
 /** Where a rule comes from: the user's own, a preset, or the imported subscription. */
 export type RuleOrigin = 'user' | 'preset' | 'profile' | 'site-check';
 /** A site that fails on the route a rule chose on purpose; `rule` as Mihomo names it. */
-export interface Suggestion { domain: string; route: Route; reason: string; rule: string; origin: RuleOrigin; at: number }
+export interface Suggestion {
+  domain: string; route: Route; reason: string; rule: string; origin: RuleOrigin; at: number;
+  /** For `origin: 'user'`: that rule of the user's, as saved. */
+  user_rule: Rule | null;
+}
 
 export interface Settings {
   core: RuntimeOptions;

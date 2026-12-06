@@ -1582,6 +1582,10 @@ impl Engine {
             s.launch_at_login = here.launch_at_login;
             s.start_minimized = here.start_minimized;
             s.vpn_apps = here.vpn_apps.clone();
+            // An older backup may hold a range such as `/032`. Its rules are all new here
+            // and so checked: left as written, one would end the restore with the profiles
+            // already added.
+            s.core.custom_rules = s.core.custom_rules.iter().map(Rule::with_plain_length).collect();
             let active = s.active_profile.take().and_then(|id| if id == COMBINED { Some(id) } else { ids.get(&id).cloned() });
             s.combined_skip = s.combined_skip.iter().filter_map(|id| ids.get(id).cloned()).collect();
             // Favorites are "<profile id>/<server>": the id changed if the profile was added anew.
@@ -3357,8 +3361,14 @@ impl Engine {
         .await
     }
 
-    pub fn smart_suggestions(&self) -> Vec<kova_core::smart::Suggestion> {
-        self.smart.suggestions()
+    pub fn smart_suggestions(&self) -> Vec<crate::smart::ShownSuggestion> {
+        let rules = self.settings().core.custom_rules;
+        let shown = |s: kova_core::smart::Suggestion| {
+            let own = s.origin == kova_core::smart::Origin::User;
+            let user_rule = rules.iter().find(|r| own && r.log_key() == s.rule).cloned();
+            crate::smart::ShownSuggestion { suggestion: s, user_rule }
+        };
+        self.smart.suggestions().into_iter().map(shown).collect()
     }
 
     pub fn dismiss_suggestion(&self, domain: &str) {
@@ -3381,8 +3391,7 @@ impl Engine {
         self.apply_settings(move |settings| {
             let rules = &mut settings.core.custom_rules;
             rules.retain(|r| !(r.kind == rule.kind && r.value == rule.value));
-            let key = |r: &Rule| kova_core::smart::rule_key(r.kind.mihomo_name(), &r.value);
-            let at = rules.iter().position(|r| key(r) == s.rule).unwrap_or(0);
+            let at = rules.iter().position(|r| r.log_key() == s.rule).unwrap_or(0);
             rules.insert(at, rule);
         })
         .await
@@ -4567,6 +4576,26 @@ rules:
             assert_eq!(after.core.local_password, before.core.local_password);
             assert_eq!(after.device_id, before.device_id);
         }
+    }
+
+    /// Kova once saved ranges such as `/032`, which can no longer be typed: a backup
+    /// that holds them still restores, with the length written plainly.
+    #[tokio::test]
+    async fn a_backup_with_an_older_address_range_restores() {
+        use kova_core::options::{Rule, RuleKind};
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let rule = |value: &str| Rule { kind: RuleKind::IpCidr, value: value.into(), target: "DIRECT".into() };
+        let mut settings = crate::store::Settings { system_proxy: false, ..Default::default() };
+        settings.core.custom_rules = vec![rule("10.0.0.0/08"), rule("2001:db8::/+32")];
+        let b = crate::backup::Backup { kova: "0.0.0".into(), created: 1, settings, profiles: vec![] };
+        e.import_backup(b, true).await.unwrap();
+        assert_eq!(e.settings().core.custom_rules, [rule("10.0.0.0/8"), rule("2001:db8::/32")]);
+
+        // Typed now, it is still refused.
+        let mut s = e.settings();
+        s.core.custom_rules.push(rule("192.168.0.0/016"));
+        assert!(e.update_settings(s).await.unwrap_err().to_string().contains("can't be used"));
     }
 
     #[test]
@@ -5991,6 +6020,16 @@ mod suggestion_tests {
         assert_eq!(order, ["a.example", "modrinth.com", "category-games"]);
         assert_eq!(r[1].target, PROXY);
         assert!(e.smart_suggestions().is_empty());
+
+        // The user's rule is named as saved, however Mihomo spells it in its log.
+        let mut s = e.settings();
+        s.core.custom_rules.push(rule(RuleKind::IpCidr, "2001:0DB8::/32", "DIRECT"));
+        e.update_settings(s).await.unwrap();
+        e.smart.suggest(Suggestion { domain: "v6.example".into(), route: Route::Proxy, reason: "reset".into(), rule: "IPCIDR(2001:db8::/32)".into(), origin: Origin::User, at: 0 });
+        let shown = serde_json::to_value(e.smart_suggestions()).unwrap();
+        assert_eq!(shown[0]["rule"], "IPCIDR(2001:db8::/32)");
+        assert_eq!(shown[0]["user_rule"], serde_json::json!({ "kind": "ip-cidr", "value": "2001:0DB8::/32", "target": "DIRECT" }));
+        e.dismiss_suggestion("v6.example");
 
         // A dismissed site is not suggested again this session.
         e.smart.suggest(Suggestion { domain: "x.example".into(), route: Route::Proxy, reason: "reset".into(), rule: "GeoSite(category-ru)".into(), origin: Origin::Preset, at: 0 });

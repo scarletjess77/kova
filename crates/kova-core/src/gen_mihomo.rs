@@ -233,8 +233,7 @@ fn apply_ready_tunnel(doc: &mut Mapping, opts: &RuntimeOptions) {
 /// profile's own rules may be corrected.
 pub fn smart_scope(opts: &RuntimeOptions, profile_rules: bool) -> crate::smart::Scope {
     use crate::smart::{PROVIDERS, rule_key};
-    let key = |r: &Rule| rule_key(r.kind.mihomo_name(), &r.value);
-    let mut internal: std::collections::HashSet<String> = opts.tail_rules().iter().map(key).collect();
+    let mut internal: std::collections::HashSet<String> = opts.tail_rules().iter().map(Rule::log_key).collect();
     internal.extend(opts.bypass_processes.iter().map(|p| rule_key("ProcessName", p)));
     // The user's torrent choice is a decision of its own; smart routing doesn't question it.
     if opts.torrent.is_some() {
@@ -242,8 +241,8 @@ pub fn smart_scope(opts: &RuntimeOptions, profile_rules: bool) -> crate::smart::
     }
     internal.extend(PROVIDERS.iter().map(|p| rule_key("RuleSet", p)));
     crate::smart::Scope {
-        user_rules: opts.custom_rules.iter().map(key).collect(),
-        preset_rules: Preset::ALL.iter().filter(|p| opts.presets.contains(p)).flat_map(|p| p.rules()).map(|r| key(&r)).collect(),
+        user_rules: opts.custom_rules.iter().map(Rule::log_key).collect(),
+        preset_rules: Preset::ALL.iter().filter(|p| opts.presets.contains(p)).flat_map(|p| p.rules()).map(|r| r.log_key()).collect(),
         internal_rules: internal,
         profile_rules,
         proxy_failures: opts.smart_learn_direct,
@@ -2271,7 +2270,7 @@ rules:
         o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "example.org".into(), target: PROXY.into() }];
         o.bypass_processes = vec!["xray.exe".into()];
         let s = smart_scope(&o, false);
-        for k in ["GeoSite(category-ru)", "GeoIP(RU)"] {
+        for k in ["GeoSite(category-ru)", "GeoIP(ru)"] {
             assert!(s.preset_rules.contains(k), "{k} missing from {:?}", s.preset_rules);
         }
         assert!(s.user_rules.contains("DomainSuffix(example.org)"));
@@ -2279,6 +2278,37 @@ rules:
             assert!(s.internal_rules.contains(k), "{k} missing from {:?}", s.internal_rules);
         }
         assert!(!s.user_rules.contains("GeoSite(category-games)"));
+
+        // Rules written otherwise than Mihomo logs them, beside what Mihomo v1.19.34 logs.
+        use RuleKind::*;
+        let written = [
+            (Domain, "Upper.Example.ORG", "Domain(upper.example.org)"),
+            (Domain, "\u{130}stanbul.example", "Domain(istanbul.example)"),
+            (Domain, "XN--E1AYBC.XN--P1AI", "Domain(xn--e1aybc.xn--p1ai)"),
+            (DomainSuffix, " РФ ", "DomainSuffix(рф)"),
+            (DomainKeyword, "ΟΔΟΣ", "DomainKeyword(οδοσ)"),
+            (Geosite, " Category-RU@ads ", "GeoSite(Category-RU@ads)"),
+            (Geoip, "PRIVATE", "GeoIP(private)"),
+            (Geoip, "!CN", "GeoIP(!cn)"),
+            (IpCidr, "10.1.2.3/8", "IPCIDR(10.1.2.3/8)"),
+            (IpCidr, "2001:0DB8:0:0::1/32", "IPCIDR(2001:db8::1/32)"),
+            (IpCidr, "::FFFF:102:304/120", "IPCIDR(::ffff:1.2.3.4/120)"),
+            (IpCidr, "::1.2.3.4/128", "IPCIDR(::102:304/128)"),
+            (IpCidr, "2001:db8:0:0:1:0:0:1/64", "IPCIDR(2001:db8::1:0:0:1/64)"),
+            (ProcessName, " My App.EXE ", "ProcessName(My App.EXE)"),
+            (Match, "ignored", "Match"),
+        ];
+        o.custom_rules = written.iter().map(|(kind, value, _)| Rule { kind: *kind, value: (*value).into(), target: PROXY.into() }).collect();
+        o.torrent = Some(TorrentRoute::Direct);
+        let s = smart_scope(&o, false);
+        for (_, value, k) in written {
+            assert!(s.user_rules.contains(k), "{value:?}: {k} missing from {:?}", s.user_rules);
+        }
+        assert_eq!(s.user_rules.len(), written.len());
+        // Program names keep their case: both spellings of a torrent client are rules.
+        for k in ["ProcessName(deluge)", "ProcessName(Deluge)"] {
+            assert!(s.internal_rules.contains(k), "{k} missing from {:?}", s.internal_rules);
+        }
     }
 
     #[test]

@@ -8,10 +8,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use kova_core::options::{SmartRuntime, TEST_URL};
+use kova_core::options::{Rule, SmartRuntime, TEST_URL};
 use std::net::{IpAddr, SocketAddr};
 
 use kova_core::smart::{self, Action, Learned, PROVIDERS, Route, Suggestion};
+use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OnceCell, mpsc};
@@ -20,6 +21,16 @@ use tokio::task::JoinSet;
 use crate::mihomo_api::Mihomo;
 use crate::sitecheck::{Outcome, Probe, probe};
 use crate::store::{now, read_json, write_json};
+
+/// A suggestion as the UI shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShownSuggestion {
+    #[serde(flatten)]
+    pub suggestion: Suggestion,
+    /// The user's own rule it is about, as saved. Named here, where it is known how
+    /// Mihomo spells rules.
+    pub user_rule: Option<Rule>,
+}
 
 /// The learned sites, kept on disk and served to Mihomo.
 pub struct Smart {

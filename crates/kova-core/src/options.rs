@@ -209,9 +209,10 @@ impl Rule {
             return Some("a value can't contain a comma or a line break");
         }
         if self.kind == RuleKind::IpCidr {
-            let ok = v.split_once('/').is_some_and(|(ip, len)| match (ip.parse::<std::net::IpAddr>(), len.parse::<u8>()) {
-                (Ok(std::net::IpAddr::V4(_)), Ok(l)) => l <= 32,
-                (Ok(std::net::IpAddr::V6(_)), Ok(l)) => l <= 128,
+            // Mihomo refuses a length with a leading zero or a sign (`/08`, `/+8`).
+            let ok = v.split_once('/').is_some_and(|(ip, len)| match (ip.parse::<std::net::IpAddr>(), len.parse::<u8>().ok().filter(|l| l.to_string() == len)) {
+                (Ok(std::net::IpAddr::V4(_)), Some(l)) => l <= 32,
+                (Ok(std::net::IpAddr::V6(_)), Some(l)) => l <= 128,
                 _ => false,
             });
             if !ok {
@@ -224,6 +225,18 @@ impl Rule {
         None
     }
 
+    /// This rule with the length of its address range written plainly. Kova used to take
+    /// `/032` and `/+8`, and Mihomo refuses the whole config for either.
+    pub fn with_plain_length(&self) -> Rule {
+        if self.kind == RuleKind::IpCidr
+            && let Some((ip, len)) = self.value.trim().split_once('/')
+            && let Ok(len) = len.parse::<u8>()
+        {
+            return Rule { value: format!("{ip}/{len}"), ..self.clone() };
+        }
+        self.clone()
+    }
+
     pub fn to_clash(&self, proxy_group: &str) -> String {
         let country = self.target.strip_prefix(COUNTRY).map(country_group);
         let target = if self.target == PROXY { proxy_group } else { country.as_deref().unwrap_or(&self.target) };
@@ -232,6 +245,26 @@ impl Rule {
             RuleKind::IpCidr => format!("IP-CIDR,{},{target},no-resolve", self.value),
             k => format!("{},{},{target}", k.clash(), self.value),
         }
+    }
+
+    /// The [`rule_key`](crate::smart::rule_key) Mihomo logs this rule under, which is not
+    /// always how it is written: Mihomo trims the value, puts domain and GeoIP rules in
+    /// lower case (Cyrillic and other scripts stay as they are, not punycode) and writes an
+    /// IPv6 address its own way, keeping the bits past the prefix. GeoSite lists and
+    /// program names stay as written, though programs match in any case.
+    pub fn log_key(&self) -> String {
+        let v = self.value.trim();
+        let payload = match self.kind {
+            RuleKind::Match => String::new(),
+            // Letter by letter, as Mihomo does: `str::to_lowercase` would end a Greek word with ς.
+            RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword | RuleKind::Geoip => v.chars().filter_map(|c| c.to_lowercase().next()).collect(),
+            RuleKind::IpCidr => match v.split_once('/').map(|(ip, len)| (ip.parse::<std::net::IpAddr>(), len.parse::<u8>())) {
+                Some((Ok(ip), Ok(len))) => format!("{ip}/{len}"),
+                _ => v.into(),
+            },
+            RuleKind::Geosite | RuleKind::ProcessName => v.into(),
+        };
+        crate::smart::rule_key(self.kind.mihomo_name(), &payload)
     }
 }
 
@@ -596,7 +629,7 @@ impl RuntimeOptions {
     pub fn rules(&self) -> Vec<Rule> {
         // A rule saved before Kova checked them, which Mihomo can't read, is left out
         // rather than keeping every connection from starting.
-        let mut out: Vec<Rule> = self.custom_rules.iter().filter(|r| r.problem().is_none()).cloned().collect();
+        let mut out: Vec<Rule> = self.custom_rules.iter().map(Rule::with_plain_length).filter(|r| r.problem().is_none()).collect();
         if let Some(route) = self.torrent {
             out.extend(TORRENT_CLIENTS.iter().map(|c| Rule { kind: RuleKind::ProcessName, value: (*c).into(), target: route.target().into() }));
         }
@@ -701,6 +734,24 @@ mod tests {
         }
         let o = RuntimeOptions { custom_rules: vec![rule(RuleKind::IpCidr, "nonsense"), rule(RuleKind::Domain, "ok.example")], ..Default::default() };
         assert_eq!(o.rules().iter().filter(|r| r.kind == RuleKind::IpCidr).count(), 0, "an old bad rule is left out");
+    }
+
+    /// Mihomo refuses a whole config for a prefix length written `/032` or `/+8`: no new
+    /// rule may have one, and one saved earlier goes into the config written plainly.
+    #[test]
+    fn prefix_lengths_are_written_as_mihomo_reads_them() {
+        let rule = |value: &str| Rule { kind: RuleKind::IpCidr, value: value.into(), target: "DIRECT".into() };
+        for bad in ["10.0.0.0/08", "10.0.0.0/00", "10.0.0.0/032", "10.0.0.0/+8", "2001:db8::/032", "2001:db8::/+32"] {
+            assert!(rule(bad).problem().is_some(), "{bad}");
+        }
+        for good in ["0.0.0.0/0", " 10.0.0.0/8 ", "10.0.0.1/32", "2001:db8::/128"] {
+            assert_eq!(rule(good).problem(), None, "{good}");
+        }
+        let saved = vec![rule("10.0.0.0/08"), rule("2001:db8::/+32"), rule("10.0.0.0/+33")];
+        let o = RuntimeOptions { custom_rules: saved, presets: Vec::new(), ..Default::default() };
+        let used: Vec<String> = o.rules().into_iter().map(|r| r.value).collect();
+        assert_eq!(used, ["10.0.0.0/8", "2001:db8::/32"], "one too long stays out");
+        assert_eq!(o.custom_rules[0].log_key(), "IPCIDR(10.0.0.0/8)");
     }
 
     /// Torrent clients get one rule each, after the user's own rules and before presets.

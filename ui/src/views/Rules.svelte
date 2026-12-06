@@ -221,18 +221,12 @@
     app.suggestionCount = suggestions.length;
   };
 
-  // How Mihomo names a rule in its logs, to find which of the user's rules a
-  // suggestion is about.
-  const MIHOMO_NAME: Record<RuleKind, string> = {
-    domain: 'Domain', 'domain-suffix': 'DomainSuffix', 'domain-keyword': 'DomainKeyword', geosite: 'GeoSite',
-    geoip: 'GeoIP', 'ip-cidr': 'IPCIDR', 'process-name': 'ProcessName', match: 'Match',
-  };
-  const ruleKey = (r: Rule) => (r.value ? `${MIHOMO_NAME[r.kind]}(${r.value})` : MIHOMO_NAME[r.kind]);
-
   /** Which rule sent the site the failing way, in words. */
   function culprit(sg: Suggestion): string {
     if (sg.origin === 'user') {
-      const i = rules.findIndex((r) => ruleKey(r) === sg.rule);
+      // The engine says which rule it is; it may have moved or gone in edits not yet applied.
+      const own = sg.user_rule;
+      const i = own ? rules.findIndex((r) => r.kind === own.kind && r.value === own.value) : -1;
       if (i >= 0) return t('your rule #{n} ({kind} {value})', { n: i + 1, kind: KIND_LABEL[rules[i].kind] ?? rules[i].kind, value: rules[i].value });
       return t('one of your rules ({rule})', { rule: sg.rule });
     }

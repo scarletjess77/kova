@@ -533,6 +533,83 @@ async fn smart_routing_in_real_mihomo() {
     let _ = server.kill().await;
 }
 
+/// Smart routing tells Kova's rules from a subscription's by the name Mihomo logs them
+/// under: every rule Kova puts into the config must be known by the name the real core
+/// gives it, however it is written.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads cores and runs real processes"]
+async fn smart_routing_knows_its_rules_as_real_mihomo_names_them() {
+    use kova_core::smart::{Action, Origin, parse_opened, rule_key};
+
+    let cores_cache = ensure_cores().await;
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    for entry in std::fs::read_dir(&cores_cache).unwrap() {
+        let e = entry.unwrap();
+        if e.path().is_file() {
+            std::fs::copy(e.path(), engine.paths.cores_dir().join(e.file_name())).unwrap();
+        }
+    }
+    let slow = slow_server().await;
+
+    // Never touch the real system proxy; nothing in this test enables TUN.
+    let mut s = engine.settings();
+    s.system_proxy = false;
+    s.core.mixed_port = free_port();
+    s.core.smart_routing = true;
+    s.core.presets = vec![Preset::DirectRu, Preset::BlockAds, Preset::DirectCn, Preset::DirectIr];
+    s.core.torrent = Some(TorrentRoute::Direct);
+    let rule = |kind, value: &str| Rule { kind, value: value.into(), target: "DIRECT".into() };
+    s.core.custom_rules = vec![
+        rule(RuleKind::Domain, "Upper.Example.ORG"),
+        rule(RuleKind::Domain, "\u{130}stanbul.example"),
+        rule(RuleKind::DomainSuffix, " РФ "),
+        rule(RuleKind::DomainKeyword, "ΟΔΟΣ"),
+        rule(RuleKind::Geosite, "CATEGORY-ADS-ALL"),
+        rule(RuleKind::Geoip, "PRIVATE"),
+        rule(RuleKind::IpCidr, "10.1.2.3/8"),
+        rule(RuleKind::IpCidr, "2001:0DB8:0:0::1/32"),
+        rule(RuleKind::IpCidr, "::FFFF:102:304/120"),
+        rule(RuleKind::IpCidr, "::1.2.3.4/128"),
+        rule(RuleKind::ProcessName, " My App.EXE "),
+    ];
+    engine.update_settings(s.clone()).await.unwrap();
+    engine.add_profile(&format!("vless://b831381d-6324-4d53-ad4f-8cda48b30811@127.0.0.1:{}?encryption=none&security=none#Unused\n", free_port()), Some("Names".into())).await.unwrap();
+    let mut events = engine.subscribe();
+    engine.start().await.unwrap_or_else(|e| panic!("start failed: {e}"));
+
+    let scope = kova_core::gen_mihomo::smart_scope(&engine.settings().core, false);
+    let listed: Vec<String> = engine.mihomo().await.unwrap().rules().await.unwrap().iter().map(|r| rule_key(&r.kind, &r.payload)).collect();
+    // The profile is made of links, so every rule is Kova's: none may pass for a
+    // subscription's.
+    for name in &listed {
+        assert_ne!(scope.action(name), Some(Action::Suggest(Origin::Profile)), "{name} is not known as Kova's");
+    }
+    for r in &s.core.custom_rules {
+        assert!(listed.contains(&r.log_key()), "Mihomo names {r:?} otherwise than {}: {listed:?}", r.log_key());
+    }
+    for name in ["GeoIP(ru)", "GeoIP(cn)", "GeoIP(ir)"] {
+        assert!(listed.iter().any(|l| l == name) && scope.action(name) == Some(Action::Suggest(Origin::Preset)), "{name}: {listed:?}");
+    }
+
+    // And in the line it logs for a connection.
+    let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", s.core.mixed_port)).unwrap()).timeout(Duration::from_secs(10)).build().unwrap();
+    assert_eq!(client.get(format!("http://127.0.0.1:{slow}/")).send().await.unwrap().text().await.unwrap(), "slow");
+    let mut opened = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while opened.is_none() && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(kova_engine::Event::Log { source, message, .. })) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await
+            && source == "mihomo" {
+                opened = message.find("[TCP] ").and_then(|i| parse_opened(&message[i..])).filter(|o| o.port == slow);
+            }
+    }
+    let o = opened.expect("Mihomo logged no line for the connection");
+    assert_eq!(o.rule, "GeoIP(private)");
+    assert_eq!(scope.action(&o.rule), Some(Action::Suggest(Origin::User)));
+
+    engine.stop().await.unwrap();
+}
+
 /// A chosen node that stops answering is swapped for one that works, after two failed
 /// checks in a row, and the chosen node stays when it answers.
 #[tokio::test(flavor = "multi_thread")]
