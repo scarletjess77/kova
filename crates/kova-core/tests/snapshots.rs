@@ -36,8 +36,8 @@ fn everything_on() -> RuntimeOptions {
         tun: TunOptions { enabled: true, ..Default::default() },
         presets: vec![Preset::BlockAds, Preset::DirectRu],
         custom_rules: vec![
-            Rule { kind: RuleKind::DomainSuffix, value: "netflix.com".into(), target: "country:US".into() },
-            Rule { kind: RuleKind::ProcessName, value: "game.exe".into(), target: "DIRECT".into() },
+            Rule { kind: RuleKind::DomainSuffix, value: "netflix.com".into(), target: "country:US".into(), disabled: false },
+            Rule { kind: RuleKind::ProcessName, value: "game.exe".into(), target: "DIRECT".into(), disabled: false },
         ],
         anti_dpi: true,
         anti_dpi_port: Some(17100),

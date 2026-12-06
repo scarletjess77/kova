@@ -14,7 +14,7 @@ use base64::Engine as _;
 use kova_core::compat::CoreKind;
 use kova_core::gen_mihomo::{self, Imported};
 use kova_core::lookup::{Line, Owner, Owners, Query, Sent, authority, leads_to, names_program};
-use kova_core::options::{Mode, RuntimeOptions};
+use kova_core::options::{Mode, Rule, RuntimeOptions};
 use kova_core::smart::{self, Learned, PROVIDER_DIRECT, PROVIDER_DIRECT_IP, PROVIDER_PROXY, PROVIDER_PROXY_IP, Route, rule_key};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -52,6 +52,10 @@ const SNIFFED_ASKS: u8 = 4;
 /// moments after it is asked.
 const SNIFFED_FORGOTTEN: Duration = Duration::from_secs(610);
 
+/// How long Mihomo may take to list its rules for the hit counts, which are asked for again
+/// every few seconds.
+const HITS_LIMIT: Duration = Duration::from_secs(4);
+
 /// The connections Kova opened to ask, so that Mihomo's lines about them stay out of the
 /// log and smart routing neither learns from them nor acts on them.
 #[derive(Default)]
@@ -78,6 +82,9 @@ impl Asked {
 pub(super) struct Known {
     /// Whose each rule of Mihomo's config is.
     owners: Owners,
+    /// The user's own rules the config was made from, and where each stands in it
+    /// (`None`: left out).
+    custom: Vec<(Rule, Option<usize>)>,
     /// The routing mode the core is in, as Kova set it: the Kova service lets nobody
     /// read the controller's settings.
     pub(super) mode: Mode,
@@ -96,6 +103,7 @@ impl Known {
         let profile = clash.map(Imported::read);
         Self {
             owners: gen_mihomo::rule_owners(opts, profile.as_ref()),
+            custom: opts.custom_rules.iter().cloned().zip(gen_mihomo::custom_rule_places(opts, profile.as_ref())).collect(),
             mode: opts.mode,
             own_sniffer: profile.as_ref().is_some_and(Imported::has_own_sniffer),
             aliases: profile.as_ref().map(Imported::host_aliases).unwrap_or_default(),
@@ -207,6 +215,31 @@ pub enum RouteAnswer {
     },
     /// `rule` is `None` when no running rule names the program.
     Program { name: String, rule: Option<Naming> },
+}
+
+/// One of the user's own rules of the running config, and how many connections it took.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CountedRule {
+    pub rule: Rule,
+    /// Since the config was loaded; `None` for a rule the running config leaves out
+    /// (switched off, say) or a core that doesn't count.
+    pub hits: Option<u64>,
+}
+
+/// How often the user's own rules took a connection, or why that is not known.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RuleHits {
+    NotConnected,
+    /// Xray is the core in front: it counts nothing.
+    Xray,
+    /// Global or Direct mode: no rules are used.
+    Mode { mode: Mode },
+    /// None of the user's rules is in the running config (all are switched off, or a Clash
+    /// profile isn't given them): there is nothing to count, and Mihomo is not asked.
+    Unused,
+    /// The user's rules as the running config was made from them, in order.
+    Counts { rules: Vec<CountedRule> },
 }
 
 /// What came of opening a connection to ask.
@@ -484,6 +517,51 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// How many connections each of the user's own rules took since the connection was
+    /// made or the config last changed, as the running Mihomo counts them. The `run` lock
+    /// is let go before Mihomo is asked, so that a controller that doesn't answer can't
+    /// hold up a disconnect or a reload; what was read is used only if the rules are still
+    /// the ones it was read for.
+    pub async fn rule_hits(&self) -> Result<RuleHits> {
+        if !self.status().running {
+            return Ok(RuleHits::NotConnected);
+        }
+        let (id, api, custom) = {
+            let mut run = self.run.lock().await;
+            let Some(r) = run.as_mut() else { return Ok(RuleHits::NotConnected) };
+            if r.front_kind == CoreKind::Xray {
+                return Ok(RuleHits::Xray);
+            }
+            if ended(r) {
+                return Ok(RuleHits::NotConnected);
+            }
+            let Some(api) = r.api.clone() else { return Ok(RuleHits::NotConnected) };
+            if r.known.mode != Mode::Rule {
+                return Ok(RuleHits::Mode { mode: r.known.mode });
+            }
+            if r.known.custom.iter().all(|(_, place)| place.is_none()) {
+                return Ok(RuleHits::Unused);
+            }
+            (r.id, api, r.known.custom.clone())
+        };
+        let running = tokio::time::timeout(HITS_LIMIT, api.rules()).await.map_err(|_| Error::Core("Mihomo did not list its rules in time".into()))??;
+        // A reload meanwhile may have given the rules other places.
+        if !self.run.lock().await.as_ref().is_some_and(|r| r.id == id && r.known.custom == custom) {
+            return Err(Error::Core("the rules changed while their counts were read".into()));
+        }
+        let rules = custom
+            .into_iter()
+            .map(|(rule, place)| {
+                // The kind is a check that the place is still this rule's.
+                let hits = place.and_then(|p| running.get(p)).filter(|line| line.kind == rule.kind.mihomo_name()).and_then(|line| line.hits);
+                CountedRule { rule, hits }
+            })
+            .collect();
+        Ok(RuleHits::Counts { rules })
+    }
+}
+
 /// The gate the Kova service puts in front of its Mihomo, from the service's own source,
 /// for the tests to hold a look-up's requests against.
 #[cfg(test)]
@@ -498,6 +576,8 @@ mod tests {
 
     use tokio::net::TcpListener;
     use tokio::sync::broadcast;
+
+    use kova_core::options::RuleKind;
 
     use super::*;
     use crate::mihomo_api::{ProxyGroup, ProxyInfo};
@@ -572,8 +652,8 @@ mod tests {
                     }
                     let body = match (method, path) {
                         ("GET", "/rules") => serde_json::json!({ "rules": [
-                            { "type": "Domain", "payload": "a.example", "proxy": "DIRECT" },
-                            { "type": "ProcessName", "payload": "steam.exe", "proxy": "DIRECT" },
+                            { "type": "Domain", "payload": "a.example", "proxy": "DIRECT", "extra": { "hitCount": 7, "missCount": 2 } },
+                            { "type": "ProcessName", "payload": "steam.exe", "proxy": "DIRECT", "extra": { "hitCount": 0, "missCount": 9 } },
                             { "type": "Match", "payload": "", "proxy": "x --> y 127.0.0.1:1" },
                         ] }),
                         ("GET", "/proxies") => serde_json::json!({ "proxies": {} }),
@@ -717,6 +797,117 @@ mod tests {
         f.engine.run.lock().await.as_mut().unwrap().known.mode = Mode::Global;
         assert_eq!(f.engine.route_of("a.example").await.unwrap(), RouteAnswer::Mode { mode: Mode::Global });
         assert_eq!(f.requests.lock().unwrap().len(), requests.len());
+        f.end().await;
+    }
+
+    /// The hit counts are read from the places the config gave the user's rules, with
+    /// nothing asked of the controller that the service gate refuses.
+    #[tokio::test]
+    async fn the_hits_of_the_users_rules_are_read_from_their_places() {
+        let f = fake(opened, false).await;
+        let rule = |kind, value: &str, disabled| Rule { kind, value: value.into(), target: "DIRECT".into(), disabled };
+        let hits = |answer: RuleHits| match answer {
+            RuleHits::Counts { rules } => rules.into_iter().map(|r| r.hits).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let mut opts = RuntimeOptions { presets: Vec::new(), ..Default::default() };
+        opts.custom_rules = vec![rule(RuleKind::Domain, "a.example", false), rule(RuleKind::ProcessName, "steam.exe", false)];
+        f.engine.run.lock().await.as_mut().unwrap().known = Known::of(&opts, None);
+        assert_eq!(hits(f.engine.rule_hits().await.unwrap()), [Some(7), Some(0)]);
+        // One switched off has no place and no count.
+        opts.custom_rules[1].disabled = true;
+        f.engine.run.lock().await.as_mut().unwrap().known = Known::of(&opts, None);
+        let answer = f.engine.rule_hits().await.unwrap();
+        assert!(matches!(&answer, RuleHits::Counts { rules } if rules[1].rule.disabled && rules[1].hits.is_none()), "{answer:?}");
+        assert_eq!(hits(answer), [Some(7), None]);
+        // A place that is not the rule's kind is not counted for it.
+        f.engine.run.lock().await.as_mut().unwrap().known.custom = vec![(rule(RuleKind::Geoip, "RU", false), Some(1))];
+        assert_eq!(hits(f.engine.rule_hits().await.unwrap()), [None]);
+        let requests = f.requests.lock().unwrap().clone();
+        assert!(requests.iter().all(|(_, status)| status.starts_with("HTTP/1.1 2")) && requests.iter().any(|(r, _)| r.starts_with("GET /rules ")), "{requests:?}");
+
+        // Without Mihomo in Rule mode there is nothing to say, and nothing is asked. Nor
+        // when no rule of the user's is in the config: all switched off, or a Clash profile
+        // that isn't given them.
+        let asked = requests.len();
+        opts.custom_rules[0].disabled = true;
+        f.engine.run.lock().await.as_mut().unwrap().known = Known::of(&opts, None);
+        assert_eq!(f.engine.rule_hits().await.unwrap(), RuleHits::Unused);
+        opts.custom_rules[0].disabled = false;
+        opts.apply_rules_to_clash_profiles = false;
+        f.engine.run.lock().await.as_mut().unwrap().known = Known::of(&opts, Some("proxies: []\nrules:\n  - MATCH,DIRECT\n"));
+        assert_eq!(f.engine.rule_hits().await.unwrap(), RuleHits::Unused);
+        opts.apply_rules_to_clash_profiles = true;
+        f.engine.run.lock().await.as_mut().unwrap().known = Known::of(&opts, Some("proxies: []\nrules:\n  - MATCH,DIRECT\n"));
+        assert!(matches!(f.engine.rule_hits().await.unwrap(), RuleHits::Counts { .. }));
+        let asked = asked + 1;
+        f.engine.run.lock().await.as_mut().unwrap().known = Known::default();
+        assert_eq!(f.engine.rule_hits().await.unwrap(), RuleHits::Unused, "no rules of the user's at all");
+        assert_eq!(f.requests.lock().unwrap().len(), asked);
+        f.engine.run.lock().await.as_mut().unwrap().known.mode = Mode::Direct;
+        assert_eq!(f.engine.rule_hits().await.unwrap(), RuleHits::Mode { mode: Mode::Direct });
+        f.engine.run.lock().await.as_mut().unwrap().known.mode = Mode::Rule;
+        f.engine.run.lock().await.as_mut().unwrap().front_kind = CoreKind::Xray;
+        assert_eq!(f.engine.rule_hits().await.unwrap(), RuleHits::Xray);
+        assert_eq!(f.requests.lock().unwrap().len(), asked);
+        f.engine.set_status(|s| s.running = false);
+        assert_eq!(f.engine.rule_hits().await.unwrap(), RuleHits::NotConnected);
+        f.end().await;
+    }
+
+    /// A controller that is slow to list its rules doesn't hold the `run` lock meanwhile (a
+    /// disconnect or a reload takes it), and what it says after the rules have changed is
+    /// not used for the new ones.
+    #[tokio::test]
+    async fn a_slow_controller_does_not_hold_up_the_run_lock() {
+        let f = fake(opened, false).await;
+        let (l, port) = listen().await;
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    head(&mut s).await;
+                    tokio::time::sleep(Duration::from_millis(900)).await;
+                    let body = serde_json::json!({ "rules": [{ "type": "Domain", "payload": "a.example", "proxy": "DIRECT", "extra": { "hitCount": 5 } }] }).to_string();
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        let mut opts = RuntimeOptions { presets: Vec::new(), ..Default::default() };
+        opts.custom_rules = vec![Rule { kind: RuleKind::Domain, value: "a.example".into(), target: "DIRECT".into(), disabled: false }];
+        {
+            let mut run = f.engine.run.lock().await;
+            let r = run.as_mut().unwrap();
+            r.known = Known::of(&opts, None);
+            r.api = Some(Mihomo::new(port, "secret"));
+        }
+        // While Mihomo thinks, the lock is free.
+        let asking = tokio::spawn({
+            let engine = f.engine.clone();
+            async move { engine.rule_hits().await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(tokio::time::timeout(Duration::from_millis(200), f.engine.run.lock()).await.is_ok(), "the run lock is held while Mihomo is asked");
+        let answered = asking.await.unwrap().unwrap();
+        assert!(matches!(&answered, RuleHits::Counts { rules } if rules[0].hits == Some(5)), "{answered:?}");
+        // The rules change meanwhile (a reload): the answer is for the old ones.
+        let asking = tokio::spawn({
+            let engine = f.engine.clone();
+            async move { engine.rule_hits().await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        opts.custom_rules[0].disabled = true;
+        opts.custom_rules.push(Rule { kind: RuleKind::Domain, value: "b.example".into(), target: "DIRECT".into(), disabled: false });
+        f.engine.run.lock().await.as_mut().unwrap().known.change(Known::of(&opts, None));
+        assert!(asking.await.unwrap().is_err());
+        f.end().await;
+    }
+
+    /// A Mihomo that has exited leaves its port to whoever takes it: nothing is asked.
+    #[tokio::test]
+    async fn no_hits_are_asked_of_a_mihomo_that_has_ended() {
+        let f = fake(opened, true).await;
+        assert_eq!(f.engine.rule_hits().await.unwrap(), RuleHits::NotConnected);
+        assert!(f.requests.lock().unwrap().is_empty());
         f.end().await;
     }
 

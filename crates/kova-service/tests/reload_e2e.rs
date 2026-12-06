@@ -214,7 +214,7 @@ async fn a_changed_config_is_loaded_by_the_service() {
 
     // A rule change: the service loads it; what the catch-all routed ends, a connection
     // with a rule that stays does not.
-    s.core.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "blocked.example".into(), target: "REJECT".into() }];
+    s.core.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "blocked.example".into(), target: "REJECT".into(), disabled: false }];
     let probe = try_to_take(inner);
     engine.update_settings(s.clone()).await.unwrap();
     let (tries, taken) = probe();
@@ -230,7 +230,7 @@ async fn a_changed_config_is_loaded_by_the_service() {
     assert!(api.version().await.is_ok());
 
     // A new rule ahead of the connection's own takes it: it ends, and new ones follow.
-    s.core.custom_rules = vec![Rule { kind: RuleKind::IpCidr, value: "127.0.0.1/32".into(), target: "REJECT".into() }];
+    s.core.custom_rules = vec![Rule { kind: RuleKind::IpCidr, value: "127.0.0.1/32".into(), target: "REJECT".into(), disabled: false }];
     engine.update_settings(s.clone()).await.unwrap();
     assert!(applied_live(&mut events), "not loaded live: {:?}", engine.status());
     assert!(!alive(&mut ruled).await, "the new rule does not end the connection it takes");

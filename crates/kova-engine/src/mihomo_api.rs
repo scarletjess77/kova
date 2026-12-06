@@ -141,6 +141,9 @@ pub struct RuleLine {
     pub payload: String,
     /// A server or group, or the name of the list for a `SubRules` rule.
     pub target: String,
+    /// How many connections it took since the config was loaded (`extra.hitCount`), when
+    /// the core says.
+    pub hits: Option<u64>,
 }
 
 /// An open connection as far as rules go.
@@ -576,7 +579,7 @@ impl Mihomo {
         let v = self.json("/rules").await?;
         let st = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let rules = v["rules"].as_array().ok_or_else(|| Error::Core("Mihomo did not list its rules".into()))?;
-        Ok(rules.iter().map(|r| RuleLine { kind: st(&r["type"]), payload: st(&r["payload"]), target: st(&r["proxy"]) }).collect())
+        Ok(rules.iter().map(|r| RuleLine { kind: st(&r["type"]), payload: st(&r["payload"]), target: st(&r["proxy"]), hits: r["extra"]["hitCount"].as_u64() }).collect())
     }
 
     pub(crate) async fn close_each(&self, ids: Vec<String>) {
@@ -717,7 +720,7 @@ mod tests {
             .map(|l| {
                 let (kind, rest) = l.split_once(' ').unwrap();
                 let (payload, target) = rest.rsplit_once(' ').unwrap_or(("", rest));
-                RuleLine { kind: kind.into(), payload: payload.into(), target: target.into() }
+                RuleLine { kind: kind.into(), payload: payload.into(), target: target.into(), hits: None }
             })
             .collect()
     }

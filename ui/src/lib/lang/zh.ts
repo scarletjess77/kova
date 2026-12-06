@@ -1111,4 +1111,17 @@ export const zh: Dict = {
   'Rule lists and name patterns aren’t searched for program names.': '不会在规则列表和名称模式中查找程序名。',
   'Kova’s proxy port did not take the connection': 'Kova 的代理端口没有接受连接',
   'Mihomo’s log could not be read': '无法读取 Mihomo 的日志',
+
+  // Rule matches and the switch of a rule
+  'On': '启用',
+  'Matches': '命中',
+  'no matches yet': '尚无命中',
+  'Use rule {n}': '启用规则 {n}',
+  'Use the rule for {name}': '启用 {name} 的规则',
+  'Switched off': '已关闭',
+  '{n} matches': ['{n} 次命中', '{n} 次命中', '{n} 次命中'],
+  'Matches are counted while connected with Mihomo in Rule mode.': '仅在以规则模式通过 Mihomo 连接时统计命中。',
+  'Matches are the connections a rule took since you connected or the running configuration last changed, for example by new rules or a subscription update.': '命中是指规则自连接或当前运行配置上次更改（例如新规则或订阅更新）以来处理的连接数。',
+  'None of your rules is in the running configuration, so nothing is counted.': '你的规则没有一条在当前运行的配置中，因此不统计。',
+  'A Clash profile gets them only with “Apply to imported Clash profiles” on.': 'Clash 配置只有在开启“应用于导入的 Clash 配置”时才会使用它们。',
 };

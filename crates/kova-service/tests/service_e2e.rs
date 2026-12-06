@@ -270,7 +270,7 @@ async fn engine_runs_mihomo_through_the_service() {
     s.system_proxy = false;
     s.core.mixed_port = free_port();
     s.core.presets.clear();
-    s.core.custom_rules = vec![Rule { kind: RuleKind::Domain, value: "localhost".into(), target: PROXY.into() }];
+    s.core.custom_rules = vec![Rule { kind: RuleKind::Domain, value: "localhost".into(), target: PROXY.into(), disabled: false }];
     engine.update_settings(s.clone()).await.unwrap();
     engine.add_profile(&format!("vless://{uuid}@127.0.0.1:{ws_port}?encryption=none&security=none&type=ws&path=%2Fws#Svc WS"), None).await.unwrap();
 

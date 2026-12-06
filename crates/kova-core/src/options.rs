@@ -92,7 +92,7 @@ impl Preset {
 
     pub fn rules(self) -> Vec<Rule> {
         use RuleKind::*;
-        let r = |k, v: &str, t: &str| Rule { kind: k, value: v.into(), target: t.into() };
+        let r = |k, v: &str, t: &str| Rule { kind: k, value: v.into(), target: t.into(), disabled: false };
         match self {
             Preset::BlockAds => vec![r(Geosite, "category-ads-all", "REJECT")],
             Preset::DirectRu => vec![
@@ -180,6 +180,10 @@ pub struct Rule {
     #[serde(default)]
     pub value: String,
     pub target: String,
+    /// Switched off: kept in the settings, but left out of every config. Settings written
+    /// before this field existed load with the rule on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 /// Targets every config understands, whatever its groups.
@@ -632,13 +636,30 @@ impl RuntimeOptions {
         self.owned_rules().into_iter().map(|(_, r)| r).collect()
     }
 
+    /// The user's own rules that go into a config, each with its place in `custom_rules`.
+    /// One switched off is left out, as is one saved before Kova checked them, which Mihomo
+    /// can't read, rather than keeping every connection from starting.
+    fn used_custom_rules(&self) -> impl Iterator<Item = (usize, Rule)> + '_ {
+        let plain = self.custom_rules.iter().enumerate().filter(|(_, r)| !r.disabled).map(|(i, r)| (i, r.with_plain_length()));
+        plain.filter(|(_, r)| r.problem().is_none() && self.can_use(r))
+    }
+
+    /// Where each of the user's own rules, in the order of `custom_rules`, stands among
+    /// [`RuntimeOptions::rules`], which is also its place in the config after the programs
+    /// kept direct; `None` for one this run leaves out.
+    pub fn custom_rule_places(&self) -> Vec<Option<usize>> {
+        let mut places = vec![None; self.custom_rules.len()];
+        for (place, (i, _)) in self.used_custom_rules().enumerate() {
+            places[i] = Some(place);
+        }
+        places
+    }
+
     /// [`RuntimeOptions::rules`], each with whose it is.
     pub(crate) fn owned_rules(&self) -> Vec<(Owner, Rule)> {
-        // A rule saved before Kova checked them, which Mihomo can't read, is left out
-        // rather than keeping every connection from starting.
-        let mut out: Vec<(Owner, Rule)> = self.custom_rules.iter().map(Rule::with_plain_length).filter(|r| r.problem().is_none()).map(|r| (Owner::User, r)).collect();
+        let mut out: Vec<(Owner, Rule)> = self.used_custom_rules().map(|(_, r)| (Owner::User, r)).collect();
         if let Some(route) = self.torrent {
-            out.extend(TORRENT_CLIENTS.iter().map(|c| (Owner::Torrent, Rule { kind: RuleKind::ProcessName, value: (*c).into(), target: route.target().into() })));
+            out.extend(TORRENT_CLIENTS.iter().map(|c| (Owner::Torrent, Rule { kind: RuleKind::ProcessName, value: (*c).into(), target: route.target().into(), disabled: false })));
         }
         for p in Preset::ALL.into_iter().filter(|p| self.presets.contains(p)) {
             out.extend(p.rules().into_iter().map(|r| (Owner::Preset { preset: p }, r)));
@@ -652,12 +673,12 @@ impl RuntimeOptions {
     pub fn tail_rules(&self) -> Vec<Rule> {
         let catch_all = if self.presets.contains(&Preset::ProxyBlockedRu) && !self.without_geodata { "DIRECT" } else { PROXY };
         let mut out = vec![
-            Rule { kind: RuleKind::Geosite, value: "private".into(), target: "DIRECT".into() },
-            Rule { kind: RuleKind::IpCidr, value: "10.0.0.0/8".into(), target: "DIRECT".into() },
-            Rule { kind: RuleKind::IpCidr, value: "172.16.0.0/12".into(), target: "DIRECT".into() },
-            Rule { kind: RuleKind::IpCidr, value: "192.168.0.0/16".into(), target: "DIRECT".into() },
-            Rule { kind: RuleKind::IpCidr, value: "127.0.0.0/8".into(), target: "DIRECT".into() },
-            Rule { kind: RuleKind::Match, value: String::new(), target: catch_all.into() },
+            Rule { kind: RuleKind::Geosite, value: "private".into(), target: "DIRECT".into(), disabled: false },
+            Rule { kind: RuleKind::IpCidr, value: "10.0.0.0/8".into(), target: "DIRECT".into(), disabled: false },
+            Rule { kind: RuleKind::IpCidr, value: "172.16.0.0/12".into(), target: "DIRECT".into(), disabled: false },
+            Rule { kind: RuleKind::IpCidr, value: "192.168.0.0/16".into(), target: "DIRECT".into(), disabled: false },
+            Rule { kind: RuleKind::IpCidr, value: "127.0.0.0/8".into(), target: "DIRECT".into(), disabled: false },
+            Rule { kind: RuleKind::Match, value: String::new(), target: catch_all.into(), disabled: false },
         ];
         out.retain(|r| self.can_use(r));
         out
@@ -732,7 +753,7 @@ mod tests {
     /// A rule Mihomo would refuse is caught before it stops every connection.
     #[test]
     fn rules_mihomo_cant_read_are_caught() {
-        let rule = |kind, value: &str| Rule { kind, value: value.into(), target: PROXY.into() };
+        let rule = |kind, value: &str| Rule { kind, value: value.into(), target: PROXY.into(), disabled: false };
         for bad in [rule(RuleKind::DomainSuffix, "a.com,DIRECT"), rule(RuleKind::Domain, ""), rule(RuleKind::IpCidr, "10.0.0.0"), rule(RuleKind::IpCidr, "10.0.0.0/33"), rule(RuleKind::Domain, "a b.com")] {
             assert!(bad.problem().is_some(), "{bad:?}");
         }
@@ -747,7 +768,7 @@ mod tests {
     /// rule may have one, and one saved earlier goes into the config written plainly.
     #[test]
     fn prefix_lengths_are_written_as_mihomo_reads_them() {
-        let rule = |value: &str| Rule { kind: RuleKind::IpCidr, value: value.into(), target: "DIRECT".into() };
+        let rule = |value: &str| Rule { kind: RuleKind::IpCidr, value: value.into(), target: "DIRECT".into(), disabled: false };
         for bad in ["10.0.0.0/08", "10.0.0.0/00", "10.0.0.0/032", "10.0.0.0/+8", "2001:db8::/032", "2001:db8::/+32"] {
             assert!(rule(bad).problem().is_some(), "{bad}");
         }
@@ -764,7 +785,7 @@ mod tests {
     /// Torrent clients get one rule each, after the user's own rules and before presets.
     #[test]
     fn torrent_choice_makes_one_rule_per_client() {
-        let own = Rule { kind: RuleKind::ProcessName, value: "qbittorrent.exe".into(), target: "DIRECT".into() };
+        let own = Rule { kind: RuleKind::ProcessName, value: "qbittorrent.exe".into(), target: "DIRECT".into(), disabled: false };
         let mut o = RuntimeOptions { custom_rules: vec![own.clone()], ..Default::default() };
         assert!(!o.rules().iter().any(|r| r.value == "deluge.exe"), "no choice, no rules");
         for (route, target) in [(TorrentRoute::Proxy, PROXY), (TorrentRoute::Direct, "DIRECT"), (TorrentRoute::Block, "REJECT")] {
@@ -794,7 +815,7 @@ mod tests {
     #[test]
     fn only_rule_and_group_settings_count_as_routing() {
         let old = RuntimeOptions::default();
-        let rule = Rule { kind: RuleKind::DomainSuffix, value: "example.com".into(), target: PROXY.into() };
+        let rule = Rule { kind: RuleKind::DomainSuffix, value: "example.com".into(), target: PROXY.into(), disabled: false };
         for change in [
             RuntimeOptions { presets: Vec::new(), ..old.clone() },
             RuntimeOptions { custom_rules: vec![rule], ..old.clone() },
@@ -828,7 +849,7 @@ mod tests {
 
     #[test]
     fn rule_categories_are_the_ones_the_data_files_list() {
-        let rule = |kind, value: &str| Rule { kind, value: value.into(), target: "DIRECT".into() };
+        let rule = |kind, value: &str| Rule { kind, value: value.into(), target: "DIRECT".into(), disabled: false };
         let o = RuntimeOptions {
             presets: vec![Preset::ProxyBlockedRu],
             custom_rules: vec![rule(RuleKind::Geosite, "Google@ads"), rule(RuleKind::Geoip, "LAN"), rule(RuleKind::Geoip, "US"), rule(RuleKind::Domain, "a.example")],
@@ -843,6 +864,50 @@ mod tests {
             let (s, i) = p.needs();
             assert!(s.iter().all(|c| site.iter().any(|x| x == c)) && i.iter().all(|c| ip.iter().any(|x| x == c)), "{p:?}");
         }
+    }
+
+    /// A rule switched off stays in the settings and in a backup, and is inert: it takes no
+    /// place, needs no routing data and makes no country group. Settings written before the
+    /// switch existed load with every rule on.
+    #[test]
+    fn a_rule_switched_off_is_kept_but_inert() {
+        let old: RuntimeOptions = serde_json::from_str(r#"{"custom_rules": [{"kind": "domain-suffix", "value": "a.example", "target": "DIRECT"}, {"kind": "match", "target": "Proxy"}]}"#).unwrap();
+        assert!(old.custom_rules.iter().all(|r| !r.disabled));
+        assert_eq!(old.custom_rule_places(), [Some(0), Some(1)]);
+
+        let rule = |kind, value: &str, target: &str, disabled| Rule { kind, value: value.into(), target: target.into(), disabled };
+        let mut o = RuntimeOptions {
+            presets: Vec::new(),
+            custom_rules: vec![rule(RuleKind::Geosite, "steam", "country:US", true), rule(RuleKind::Domain, "b.example", "DIRECT", false), rule(RuleKind::Geoip, "DE", "DIRECT", false)],
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&o).unwrap();
+        assert_eq!(json.matches(r#""disabled":true"#).count(), 1, "{json}");
+        assert_eq!(json.matches("disabled").count(), 1, "a rule that is on writes nothing: {json}");
+        assert_eq!(serde_json::from_str::<RuntimeOptions>(&json).unwrap(), o);
+        // The same, the way a backup and the settings file hold it.
+        let saved = serde_json::to_value(&o).unwrap();
+        assert_eq!(saved["custom_rules"][0]["disabled"], true);
+        assert!(saved["custom_rules"][1].get("disabled").is_none());
+
+        let used: Vec<String> = o.rules().into_iter().map(|r| r.value).collect();
+        assert_eq!(used, ["b.example", "DE"]);
+        assert_eq!(o.custom_rule_places(), [None, Some(0), Some(1)]);
+        let (site, ip) = o.rule_categories();
+        assert_eq!((site, ip), (vec!["private".to_string()], vec!["de".to_string()]), "a list that is switched off is not asked for");
+        // Switched on again, the list is needed and the rule comes first.
+        o.custom_rules[0].disabled = false;
+        assert!(o.rule_categories().0.contains(&"steam".to_string()));
+        assert_eq!(o.custom_rule_places(), [Some(0), Some(1), Some(2)]);
+        // The routing a running core is given includes the switch.
+        let mut off = o.clone();
+        off.custom_rules[1].disabled = true;
+        assert_eq!(o.with_routing_of(&off), off);
+        // A rule that can't be used takes no place, and none switched off counts for another.
+        o.custom_rules.insert(1, rule(RuleKind::IpCidr, "nonsense", "DIRECT", false));
+        assert_eq!(o.custom_rule_places(), [Some(0), None, Some(1), Some(2)]);
+        o.without_geodata = true;
+        assert_eq!(o.custom_rule_places(), [None, None, Some(0), None]);
     }
 
     #[test]

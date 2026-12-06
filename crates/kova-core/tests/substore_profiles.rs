@@ -85,7 +85,7 @@ fn assert_groups_intact(input: &str, opts: &RuntimeOptions, label: &str) {
 }
 
 fn option_sets() -> Vec<(&'static str, RuntimeOptions)> {
-    let rule = Rule { kind: RuleKind::Geosite, value: "netflix".into(), target: "country:JP".into() };
+    let rule = Rule { kind: RuleKind::Geosite, value: "netflix".into(), target: "country:JP".into(), disabled: false };
     vec![
         ("defaults", RuntimeOptions::default()),
         ("kova rules + smart", RuntimeOptions { apply_rules_to_clash_profiles: true, custom_rules: vec![rule], smart_routing: true, smart_profile_rules: true, ..Default::default() }),

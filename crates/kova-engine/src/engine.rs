@@ -1025,7 +1025,9 @@ impl Engine {
             // other change.
             let (rules, test_url) = (s.core.custom_rules.clone(), s.core.test_url.clone());
             change(s);
-            if let Some((r, why)) = s.core.custom_rules.iter().filter(|r| !rules.contains(r)).find_map(|r| r.problem().map(|why| (r, why))) {
+            // One switched off is left out of every config, so it can do no harm; it is
+            // checked when it is switched on.
+            if let Some((r, why)) = s.core.custom_rules.iter().filter(|r| !r.disabled && !rules.contains(r)).find_map(|r| r.problem().map(|why| (r, why))) {
                 return Err(Error::Other(format!("The rule \"{}\" can't be used: {why}", r.value.trim())));
             }
             match s.core.test_url_problem().filter(|_| s.core.test_url != test_url) {
@@ -3374,9 +3376,9 @@ impl Engine {
             kova_core::smart::Route::Direct => "DIRECT",
         };
         let rule = match kova_core::smart::parse_ip(&l.domain) {
-            Some(std::net::IpAddr::V4(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/32"), target: target.into() },
-            Some(std::net::IpAddr::V6(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/128"), target: target.into() },
-            None => Rule { kind: RuleKind::DomainSuffix, value: l.domain.clone(), target: target.into() },
+            Some(std::net::IpAddr::V4(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/32"), target: target.into(), disabled: false },
+            Some(std::net::IpAddr::V6(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/128"), target: target.into(), disabled: false },
+            None => Rule { kind: RuleKind::DomainSuffix, value: l.domain.clone(), target: target.into(), disabled: false },
         };
         self.smart.forget(domain);
         self.apply_settings(move |s| {
@@ -3391,7 +3393,7 @@ impl Engine {
         let rules = self.settings().core.custom_rules;
         let shown = |s: kova_core::smart::Suggestion| {
             let own = s.origin == kova_core::smart::Origin::User;
-            let user_rule = rules.iter().find(|r| own && r.log_key() == s.rule).cloned();
+            let user_rule = rules.iter().find(|r| own && !r.disabled && r.log_key() == s.rule).cloned();
             crate::smart::ShownSuggestion { suggestion: s, user_rule }
         };
         self.smart.suggestions().into_iter().map(shown).collect()
@@ -3410,14 +3412,14 @@ impl Engine {
             kova_core::smart::Route::Direct => "DIRECT",
         };
         let rule = match kova_core::smart::parse_ip(&s.domain) {
-            Some(std::net::IpAddr::V4(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/32"), target: target.into() },
-            Some(std::net::IpAddr::V6(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/128"), target: target.into() },
-            None => Rule { kind: RuleKind::DomainSuffix, value: s.domain.clone(), target: target.into() },
+            Some(std::net::IpAddr::V4(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/32"), target: target.into(), disabled: false },
+            Some(std::net::IpAddr::V6(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/128"), target: target.into(), disabled: false },
+            None => Rule { kind: RuleKind::DomainSuffix, value: s.domain.clone(), target: target.into(), disabled: false },
         };
         self.apply_settings(move |settings| {
             let rules = &mut settings.core.custom_rules;
             rules.retain(|r| !(r.kind == rule.kind && r.value == rule.value));
-            let at = rules.iter().position(|r| r.log_key() == s.rule).unwrap_or(0);
+            let at = rules.iter().position(|r| !r.disabled && r.log_key() == s.rule).unwrap_or(0);
             rules.insert(at, rule);
         })
         .await
@@ -4611,7 +4613,7 @@ rules:
         use kova_core::options::{Rule, RuleKind};
         let dir = tempfile::tempdir().unwrap();
         let e = Engine::new(dir.path()).unwrap();
-        let rule = |value: &str| Rule { kind: RuleKind::IpCidr, value: value.into(), target: "DIRECT".into() };
+        let rule = |value: &str| Rule { kind: RuleKind::IpCidr, value: value.into(), target: "DIRECT".into(), disabled: false };
         let mut settings = crate::store::Settings { system_proxy: false, ..Default::default() };
         settings.core.custom_rules = vec![rule("10.0.0.0/08"), rule("2001:db8::/+32")];
         let b = crate::backup::Backup { kova: "0.0.0".into(), created: 1, settings, profiles: vec![] };
@@ -4622,6 +4624,44 @@ rules:
         let mut s = e.settings();
         s.core.custom_rules.push(rule("192.168.0.0/016"));
         assert!(e.update_settings(s).await.unwrap_err().to_string().contains("can't be used"));
+    }
+
+    /// Rules switched off survive the settings file, a restart and a backup, and a settings
+    /// file written before the switch existed loads with every rule on.
+    #[tokio::test]
+    async fn a_rule_switched_off_stays_off_in_settings_and_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"system_proxy": false, "core": {"custom_rules": [{"kind": "domain", "value": "a.example", "target": "DIRECT"}, {"kind": "process-name", "value": "b.exe", "target": "REJECT"}]}}"#,
+        )
+        .unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let old = e.settings().core.custom_rules;
+        assert_eq!(old.len(), 2);
+        assert!(old.iter().all(|r| !r.disabled), "{old:?}");
+
+        let mut s = e.settings();
+        s.core.custom_rules[1].disabled = true;
+        e.update_settings(s).await.unwrap();
+        let file = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert_eq!(file.matches("\"disabled\": true").count() + file.matches("\"disabled\":true").count(), 1, "{file}");
+        let again = Engine::new(dir.path()).unwrap();
+        let flags: Vec<bool> = again.settings().core.custom_rules.iter().map(|r| r.disabled).collect();
+        assert_eq!(flags, [false, true], "the same folder again, as after a restart of Kova");
+
+        let text = again.export_backup(None).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let to = Engine::new(other.path()).unwrap();
+        to.import_backup(crate::backup::read(&text, None).unwrap(), true).await.unwrap();
+        assert_eq!(to.settings().core.custom_rules, again.settings().core.custom_rules);
+        assert!(to.settings().core.custom_rules[1].disabled);
+        // A backup from an older Kova has no such field.
+        let older = text.replace("\"disabled\": true", "\"x\": 1").replace("\"disabled\":true", "\"x\":1");
+        let third = tempfile::tempdir().unwrap();
+        let from_old = Engine::new(third.path()).unwrap();
+        from_old.import_backup(crate::backup::read(&older, None).unwrap(), true).await.unwrap();
+        assert!(older != text && from_old.settings().core.custom_rules.iter().all(|r| !r.disabled));
     }
 
     #[test]
@@ -5929,14 +5969,35 @@ mod routing_data_tests {
         let before = e.settings();
         let refused = change(&e, |c| c.presets.push(Preset::ProxyBlockedRu)).await.unwrap_err().to_string();
         assert!(refused.starts_with("Nothing was changed.") && refused.contains("geosite:ru-blocked") && refused.contains("runetfreedom"), "{refused}");
-        let refused = change(&e, |c| c.custom_rules.push(Rule { kind: RuleKind::Geosite, value: "no-such-list".into(), target: "REJECT".into() })).await.unwrap_err();
+        let refused = change(&e, |c| c.custom_rules.push(Rule { kind: RuleKind::Geosite, value: "no-such-list".into(), target: "REJECT".into(), disabled: false })).await.unwrap_err();
         assert!(refused.to_string().contains("geosite:no-such-list"), "{refused}");
         assert_eq!(e.settings(), before);
         assert_eq!(Engine::new(dir.path()).unwrap().settings(), before, "nothing was saved");
         // What the data has can be turned on, and other settings change as ever.
         change(&e, |c| c.presets = vec![Preset::DirectRu]).await.unwrap();
-        change(&e, |c| c.custom_rules.push(Rule { kind: RuleKind::Geoip, value: "RU".into(), target: "DIRECT".into() })).await.unwrap();
+        change(&e, |c| c.custom_rules.push(Rule { kind: RuleKind::Geoip, value: "RU".into(), target: "DIRECT".into(), disabled: false })).await.unwrap();
         change(&e, |c| c.mixed_port = 7999).await.unwrap();
+    }
+
+    /// A rule switched off asks nothing of the routing data: one on a list the data lacks
+    /// is kept, and refused only when it is switched on.
+    #[tokio::test]
+    async fn a_rule_switched_off_needs_no_routing_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let off = Rule { kind: RuleKind::Geosite, value: "no-such-list".into(), target: "REJECT".into(), disabled: true };
+        change(&e, |c| c.custom_rules.push(off.clone())).await.unwrap();
+        assert_eq!(e.settings().core.custom_rules, std::slice::from_ref(&off));
+        assert!(e.check_geodata(&e.settings().core).await.is_ok());
+        // Kept across a restart of Kova, still off.
+        assert_eq!(Engine::new(dir.path()).unwrap().settings().core.custom_rules, [off]);
+        let refused = change(&e, |c| c.custom_rules[0].disabled = false).await.unwrap_err();
+        assert!(refused.to_string().contains("geosite:no-such-list"), "{refused}");
+        assert!(e.settings().core.custom_rules[0].disabled, "nothing was changed");
+        // A rule that can't be read is the same: kept while off, refused when switched on.
+        change(&e, |c| c.custom_rules[0] = Rule { kind: RuleKind::IpCidr, value: "nonsense".into(), target: "DIRECT".into(), disabled: true }).await.unwrap();
+        let refused = change(&e, |c| c.custom_rules[0].disabled = false).await.unwrap_err();
+        assert!(refused.to_string().contains("can't be used"), "{refused}");
     }
 
     /// A new source whose download fails stays chosen, and the preset that needs it can't
@@ -6032,7 +6093,7 @@ mod suggestion_tests {
     async fn an_accepted_suggestion_goes_right_above_the_users_rule() {
         let dir = tempfile::tempdir().unwrap();
         let e = Engine::new(dir.path()).unwrap();
-        let rule = |kind, value: &str, target: &str| Rule { kind, value: value.into(), target: target.into() };
+        let rule = |kind, value: &str, target: &str| Rule { kind, value: value.into(), target: target.into(), disabled: false };
         let mut s = e.settings();
         s.system_proxy = false;
         s.core.custom_rules = vec![rule(RuleKind::DomainSuffix, "a.example", PROXY), rule(RuleKind::Geosite, "category-games", "DIRECT")];
@@ -6061,5 +6122,30 @@ mod suggestion_tests {
         e.smart.suggest(Suggestion { domain: "x.example".into(), route: Route::Proxy, reason: "reset".into(), rule: "GeoSite(category-ru)".into(), origin: Origin::Preset, at: 0 });
         e.dismiss_suggestion("x.example");
         assert!(e.smart_suggestions().is_empty());
+    }
+
+    /// A rule switched off took no connection, so no suggestion is about it, and an
+    /// exception goes above the rule that is on.
+    #[tokio::test]
+    async fn a_rule_switched_off_is_not_the_one_a_suggestion_is_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let rule = |value: &str, disabled| Rule { kind: RuleKind::DomainSuffix, value: value.into(), target: "DIRECT".into(), disabled };
+        let mut s = e.settings();
+        s.system_proxy = false;
+        s.core.custom_rules = vec![rule("same.example", true), rule("other.example", false), rule("same.example", false)];
+        e.update_settings(s).await.unwrap();
+        let sg = |domain: &str| Suggestion { domain: domain.into(), route: Route::Proxy, reason: "reset".into(), rule: "DomainSuffix(same.example)".into(), origin: Origin::User, at: 0 };
+        e.smart.suggest(sg("x.same.example"));
+        let shown = e.smart_suggestions();
+        assert_eq!(shown[0].user_rule, Some(rule("same.example", false)));
+        e.accept_suggestion("x.same.example").await.unwrap();
+        let rules = e.settings().core.custom_rules;
+        let order: Vec<(&str, bool)> = rules.iter().map(|r| (r.value.as_str(), r.disabled)).collect();
+        assert_eq!(order, [("same.example", true), ("other.example", false), ("x.same.example", false), ("same.example", false)]);
+        // Only a rule that is on is the one that was meant.
+        e.update_settings({ let mut s = e.settings(); s.core.custom_rules[3].disabled = true; s }).await.unwrap();
+        e.smart.suggest(sg("y.same.example"));
+        assert_eq!(e.smart_suggestions()[0].user_rule, None);
     }
 }

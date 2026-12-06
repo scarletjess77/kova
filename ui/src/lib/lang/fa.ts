@@ -1112,4 +1112,17 @@ export const fa: Dict = {
   'Rule lists and name patterns aren’t searched for program names.': 'فهرست‌های قانون و الگوهای نام برای نام برنامه جست‌وجو نمی‌شوند.',
   'Kova’s proxy port did not take the connection': 'پورت پراکسی Kova اتصال را نپذیرفت',
   'Mihomo’s log could not be read': 'گزارش Mihomo خوانده نشد',
+
+  // Rule matches and the switch of a rule
+  'On': 'روشن',
+  'Matches': 'تعداد تطبیق',
+  'no matches yet': 'هنوز تطبیقی نبوده',
+  'Use rule {n}': 'استفاده از قانون {n}',
+  'Use the rule for {name}': 'استفاده از قانون {name}',
+  'Switched off': 'خاموش شده',
+  '{n} matches': ['{n} تطبیق', '{n} تطبیق', '{n} تطبیق'],
+  'Matches are counted while connected with Mihomo in Rule mode.': 'تطبیق‌ها فقط هنگام اتصال با Mihomo در حالت «قوانین» شمرده می‌شوند.',
+  'Matches are the connections a rule took since you connected or the running configuration last changed, for example by new rules or a subscription update.': 'تطبیق‌ها اتصال‌هایی هستند که با قانون منطبق شده‌اند، از زمان اتصال یا آخرین تغییر پیکربندی در حال اجرا، مثلاً با قوانین تازه یا به‌روزرسانی اشتراک.',
+  'None of your rules is in the running configuration, so nothing is counted.': 'هیچ‌یک از قوانین شما در پیکربندی در حال اجرا نیست، پس چیزی شمرده نمی‌شود.',
+  'A Clash profile gets them only with “Apply to imported Clash profiles” on.': 'پروفایل Clash فقط وقتی آن‌ها را می‌گیرد که «اعمال روی پروفایل‌های Clash واردشده» روشن باشد.',
 };

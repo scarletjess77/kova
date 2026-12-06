@@ -22,7 +22,14 @@ export interface GeoMarker { source: string; verified: boolean; updated_at: numb
 export interface GeoInfo { installed: GeoMarker | null; files: { name: string; size: number; categories: number }[]; missing: string[]; update_failed: boolean }
 export type RuleKind = 'domain' | 'domain-suffix' | 'domain-keyword' | 'geosite' | 'geoip' | 'ip-cidr' | 'process-name' | 'match';
 
-export interface Rule { kind: RuleKind; value: string; target: string }
+/** `disabled`: switched off, kept but left out of every config; absent when on. */
+export interface Rule { kind: RuleKind; value: string; target: string; disabled?: boolean }
+/** How many connections each of the user's rules took, as the running Mihomo counts them;
+ *  `hits` is null for a rule the running config leaves out. */
+export type RuleHits =
+  | { kind: 'not-connected' | 'xray' | 'unused' }
+  | { kind: 'mode'; mode: Mode }
+  | { kind: 'counts'; rules: { rule: Rule; hits: number | null }[] };
 
 export interface RuntimeOptions {
   /** Kova's login on its local ports (user `kova`); on Android also on the proxy port. */
@@ -267,6 +274,7 @@ export const api = {
   defaultCheckSites: () => invoke<CheckSite[]>('default_check_sites'),
   checkSite: (url: string) => invoke<SiteResult>('check_site', { url }),
   routeOf: (input: string) => invoke<RouteAnswer>('route_of', { input }),
+  ruleHits: () => invoke<RuleHits>('rule_hits'),
   serviceStatus: () => invoke<ServiceView>('service_status'),
   serviceInstall: () => invoke<void>('service_install'),
   serviceUninstall: () => invoke<void>('service_uninstall'),

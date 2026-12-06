@@ -15,6 +15,10 @@ use crate::Error;
 use crate::store::{Profile, Settings};
 
 const FORMAT: u32 = 1;
+/// The format of a backup that holds a rule switched off. A Kova from before that switch
+/// would read the rule as on, so it must refuse the file ("from a newer Kova") instead;
+/// every other backup stays in [`FORMAT`] and stays readable by it.
+const FORMAT_SWITCHED_OFF: u32 = 2;
 const ITERATIONS: u32 = 600_000;
 
 /// What a backup holds.
@@ -75,8 +79,9 @@ fn not_a_backup() -> Error {
 
 /// The backup as file text; encrypted when `password` is given and not empty.
 pub fn write(b: &Backup, password: Option<&str>) -> Result<String, Error> {
+    let format = if b.settings.core.custom_rules.iter().any(|r| r.disabled) { FORMAT_SWITCHED_OFF } else { FORMAT };
     let file = match password.filter(|p| !p.is_empty()) {
-        None => File { kova_backup: FORMAT, backup: Some(b.clone()), encrypted: None },
+        None => File { kova_backup: format, backup: Some(b.clone()), encrypted: None },
         Some(password) => {
             let rng = SystemRandom::new();
             let (mut salt, mut nonce) = ([0u8; 16], [0u8; 12]);
@@ -86,7 +91,7 @@ pub fn write(b: &Backup, password: Option<&str>) -> Result<String, Error> {
                 .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::empty(), &mut data)
                 .map_err(|_| Error::Other("could not encrypt the backup".into()))?;
             let sealed = Sealed { kdf: "pbkdf2-sha256".into(), iterations: ITERATIONS, salt: B64.encode(salt), nonce: B64.encode(nonce), data: B64.encode(data) };
-            File { kova_backup: FORMAT, backup: None, encrypted: Some(sealed) }
+            File { kova_backup: format, backup: None, encrypted: Some(sealed) }
         }
     };
     serde_json::to_string_pretty(&file).map_err(json_error)
@@ -94,7 +99,7 @@ pub fn write(b: &Backup, password: Option<&str>) -> Result<String, Error> {
 
 fn parse(text: &str) -> Result<File, Error> {
     let file: File = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| not_a_backup())?;
-    if file.kova_backup == 0 || file.kova_backup > FORMAT {
+    if file.kova_backup == 0 || file.kova_backup > FORMAT_SWITCHED_OFF {
         return Err(Error::Other("This backup is from a newer Kova. Update Kova first".into()));
     }
     Ok(file)
@@ -167,6 +172,29 @@ mod tests {
         assert!(read(&text, None).unwrap_err().to_string().contains("needs its password"));
         assert!(read(&text, Some("wrong")).unwrap_err().to_string().contains("password is wrong"));
         assert_eq!(read(&text, Some("correct horse")).unwrap().profiles.len(), 1);
+    }
+
+    /// An older Kova reads a rule switched off as on, so a backup that holds one is of a
+    /// format it refuses; any other backup stays in the format it reads.
+    #[test]
+    fn a_backup_with_a_rule_switched_off_is_of_a_newer_format() {
+        use kova_core::options::{Rule, RuleKind};
+        let rule = |disabled| Rule { kind: RuleKind::Domain, value: "a.example".into(), target: "DIRECT".into(), disabled };
+        let format = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["kova_backup"].as_u64().unwrap();
+        let mut b = sample();
+        b.settings.core.custom_rules = vec![rule(false)];
+        for password in [None, Some("pw")] {
+            assert_eq!(format(&write(&b, password).unwrap()), u64::from(FORMAT), "{password:?}");
+        }
+        b.settings.core.custom_rules.push(rule(true));
+        for password in [None, Some("pw")] {
+            let text = write(&b, password).unwrap();
+            assert_eq!(format(&text), u64::from(FORMAT_SWITCHED_OFF), "{password:?}");
+            assert_eq!(read(&text, password).unwrap().settings.core.custom_rules, b.settings.core.custom_rules);
+            // What Kova 0.5 does with it: it knows format 1 only.
+            assert!(FORMAT < format(&text) as u32);
+        }
+        assert!(read(r#"{"kova_backup": 3}"#, None).unwrap_err().to_string().contains("newer Kova"));
     }
 
     #[test]

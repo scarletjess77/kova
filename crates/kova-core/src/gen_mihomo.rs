@@ -277,7 +277,7 @@ pub fn smart_scope(opts: &RuntimeOptions, profile_rules: bool) -> crate::smart::
     }
     internal.extend(PROVIDERS.iter().map(|p| rule_key("RuleSet", p)));
     crate::smart::Scope {
-        user_rules: opts.custom_rules.iter().map(Rule::log_key).collect(),
+        user_rules: opts.custom_rules.iter().filter(|r| !r.disabled).map(Rule::log_key).collect(),
         preset_rules: Preset::ALL.iter().filter(|p| opts.presets.contains(p)).flat_map(|p| p.rules()).map(|r| r.log_key()).collect(),
         internal_rules: internal,
         profile_rules,
@@ -309,6 +309,16 @@ pub fn rule_owners(opts: &RuntimeOptions, clash: Option<&Imported>) -> Owners {
         }
     }
     owners
+}
+
+/// Where each of the user's own rules, in the order of `custom_rules`, stands in the
+/// config made with `opts` (see [`rule_owners`] for `clash`); `None` for one the config
+/// leaves out: switched off, unreadable, needing routing data it has none of, or not
+/// applied to the imported profile.
+pub fn custom_rule_places(opts: &RuntimeOptions, clash: Option<&Imported>) -> Vec<Option<usize>> {
+    let applies = clash.is_none() || opts.apply_rules_to_clash_profiles;
+    let first = opts.bypass_processes.len();
+    opts.custom_rule_places().into_iter().map(|place| place.filter(|_| applies).map(|place| first + place)).collect()
 }
 
 /// Address of the local Xray bridge for each bridged node.
@@ -1556,7 +1566,7 @@ rules:
         let o = opts();
         let old = make(&o);
         let mut rules = o.clone();
-        rules.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "example.com".into(), target: "REJECT".into() }];
+        rules.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "example.com".into(), target: "REJECT".into(), disabled: false }];
         rules.mode = Mode::Global;
         assert!(only_routing_differs(&old, &make(&rules), false));
         // A preset also changes which resolver answers for its names.
@@ -1793,8 +1803,8 @@ rules:
     fn rules_can_send_sites_through_a_country() {
         let o = RuntimeOptions {
             custom_rules: vec![
-                Rule { kind: RuleKind::Geosite, value: "category-ai-!cn".into(), target: "country:US".into() },
-                Rule { kind: RuleKind::DomainSuffix, value: "netflix.com".into(), target: "country:JP".into() },
+                Rule { kind: RuleKind::Geosite, value: "category-ai-!cn".into(), target: "country:US".into(), disabled: false },
+                Rule { kind: RuleKind::DomainSuffix, value: "netflix.com".into(), target: "country:JP".into(), disabled: false },
             ],
             ..Default::default()
         };
@@ -1935,7 +1945,7 @@ proxy-groups:\n  - {name: Sel, type: select, proxies: [A, B, C]}\nrules:\n  - DO
             doc["proxy-groups"].as_array().unwrap().iter().filter(|g| g["type"] == "url-test").map(|g| g["tolerance"].as_u64().unwrap()).collect()
         };
         let mut o = opts();
-        o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "example.com".into(), target: "country:US".into() }];
+        o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "example.com".into(), target: "country:US".into(), disabled: false }];
         assert_eq!(tolerances(&o), [50, 50], "Auto and the US group");
         o.auto_tolerance = 200;
         assert_eq!(tolerances(&o), [200, 200]);
@@ -1985,7 +1995,7 @@ dns:\n  enable: true\n  nameserver-policy:\n    'geosite:cn': [223.5.5.5]\n    '
 rules:\n  - GEOSITE,category-games,DIRECT\n  - AND,((GEOIP,RU),(NETWORK,UDP)),DIRECT\n  - DOMAIN,mine.example,DIRECT\n  - MATCH,Sel\n";
         let mut o = opts();
         o.presets = vec![Preset::ProxyBlockedRu, Preset::DirectRu, Preset::BlockAds];
-        o.custom_rules = vec![Rule { kind: RuleKind::Geosite, value: "steam".into(), target: "DIRECT".into() }];
+        o.custom_rules = vec![Rule { kind: RuleKind::Geosite, value: "steam".into(), target: "DIRECT".into(), disabled: false }];
         o.apply_rules_to_clash_profiles = true;
         o.without_geodata = true;
         let text = merge_clash(raw, &o).unwrap();
@@ -2179,7 +2189,7 @@ rules:\n  - DOMAIN-SUFFIX,corp.example,Work\n  - RULE-SET,mine,Sel\n  - GEOSITE,
         let nodes = vec![parse_link("trojan://pw@b.example:443#TR").unwrap()];
         let p = plan(&nodes, CorePreference::Auto);
         let mut o = opts();
-        o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "corp.example".into(), target: "DIRECT".into() }];
+        o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "corp.example".into(), target: "DIRECT".into(), disabled: false }];
         o.presets = vec![Preset::DirectRu];
         let text = |o: &RuntimeOptions| -> Vec<String> {
             let doc: Value = serde_yaml_ng::from_str(&from_nodes(&nodes, &p, &Bridges::new(), o)).unwrap();
@@ -2237,7 +2247,7 @@ rules:\n  - DOMAIN-SUFFIX,corp.example,Work\n  - RULE-SET,mine,Sel\n  - GEOSITE,
         let mut o = opts();
         o.bypass_processes = vec!["xray.exe".into()];
         // The same rule as the profile below has, and one too broken to be used.
-        o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "corp.example".into(), target: "DIRECT".into() }, Rule { kind: RuleKind::IpCidr, value: "broken".into(), target: "DIRECT".into() }];
+        o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "corp.example".into(), target: "DIRECT".into(), disabled: false }, Rule { kind: RuleKind::IpCidr, value: "broken".into(), target: "DIRECT".into(), disabled: false }];
         o.torrent = Some(TorrentRoute::Block);
         o.presets = vec![Preset::BlockAds, Preset::ProxyBlockedRu];
         o.smart = Some(SmartRuntime { lists_url: "http://127.0.0.1:5000/t/".into(), direct_port: 5001, proxy_port: 5002, password: "pw".into(), scope: Default::default() });
@@ -2276,6 +2286,67 @@ rules:\n  - DOMAIN-SUFFIX,corp.example,Work\n  - RULE-SET,mine,Sel\n  - GEOSITE,
         let raw = OWN_RULES.replace("  - MATCH,Sel", "  - GEOSITE,private,DIRECT\n  - MATCH,DIRECT");
         let list = merged(&o, &raw);
         assert_eq!(runs(&list), [(Builtin, 1), (Profile, 5)], "{list:?}");
+    }
+
+    /// A rule switched off is in no config, nothing is made for it, and the others are
+    /// found in the config where `custom_rule_places` says (what the hit counts rely on).
+    #[test]
+    fn a_rule_switched_off_is_left_out_and_the_places_of_the_others_hold() {
+        let rule = |kind, value: &str, target: &str, disabled| Rule { kind, value: value.into(), target: target.into(), disabled };
+        let mut o = opts();
+        o.bypass_processes = vec!["xray.exe".into(), "kova.exe".into()];
+        o.presets = vec![Preset::BlockAds];
+        o.torrent = Some(TorrentRoute::Block);
+        o.smart_routing = true;
+        o.custom_rules = vec![
+            rule(RuleKind::DomainSuffix, "a.example", "DIRECT", false),
+            rule(RuleKind::DomainSuffix, "off.example", "country:US", true),
+            rule(RuleKind::IpCidr, "broken", "DIRECT", false),
+            rule(RuleKind::Geosite, "off-list", "REJECT", true),
+            rule(RuleKind::Domain, "b.example", "REJECT", false),
+        ];
+        let lines = |text: &str| -> Vec<String> {
+            let doc: Value = serde_yaml_ng::from_str(text).unwrap();
+            doc["rules"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect()
+        };
+        let nodes = vec![parse_link("trojan://pw@b.example:443#US%201").unwrap()];
+        let p = plan(&nodes, CorePreference::Auto);
+        let from_servers = |o: &RuntimeOptions| from_nodes(&nodes, &p, &Bridges::new(), o);
+        let text = from_servers(&o);
+        let rules = lines(&text);
+        // After the two programs kept direct, and the unreadable rule takes no place.
+        assert_eq!(custom_rule_places(&o, None), [Some(2), None, None, None, Some(3)]);
+        assert_eq!(rules[2], "DOMAIN-SUFFIX,a.example,DIRECT");
+        assert_eq!(rules[3], "DOMAIN,b.example,REJECT");
+        assert_eq!(rule_owners(&o, None).head[2..4], [Owner::User; 2]);
+        assert!(!text.contains("off.example") && !text.contains("off-list") && !text.contains("US · fastest"), "{text}");
+        let scope = smart_scope(&o, false);
+        assert!(scope.user_rules.contains("DomainSuffix(a.example)") && !scope.user_rules.contains("DomainSuffix(off.example)"));
+
+        // Switched on, the same rule takes its place, and the country its group.
+        o.custom_rules[1].disabled = false;
+        let text = from_servers(&o);
+        assert_eq!(custom_rule_places(&o, None), [Some(2), Some(3), None, None, Some(4)]);
+        assert_eq!(lines(&text)[3], "DOMAIN-SUFFIX,off.example,US · fastest");
+        assert!(text.contains("US · fastest") && smart_scope(&o, false).user_rules.contains("DomainSuffix(off.example)"));
+
+        // In a Clash profile: where the user's rules apply, and not where they don't.
+        o.custom_rules[1].disabled = true;
+        let imported = Imported::read(OWN_RULES);
+        let rules = merged_rules(OWN_RULES, &o);
+        let places = custom_rule_places(&o, Some(&imported));
+        assert_eq!(places, [Some(2), None, None, None, Some(3)]);
+        assert_eq!((rules[2].as_str(), rules[3].as_str()), ("DOMAIN-SUFFIX,a.example,DIRECT", "DOMAIN,b.example,REJECT"));
+        assert!(!rules.iter().any(|r| r.contains("off.example") || r.contains("off-list")), "{rules:?}");
+        o.apply_rules_to_clash_profiles = false;
+        assert_eq!(custom_rule_places(&o, Some(&imported)), [None; 5]);
+        assert_eq!(custom_rule_places(&o, None), [Some(2), None, None, None, Some(3)], "a profile of servers always has them");
+
+        // Without the routing data a rule on a list has no place either.
+        o.custom_rules[3].disabled = false;
+        assert_eq!(custom_rule_places(&o, None)[3], Some(3));
+        o.without_geodata = true;
+        assert_eq!(custom_rule_places(&o, None), [Some(2), None, None, None, Some(3)]);
     }
 
     #[test]
@@ -2432,7 +2503,7 @@ rules:
     fn own_rules_are_named_as_mihomo_logs_them() {
         let mut o = opts();
         o.presets = vec![Preset::DirectRu];
-        o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "example.org".into(), target: PROXY.into() }];
+        o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "example.org".into(), target: PROXY.into(), disabled: false }];
         o.bypass_processes = vec!["xray.exe".into()];
         let s = smart_scope(&o, false);
         for k in ["GeoSite(category-ru)", "GeoIP(ru)"] {
@@ -2463,7 +2534,7 @@ rules:
             (ProcessName, " My App.EXE ", "ProcessName(My App.EXE)"),
             (Match, "ignored", "Match"),
         ];
-        o.custom_rules = written.iter().map(|(kind, value, _)| Rule { kind: *kind, value: (*value).into(), target: PROXY.into() }).collect();
+        o.custom_rules = written.iter().map(|(kind, value, _)| Rule { kind: *kind, value: (*value).into(), target: PROXY.into(), disabled: false }).collect();
         o.torrent = Some(TorrentRoute::Direct);
         let s = smart_scope(&o, false);
         for (_, value, k) in written {
@@ -3142,9 +3213,9 @@ proxy-groups:
         let mut o = opts();
         o.presets.clear();
         o.custom_rules = vec![
-            Rule { kind: RuleKind::DomainSuffix, value: "netflix.com".into(), target: "Streaming".into() },
-            Rule { kind: RuleKind::DomainSuffix, value: "a.example".into(), target: "TR".into() },
-            Rule { kind: RuleKind::DomainSuffix, value: "b.example".into(), target: "REJECT".into() },
+            Rule { kind: RuleKind::DomainSuffix, value: "netflix.com".into(), target: "Streaming".into(), disabled: false },
+            Rule { kind: RuleKind::DomainSuffix, value: "a.example".into(), target: "TR".into(), disabled: false },
+            Rule { kind: RuleKind::DomainSuffix, value: "b.example".into(), target: "REJECT".into(), disabled: false },
         ];
         let doc: Value = serde_yaml_ng::from_str(&from_nodes(&nodes, &p, &Bridges::new(), &o)).unwrap();
         let rules: Vec<&str> = doc["rules"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
@@ -3167,7 +3238,7 @@ rules:
     fn clash_merge_overrides_ports_and_prepends_rules() {
         let raw = "port: 7891\nsocks-port: 7892\nmixed-port: 1\nexternal-controller: 0.0.0.0:9090\nsecret: theirs\nproxies:\n  - {name: A, type: trojan, server: a, port: 443, password: x}\nproxy-groups:\n  - {name: Select, type: select, proxies: [A]}\nrules:\n  - DOMAIN-SUFFIX,example.com,Select\n  - MATCH,Select\n";
         let mut o = opts();
-        o.custom_rules.push(Rule { kind: RuleKind::DomainSuffix, value: "example.org".into(), target: PROXY.into() });
+        o.custom_rules.push(Rule { kind: RuleKind::DomainSuffix, value: "example.org".into(), target: PROXY.into(), disabled: false });
         let y = merge_clash(raw, &o).unwrap();
         let doc: Value = serde_yaml_ng::from_str(&y).unwrap();
         assert!(doc.get("port").is_none());

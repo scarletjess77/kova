@@ -398,8 +398,8 @@ pub fn full(nodes: &[Node], selection: &Selection, opts: &RuntimeOptions) -> Str
     let mut rules: Vec<Value> = Vec::new();
     let all: Vec<Rule> = match opts.mode {
         Mode::Rule => opts.rules().into_iter().chain(opts.tail_rules()).collect(),
-        Mode::Global => vec![Rule { kind: RuleKind::Match, value: String::new(), target: PROXY.into() }],
-        Mode::Direct => vec![Rule { kind: RuleKind::Match, value: String::new(), target: "DIRECT".into() }],
+        Mode::Global => vec![Rule { kind: RuleKind::Match, value: String::new(), target: PROXY.into(), disabled: false }],
+        Mode::Direct => vec![Rule { kind: RuleKind::Match, value: String::new(), target: "DIRECT".into(), disabled: false }],
     };
     for r in all {
         let mut x = match r.kind {
@@ -497,6 +497,23 @@ mod tests {
         let proxied = process_rules(Some(Proxy));
         assert_eq!(proxied.len(), total);
         assert!(proxied.iter().all(|r| r.get("balancerTag").is_some() || r["outboundTag"] != "direct"));
+    }
+
+    /// A rule switched off is not among Xray's routing rules either.
+    #[test]
+    fn a_rule_switched_off_is_not_routed_by_xray() {
+        use crate::options::Rule;
+        let n = crate::links::parse_link("trojan://pw@203.0.113.1:443#A").unwrap();
+        let rule = |value: &str, disabled| Rule { kind: RuleKind::DomainSuffix, value: value.into(), target: "REJECT".into(), disabled };
+        let mut o = RuntimeOptions { custom_rules: vec![rule("on.example", false), rule("off.example", true)], ..Default::default() };
+        let domains = |o: &RuntimeOptions| -> Vec<String> {
+            let doc: Value = serde_json::from_str(&full(std::slice::from_ref(&n), &Selection::Auto, o)).unwrap();
+            doc["routing"]["rules"].as_array().unwrap().iter().filter_map(|r| r["domain"][0].as_str()).map(String::from).collect()
+        };
+        let routed = domains(&o);
+        assert!(routed.contains(&"domain:on.example".to_string()) && !routed.contains(&"domain:off.example".to_string()), "{routed:?}");
+        o.custom_rules[1].disabled = false;
+        assert!(domains(&o).contains(&"domain:off.example".to_string()));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { friendly } from './errors';
 import { enableTvNavigation } from './tvnav';
-import { api, COMBINED, errText, type CoreStatus, type EngineEvent, type NodeView, type Profile, type ProxySnapshot, type Settings, type Status, type UpdateInfo, type DeviceInfo } from './api';
+import { api, COMBINED, errText, type CoreStatus, type EngineEvent, type NodeView, type Profile, type ProxySnapshot, type RuleHits, type Settings, type Status, type UpdateInfo, type DeviceInfo } from './api';
 import { i18n, isRtl, resolveLang, t, tn } from './i18n.svelte';
 import { resolveTheme } from './themes';
 import { preset, resolve, type Form, type Layout, type Preset } from './layout';
@@ -505,6 +505,23 @@ class AppState {
     const s = this.settings;
     if (!s || !this.rulesDraft) return s;
     return { ...s, core: { ...s.core, ...this.rulesDraft } };
+  }
+
+  /** How often each of the user's rules took a connection, read by the Rules page while it
+   *  is open and connected; null when it isn't known. */
+  ruleHits = $state.raw<RuleHits | null>(null);
+
+  /** The count of rule `i` of the list the Rules tab shows: a number, null when the running
+   *  core has none for it (it is switched off there, or the core doesn't count), or
+   *  undefined when counts are not shown, or the running rule at that place is another one
+   *  (an edit that waits for Apply). */
+  hitsAt(i: number): number | null | undefined {
+    const hits = this.ruleHits;
+    const rule = this.ruleSettings?.core.custom_rules[i];
+    if (hits?.kind !== 'counts' || !rule) return undefined;
+    const running = hits.rules[i];
+    if (!running || running.rule.kind !== rule.kind || running.rule.value !== rule.value || running.rule.target !== rule.target) return undefined;
+    return running.hits;
   }
 
   /** Change settings from the Rules tab without saving: the change shows at once and

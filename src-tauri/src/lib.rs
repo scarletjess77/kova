@@ -523,6 +523,12 @@ async fn route_of(engine: Eng<'_>, input: String) -> R<kova_engine::RouteAnswer>
     engine.route_of(&input).await
 }
 
+/// How many connections each of the user's own rules took, for the Rules page.
+#[tauri::command]
+async fn rule_hits(engine: Eng<'_>) -> R<kova_engine::RuleHits> {
+    engine.rule_hits().await
+}
+
 /// Off the main thread: the first look at the Russian lists reads ~90 MB.
 #[tauri::command]
 async fn geodata_info(engine: Eng<'_>) -> R<kova_engine::geodata::GeoInfo> {
@@ -1329,6 +1335,7 @@ pub fn run() {
             program_icons,
             check_site,
             route_of,
+            rule_hits,
             service_install,
             service_uninstall,
             window_action,

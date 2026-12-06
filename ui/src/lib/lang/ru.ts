@@ -1162,4 +1162,17 @@ export const ru: Dict = {
   'Rule lists and name patterns aren’t searched for program names.': 'При поиске программы списки правил и шаблоны имён не просматриваются.',
   'Kova’s proxy port did not take the connection': 'Порт прокси Kova не принял соединение',
   'Mihomo’s log could not be read': 'Не удалось прочитать журнал Mihomo',
+
+  // Rule matches and the switch of a rule
+  'On': 'Вкл.',
+  'Matches': 'Совпадения',
+  'no matches yet': 'совпадений пока нет',
+  'Use rule {n}': 'Использовать правило {n}',
+  'Use the rule for {name}': 'Использовать правило для {name}',
+  'Switched off': 'Выключено',
+  '{n} matches': ['{n} совпадение', '{n} совпадения', '{n} совпадений'],
+  'Matches are counted while connected with Mihomo in Rule mode.': 'Совпадения считаются при подключении через Mihomo в режиме «По правилам».',
+  'Matches are the connections a rule took since you connected or the running configuration last changed, for example by new rules or a subscription update.': 'Совпадения — это соединения, которые попали под правило с момента подключения или последнего изменения работающей конфигурации, например из-за новых правил или обновления подписки.',
+  'None of your rules is in the running configuration, so nothing is counted.': 'Ни одно из ваших правил не входит в работающую конфигурацию, поэтому ничего не считается.',
+  'A Clash profile gets them only with “Apply to imported Clash profiles” on.': 'Профиль Clash получает их, только если включено «Применять к импортированным профилям Clash».',
 };

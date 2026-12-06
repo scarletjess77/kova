@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { api, type Learned, type Preset, type Rule, type RuleKind, type Suggestion, type TorrentRoute } from '../lib/api';
+  import { api, type Learned, type Preset, type Rule, type RuleHits, type RuleKind, type Suggestion, type TorrentRoute } from '../lib/api';
   import { countryCode, fmtAgo } from '../lib/format';
-  import { t } from '../lib/i18n.svelte';
+  import { i18n, t } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
   import AppRules from '../components/AppRules.svelte';
   import Icon from '../components/Icon.svelte';
@@ -227,7 +227,7 @@
     if (sg.origin === 'user') {
       // The engine says which rule it is; it may have moved or gone in edits not yet applied.
       const own = sg.user_rule;
-      const i = own ? rules.findIndex((r) => r.kind === own.kind && r.value === own.value) : -1;
+      const i = own ? rules.findIndex((r) => !r.disabled && r.kind === own.kind && r.value === own.value) : -1;
       if (i >= 0) return t('your rule #{n} ({kind} {value})', { n: i + 1, kind: KIND_LABEL[rules[i].kind] ?? rules[i].kind, value: rules[i].value });
       return t('one of your rules ({rule})', { rule: sg.rule });
     }
@@ -269,6 +269,70 @@
   }
 
   const remove = (i: number) => app.stageRules((x) => (x.core.custom_rules = x.core.custom_rules.filter((_, k) => k !== i)));
+  // A rule switched off is kept but left out of the config. The flag is only there when set,
+  // so that switching back on leaves nothing to apply.
+  const toggle = (i: number) =>
+    app.stageRules((x) => {
+      x.core.custom_rules = x.core.custom_rules.map((r, k) => {
+        if (k !== i) return r;
+        const { disabled, ...rest } = r;
+        return disabled ? rest : { ...rest, disabled: true };
+      });
+    });
+
+  // How many connections each rule took, asked of the running Mihomo every few seconds while
+  // this page is open and Kova is connected and has rules. The count starts again with a
+  // connection and whenever the config changes. One request at a time: a slow answer is not
+  // asked for again on top. A change since a request went out makes its answer old, and
+  // another request follows it.
+  let hitsBusy = false;
+  let hitsGen = 0;
+  /** Counts are being kept up to date: connected, with rules, on this page. */
+  let hitsOn = false;
+  async function loadHits() {
+    if (hitsBusy) return;
+    hitsBusy = true;
+    const gen = hitsGen;
+    let got: RuleHits | null = null;
+    let failed = false;
+    try {
+      got = await api.ruleHits();
+    } catch {
+      // Refused (the rules changed meanwhile) or too slow: what is shown stays until the
+      // next answer, so that the column doesn't come and go.
+      failed = true;
+    }
+    hitsBusy = false;
+    if (gen === hitsGen) {
+      if (!failed) app.ruleHits = got;
+    }
+    else if (hitsOn) void loadHits();
+  }
+  let hitsSince: number | null | undefined;
+  $effect(() => {
+    // Another connection: the counts shown are the old one's.
+    if (hitsSince !== app.status.since) app.ruleHits = null;
+    hitsSince = app.status.since;
+    const own = app.settings?.core.custom_rules.length ?? 0;
+    hitsGen++;
+    hitsOn = app.status.running && own > 0;
+    if (!hitsOn) {
+      app.ruleHits = null;
+      return;
+    }
+    void loadHits();
+    const timer = setInterval(() => { if (!document.hidden) void loadHits(); }, 5000);
+    return () => {
+      hitsOn = false;
+      clearInterval(timer);
+    };
+  });
+  onDestroy(() => {
+    hitsOn = false;
+    hitsGen++;
+    app.ruleHits = null;
+  });
+  let counted = $derived(app.ruleHits?.kind === 'counts');
   const polClass = (t: string) => (t === 'DIRECT' ? 'direct' : t === 'REJECT' ? 'reject' : 'proxy');
 </script>
 
@@ -347,25 +411,35 @@
     {/if}
     {#if rules.length}
       <div class="twrap list">
-        <table>
-          <thead><tr><th></th><th>#</th><th>{t('Match')}</th><th>{t('Value')}</th><th>{t('Send to')}</th><th></th></tr></thead>
+        <table class="own">
+          <thead><tr><th></th><th>#</th><th>{t('On')}</th><th>{t('Match')}</th><th>{t('Value')}</th><th>{t('Send to')}</th>{#if counted}<th>{t('Matches')}</th>{/if}<th></th></tr></thead>
           <tbody bind:this={tbody}>
             {#each rules as r, i (i)}
-              <tr class:dragging={drag?.from === i} class:moving={drag !== null && drag.from !== i} style:transform={drag ? `translateY(${shift(i)}px)` : null}>
+              {@const n = app.hitsAt(i)}
+              <tr class:dragging={drag?.from === i} class:moving={drag !== null && drag.from !== i} class:off={r.disabled} style:transform={drag ? `translateY(${shift(i)}px)` : null}>
                 <td class="grip-cell">
                   <button class="grip" aria-label={t('Move rule {n}: drag, or use the arrow keys', { n: i + 1 })}
                     onpointerdown={(e) => grab(e, i)} onkeydown={(e) => gripKey(e, i)}><Icon name="grip" /></button>
                 </td>
                 <td class="num muted">{i + 1}</td>
-                <td><span class="rt">{KIND_LABEL[r.kind] ?? r.kind}</span></td>
-                <td class="mono small selectable">{r.value}</td>
-                <td><span class="pol {polClass(r.target)}">{targetLabel(r.target)}</span></td>
+                <td><button class="switch" role="switch" aria-label={t('Use rule {n}', { n: i + 1 })} aria-checked={!r.disabled} onclick={() => toggle(i)}></button></td>
+                <td class="dim"><span class="rt">{KIND_LABEL[r.kind] ?? r.kind}</span></td>
+                <td class="dim mono small selectable">{r.value}</td>
+                <td class="dim"><span class="pol {polClass(r.target)}">{targetLabel(r.target)}</span></td>
+                {#if counted}
+                  <td class="dim hits">
+                    {#if r.disabled || n == null}<span class="muted">–</span>{:else if n === 0}<span class="muted">{t('no matches yet')}</span>{:else}<span class="num">{n.toLocaleString(i18n.lang)}</span>{/if}
+                  </td>
+                {/if}
                 <td class="r"><button class="x" onclick={() => remove(i)} aria-label={t('Delete rule {n}', { n: i + 1 })}><Icon name="x" /></button></td>
               </tr>
             {/each}
           </tbody>
         </table>
       </div>
+      {#if counted}<p class="hint">{t('Matches are the connections a rule took since you connected or the running configuration last changed, for example by new rules or a subscription update.')}</p>{/if}
+      {#if app.status.running && (app.ruleHits?.kind === 'xray' || app.ruleHits?.kind === 'mode')}<p class="hint">{t('Matches are counted while connected with Mihomo in Rule mode.')}</p>{/if}
+      {#if app.status.running && app.ruleHits?.kind === 'unused' && app.settings?.core.custom_rules.some((r) => !r.disabled)}<p class="hint">{t('None of your rules is in the running configuration, so nothing is counted.')}{#if isClash && !app.settings?.core.apply_rules_to_clash_profiles} {t('A Clash profile gets them only with “Apply to imported Clash profiles” on.')}{/if}</p>{/if}
       {#if rules.length > 1}<p class="hint">{t('Drag')} <Icon name="grip" class="inline-grip" /> {t('to change the order, or focus it and press ↑ or ↓. Rules higher up win.')}</p>{/if}
     {:else}
       <p class="hint">{t('No rules of your own yet. Add one to send a site or app through the proxy, direct, or block it.')}</p>
@@ -513,7 +587,14 @@
   .grip:hover { color: var(--fg); background: var(--sunk); }
   .grip:active { cursor: grabbing; }
   .grip :global(.i) { width: 16px; height: 16px; stroke-width: 2.8; }
+  /* A rule that is switched off is dimmed; its switch and the buttons stay as they are. */
+  tr.off td.dim { opacity: .45; }
+  .hits { white-space: nowrap; }
+  /* Where the table scrolls sideways (a phone) the delete button stays in reach. */
+  table.own th:last-child, table.own td.r { position: sticky; inset-inline-end: 0; background: var(--panel); }
   tr.dragging td { background: var(--accent-soft); }
+  /* The sticky cell has a background of its own: the tint goes over it, as over the rest of the row. */
+  table.own tr.dragging td.r { background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--panel); }
   tr.dragging { box-shadow: 0 6px 20px rgb(0 0 0 / .35); position: relative; z-index: 2; }
   tr.moving { transition: transform .14s ease; }
   tbody:has(tr.dragging) { user-select: none; cursor: grabbing; }

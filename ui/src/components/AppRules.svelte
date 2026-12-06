@@ -72,6 +72,20 @@
     });
   }
 
+  /** Switch the rule for `name` off, or on again; kept either way. The flag is only there when set.
+   *  The row shows the first rule for the program, and every rule for it (the same program in
+   *  another case is another rule) goes to the state the row is switched to. */
+  function toggle(name: string) {
+    const off = !ruleFor(name)?.disabled;
+    app.stageRules((x) => {
+      x.core.custom_rules = x.core.custom_rules.map((r) => {
+        if (!(r.kind === 'process-name' && same(r.value, name))) return r;
+        const { disabled, ...rest } = r;
+        return off ? { ...rest, disabled: true } : rest;
+      });
+    });
+  }
+
   function unroute(name: string) {
     app.stageRules((x) => {
       x.core.custom_rules = x.core.custom_rules.filter((r) => !(r.kind === 'process-name' && same(r.value, name)));
@@ -91,7 +105,12 @@
 
   const describe = (name: string) => {
     const r = ruleFor(name);
-    if (r) return r.target === 'DIRECT' ? t('Goes direct') : r.target === 'REJECT' ? t('Blocked') : t('Goes through the proxy');
+    if (r?.disabled) return t('Switched off');
+    if (r) {
+      const way = r.target === 'DIRECT' ? t('Goes direct') : r.target === 'REJECT' ? t('Blocked') : t('Goes through the proxy');
+      const hits = app.hitsAt((app.ruleSettings?.core.custom_rules ?? []).findIndex((x) => x.kind === 'process-name' && same(x.value, name)));
+      return hits == null ? way : `${way} · ${hits ? tn(hits, '{n} match', '{n} matches') : t('no matches yet')}`;
+    }
     const n = [...(busy?.entries() ?? [])].find(([b]) => same(b, name))?.[1] ?? 0;
     return n ? tn(n, '{n} connection now', '{n} connections now') : t('No rule yet');
   };
@@ -99,12 +118,13 @@
 
 {#snippet row(name: string)}
   {@const r = ruleFor(name)}
-  <div class="row">
+  <div class="row" class:off={r?.disabled}>
     <span class="ico" aria-hidden="true">{#if iconOf(name)}<img src={iconOf(name)} alt="" width="28" height="28" decoding="async" draggable="false" />{/if}</span>
     <span class="nm"><span class="t mono">{name}</span><span class="d">{describe(name)}</span></span>
-    <button class="btn small-btn" aria-pressed={r?.target === 'Proxy'} onclick={() => route(name, 'Proxy')}>{t('Proxy')}</button>
-    <button class="btn small-btn" aria-pressed={r?.target === 'DIRECT'} onclick={() => route(name, 'DIRECT')}>{t('Direct')}</button>
-    <button class="btn small-btn" aria-pressed={r?.target === 'REJECT'} onclick={() => route(name, 'REJECT')}>{t('Block')}</button>
+    <button class="btn small-btn" aria-pressed={!r?.disabled && r?.target === 'Proxy'} onclick={() => route(name, 'Proxy')}>{t('Proxy')}</button>
+    <button class="btn small-btn" aria-pressed={!r?.disabled && r?.target === 'DIRECT'} onclick={() => route(name, 'DIRECT')}>{t('Direct')}</button>
+    <button class="btn small-btn" aria-pressed={!r?.disabled && r?.target === 'REJECT'} onclick={() => route(name, 'REJECT')}>{t('Block')}</button>
+    {#if r}<button class="switch" role="switch" aria-checked={!r.disabled} aria-label={t('Use the rule for {name}', { name })} onclick={() => toggle(name)}></button>{/if}
     {#if r}<button class="btn ghost icon-btn" onclick={() => unroute(name)} aria-label={t('Remove the rule for {name}', { name })} title={t('Remove the rule for {name}', { name })}><Icon name="x" /></button>{/if}
   </div>
 {/snippet}
@@ -146,11 +166,13 @@
   .tools .input { flex: 1; min-width: 0; }
   .list { display: flex; flex-direction: column; max-height: 50vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
   .sec { position: sticky; top: 0; z-index: 1; padding: 6px 12px; font-size: 12px; font-weight: 500; color: var(--muted); background: var(--sunk); border-bottom: 1px solid var(--line); }
-  .row { display: flex; align-items: center; gap: 8px; padding: 8px 12px; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 12px; }
+  /* A rule that is switched off is dimmed; its switch and buttons stay as they are. */
+  .row.off .ico, .row.off .nm { opacity: .45; }
   .row + .row { border-top: 1px solid var(--line); }
   .ico { flex: none; width: 28px; height: 28px; border-radius: 6px; background: var(--sunk); overflow: hidden; }
   .ico img { display: block; width: 28px; height: 28px; object-fit: contain; }
-  .nm { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+  .nm { display: flex; flex-direction: column; flex: 1 1 120px; min-width: 0; }
   .nm .t { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .nm .d { font-size: 12px; color: var(--muted); }
   .small-btn { height: 28px; font-size: 12px; }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use kova_core::CoreKind;
 use kova_core::lookup::Owner;
 use kova_core::options::{Mode, PROXY, Preset, Rule, RuleKind, TorrentRoute};
-use kova_engine::{Engine, RouteAnswer, Way, cores};
+use kova_engine::{Engine, RouteAnswer, RuleHits, Way, cores};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn cache_dir() -> PathBuf {
@@ -223,7 +223,7 @@ async fn connects_through_ws_and_bridged_xhttp() {
     s.core.mixed_port = free_port();
     s.core.controller_port = free_port();
     s.core.presets.clear();
-    s.core.custom_rules = vec![Rule { kind: RuleKind::Domain, value: "localhost".into(), target: PROXY.into() }];
+    s.core.custom_rules = vec![Rule { kind: RuleKind::Domain, value: "localhost".into(), target: PROXY.into(), disabled: false }];
     engine.update_settings(s.clone()).await.unwrap();
 
     let links = format!(
@@ -560,7 +560,7 @@ async fn smart_routing_knows_its_rules_as_real_mihomo_names_them() {
     s.core.smart_routing = true;
     s.core.presets = vec![Preset::DirectRu, Preset::BlockAds, Preset::DirectCn, Preset::DirectIr];
     s.core.torrent = Some(TorrentRoute::Direct);
-    let rule = |kind, value: &str| Rule { kind, value: value.into(), target: "DIRECT".into() };
+    let rule = |kind, value: &str| Rule { kind, value: value.into(), target: "DIRECT".into(), disabled: false };
     s.core.custom_rules = vec![
         rule(RuleKind::Domain, "Upper.Example.ORG"),
         rule(RuleKind::Domain, "\u{130}stanbul.example"),
@@ -1177,7 +1177,7 @@ async fn xray_shares_with_the_network_only_with_the_login() {
     s.core.presets.clear();
     // By address, not by name: no DNS, so a Kova running in TUN mode on this machine
     // (fake-IP answers) can't get in the way.
-    s.core.custom_rules = vec![Rule { kind: RuleKind::IpCidr, value: "127.0.0.1/32".into(), target: PROXY.into() }];
+    s.core.custom_rules = vec![Rule { kind: RuleKind::IpCidr, value: "127.0.0.1/32".into(), target: PROXY.into(), disabled: false }];
     engine.update_settings(s.clone()).await.unwrap();
     let password = engine.settings().core.local_password;
     assert!(!password.is_empty());
@@ -1757,7 +1757,7 @@ async fn rules_and_servers_change_without_a_restart() {
 
     // A rule of the user's own that matches none of them: loaded live. What the
     // catch-all routed ends; connections whose rule stays do not.
-    s.core.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "blocked.example".into(), target: "REJECT".into() }];
+    s.core.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "blocked.example".into(), target: "REJECT".into(), disabled: false }];
     engine.update_settings(s.clone()).await.unwrap();
     assert!(applied_live(&mut events), "the rule change was not loaded live: {:?}", engine.status());
     assert!(!alive(&mut direct).await, "a connection the catch-all routed stays");
@@ -1767,7 +1767,7 @@ async fn rules_and_servers_change_without_a_restart() {
 
     // One that takes them: it ends them although their own rule is still there, and it
     // decides new connections.
-    s.core.custom_rules = vec![Rule { kind: RuleKind::IpCidr, value: "127.0.0.1/32".into(), target: "REJECT".into() }];
+    s.core.custom_rules = vec![Rule { kind: RuleKind::IpCidr, value: "127.0.0.1/32".into(), target: "REJECT".into(), disabled: false }];
     engine.update_settings(s.clone()).await.unwrap();
     assert!(applied_live(&mut events), "the rule change was not loaded live: {:?}", engine.status());
     assert!(!alive(&mut ruled).await, "the new rule does not end the connection it takes");
@@ -2575,7 +2575,7 @@ async fn the_route_look_up_answers_as_mihomo_routes() {
     let (echo, received) = counting_echo().await;
     let (socks, dns, web) = (local_socks_server().await, dns_server().await, target_server().await);
     let dead = free_port();
-    let rule = |kind, value: &str, target: &str| Rule { kind, value: value.into(), target: target.into() };
+    let rule = |kind, value: &str, target: &str| Rule { kind, value: value.into(), target: target.into(), disabled: false };
 
     // Never the real system proxy, nor a port that may be somebody's: every port is the
     // test's own. Names are looked up, and groups tested, on this computer only.
@@ -2768,4 +2768,132 @@ async fn the_route_look_up_answers_as_mihomo_routes() {
 
     engine.stop().await.unwrap();
     assert_eq!(engine.route_of("other.kova-far.org").await.unwrap(), RouteAnswer::NotConnected);
+}
+
+/// The user's rules as the running Mihomo counts them, in the order they were saved.
+async fn hits_of(engine: &Engine) -> Vec<Option<u64>> {
+    match engine.rule_hits().await.unwrap() {
+        RuleHits::Counts { rules } => rules.into_iter().map(|r| r.hits).collect(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// [`hits_of`] once it says `want`; Mihomo counts a connection as it takes it.
+async fn hits_become(engine: &Engine, want: &[Option<u64>]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        let now = hits_of(engine).await;
+        if now == want || tokio::time::Instant::now() > deadline {
+            assert_eq!(now, want);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Rule hit counts and the switch of a rule against the real Mihomo: a rule's count rises
+/// with the connections it takes and starts again after a reconnect or a change of rules,
+/// a rule that is switched off is not followed (its traffic falls to the next rule) and
+/// stays off after a reconnect and after the engine is made again from the same folder.
+/// Everything stays on this computer, on ports of the test's own.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs real processes"]
+async fn rule_hits_count_and_a_rule_switched_off_is_not_followed() {
+    let cores_cache = cache_dir();
+    if cores::installed_version(&cores_cache, CoreKind::Mihomo).is_none() || !cores_cache.join("geosite.dat").exists() {
+        ensure_cores().await;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    for entry in std::fs::read_dir(&cores_cache).unwrap() {
+        let e = entry.unwrap();
+        if e.path().is_file() {
+            std::fs::copy(e.path(), engine.paths.cores_dir().join(e.file_name())).unwrap();
+        }
+    }
+    let (echo, socks, dns, web) = (echo_server().await, local_socks_server().await, dns_server().await, target_server().await);
+    let rule = |kind, value: &str, target: &str| Rule { kind, value: value.into(), target: target.into(), disabled: false };
+
+    // Never the real system proxy, nor a port that may be somebody's.
+    let mut s = engine.settings();
+    s.system_proxy = false;
+    s.core.mixed_port = free_port_pair();
+    s.core.test_url = format!("http://127.0.0.1:{web}/");
+    s.core.dns.nameservers = vec![format!("127.0.0.1:{dns}")];
+    s.core.dns.direct_nameservers = vec![format!("127.0.0.1:{dns}")];
+    s.core.dns.override_profile = true;
+    s.core.presets.clear();
+    // `localhost` goes through the server (which is this computer), 127.0.0.1 is blocked,
+    // and the last never takes anything. Without the second, 127.0.0.1 would go direct by
+    // Kova's rule for the local network.
+    s.core.custom_rules = vec![rule(RuleKind::Domain, "localhost", PROXY), rule(RuleKind::IpCidr, "127.0.0.1/32", "REJECT"), rule(RuleKind::DomainSuffix, "kova-never.test", "DIRECT")];
+    engine.update_settings(s.clone()).await.unwrap();
+    assert_eq!(engine.rule_hits().await.unwrap(), RuleHits::NotConnected);
+    engine.add_profile(&format!("socks://127.0.0.1:{socks}#Local\n"), Some("Hits".into())).await.unwrap();
+    let mut events = engine.subscribe();
+    start_or_explain(&engine, &mut events).await;
+    assert_eq!(engine.status().mixed_port, s.core.mixed_port);
+    let port = s.core.mixed_port;
+    applied_live(&mut events);
+
+    // None has taken anything yet.
+    hits_become(&engine, &[Some(0), Some(0), Some(0)]).await;
+    // Each connection counts for the rule that took it, and for no rule after it.
+    for _ in 0..2 {
+        assert!(!alive(&mut tunnel(port, "127.0.0.1", echo).await).await, "the rule does not block");
+    }
+    assert!(alive(&mut tunnel(port, "localhost", echo).await).await, "no way through the server");
+    hits_become(&engine, &[Some(1), Some(2), Some(0)]).await;
+
+    // A reconnect starts the count again.
+    engine.stop().await.unwrap();
+    assert_eq!(engine.rule_hits().await.unwrap(), RuleHits::NotConnected);
+    start_or_explain(&engine, &mut events).await;
+    hits_become(&engine, &[Some(0), Some(0), Some(0)]).await;
+    assert!(!alive(&mut tunnel(port, "127.0.0.1", echo).await).await);
+    hits_become(&engine, &[Some(0), Some(1), Some(0)]).await;
+
+    // Switched off, the rule is loaded out of the running core without a reconnect: its
+    // connections fall to the next rule (here Kova's own, which sends the local network
+    // direct), nothing counts for it, and the others' counts start again.
+    s.core.custom_rules[1].disabled = true;
+    engine.update_settings(s.clone()).await.unwrap();
+    assert!(applied_live(&mut events), "the switch was not loaded live: {:?}", engine.status());
+    hits_become(&engine, &[Some(0), None, Some(0)]).await;
+    assert!(alive(&mut tunnel(port, "127.0.0.1", echo).await).await, "a rule that is off is still followed");
+    assert!(alive(&mut tunnel(port, "localhost", echo).await).await);
+    hits_become(&engine, &[Some(1), None, Some(0)]).await;
+
+    // It stays off after a reconnect...
+    engine.stop().await.unwrap();
+    start_or_explain(&engine, &mut events).await;
+    assert!(alive(&mut tunnel(port, "127.0.0.1", echo).await).await, "a rule that is off came back with a reconnect");
+    hits_become(&engine, &[Some(0), None, Some(0)]).await;
+
+    // ...and after Kova is started again from the same folder.
+    engine.stop().await.unwrap();
+    drop(engine);
+    let engine = Engine::new(root.path()).unwrap();
+    assert!(engine.settings().core.custom_rules[1].disabled);
+    assert_eq!(engine.settings().core.mixed_port, port);
+    let mut events = engine.subscribe();
+    start_or_explain(&engine, &mut events).await;
+    assert!(alive(&mut tunnel(port, "127.0.0.1", echo).await).await, "a rule that is off came back with a restart");
+    hits_become(&engine, &[Some(0), None, Some(0)]).await;
+
+    // Switched on again it blocks, and counts.
+    let mut s = engine.settings();
+    s.core.custom_rules[1].disabled = false;
+    engine.update_settings(s.clone()).await.unwrap();
+    assert!(applied_live(&mut events), "the switch was not loaded live: {:?}", engine.status());
+    assert!(!alive(&mut tunnel(port, "127.0.0.1", echo).await).await);
+    hits_become(&engine, &[Some(0), Some(1), Some(0)]).await;
+
+    // No rules are used in Global mode, and nothing is counted.
+    s.core.mode = Mode::Global;
+    engine.update_settings(s.clone()).await.unwrap();
+    assert_eq!(engine.rule_hits().await.unwrap(), RuleHits::Mode { mode: Mode::Global });
+    s.core.mode = Mode::Rule;
+    engine.update_settings(s.clone()).await.unwrap();
+    engine.stop().await.unwrap();
 }
