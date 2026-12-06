@@ -11,6 +11,7 @@ pub mod gen_shoes;
 pub mod geodata;
 pub mod gen_xray;
 pub mod links;
+pub mod lookup;
 pub mod model;
 pub mod options;
 pub mod singbox;

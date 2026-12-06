@@ -73,6 +73,21 @@ export interface Suggestion {
   user_rule: Rule | null;
 }
 
+/** Whose a rule of the running config is. */
+export type RouteOwner =
+  | { from: 'user' | 'torrent' | 'learned' | 'builtin' | 'profile' }
+  | { from: 'preset'; preset: Preset };
+export type Way = 'direct' | 'reject' | 'proxy';
+/** The answer to "where does this go?"; rules as Mihomo names them, chains from the
+ *  rule's target to the server. */
+export type RouteAnswer =
+  | { kind: 'invalid' | 'not-connected' | 'xray' | 'no-programs' }
+  | { kind: 'mode'; mode: Mode }
+  | { kind: 'timeout'; host: string; port: number; seconds: number }
+  | { kind: 'too-often'; host: string; port: number; minutes: number }
+  | { kind: 'address'; host: string; port: number; ip: boolean; rule: { rule: string; owner: RouteOwner | null; learned: Learned | null } | null; way: Way; chain: string[]; failure: string | null }
+  | { kind: 'program'; name: string; rule: { rule: string; owner: RouteOwner; conditional: boolean; way: Way | null; chain: string[] } | null };
+
 export interface Settings {
   core: RuntimeOptions;
   system_proxy: boolean;
@@ -251,6 +266,7 @@ export const api = {
   geodataInfo: () => invoke<GeoInfo>('geodata_info'),
   defaultCheckSites: () => invoke<CheckSite[]>('default_check_sites'),
   checkSite: (url: string) => invoke<SiteResult>('check_site', { url }),
+  routeOf: (input: string) => invoke<RouteAnswer>('route_of', { input }),
   serviceStatus: () => invoke<ServiceView>('service_status'),
   serviceInstall: () => invoke<void>('service_install'),
   serviceUninstall: () => invoke<void>('service_uninstall'),

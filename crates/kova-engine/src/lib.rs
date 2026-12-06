@@ -24,6 +24,7 @@ mod tls_probe;
 pub mod tun_linux;
 pub mod tun_rights;
 
+pub use engine::lookup::{Naming, RouteAnswer, Taken, Way};
 pub use engine::{Engine, Event, NodeView, Status};
 pub use node_details::NodeDetails;
 

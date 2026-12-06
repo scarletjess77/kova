@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::lookup::Owner;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -627,16 +629,21 @@ impl RuntimeOptions {
     /// Custom rules, then torrent clients, then presets. LAN and the catch-all come from
     /// `tail_rules()`.
     pub fn rules(&self) -> Vec<Rule> {
+        self.owned_rules().into_iter().map(|(_, r)| r).collect()
+    }
+
+    /// [`RuntimeOptions::rules`], each with whose it is.
+    pub(crate) fn owned_rules(&self) -> Vec<(Owner, Rule)> {
         // A rule saved before Kova checked them, which Mihomo can't read, is left out
         // rather than keeping every connection from starting.
-        let mut out: Vec<Rule> = self.custom_rules.iter().map(Rule::with_plain_length).filter(|r| r.problem().is_none()).collect();
+        let mut out: Vec<(Owner, Rule)> = self.custom_rules.iter().map(Rule::with_plain_length).filter(|r| r.problem().is_none()).map(|r| (Owner::User, r)).collect();
         if let Some(route) = self.torrent {
-            out.extend(TORRENT_CLIENTS.iter().map(|c| Rule { kind: RuleKind::ProcessName, value: (*c).into(), target: route.target().into() }));
+            out.extend(TORRENT_CLIENTS.iter().map(|c| (Owner::Torrent, Rule { kind: RuleKind::ProcessName, value: (*c).into(), target: route.target().into() })));
         }
-        for p in Preset::ALL.iter().filter(|p| self.presets.contains(p)) {
-            out.extend(p.rules());
+        for p in Preset::ALL.into_iter().filter(|p| self.presets.contains(p)) {
+            out.extend(p.rules().into_iter().map(|r| (Owner::Preset { preset: p }, r)));
         }
-        out.retain(|r| self.can_use(r));
+        out.retain(|(_, r)| self.can_use(r));
         out
     }
 

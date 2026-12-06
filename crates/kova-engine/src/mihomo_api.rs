@@ -516,8 +516,23 @@ impl Mihomo {
 
     pub async fn close_connection(&self, id: &str) -> Result<(), Error> {
         self.note_interruption();
+        self.close_own(id).await
+    }
+
+    /// Close a connection Kova made itself to ask about a route: nothing else breaks off
+    /// with it, so it is not counted (see `interruptions`).
+    pub(crate) async fn close_own(&self, id: &str) -> Result<(), Error> {
         self.req(&self.http, reqwest::Method::DELETE, &format!("/connections/{}", seg(id))).send().await?;
         Ok(())
+    }
+
+    /// The open connection made from port `source` of this computer: its id and chains
+    /// (like [`Connection::chains`]).
+    pub(crate) async fn connection_from(&self, source: u16) -> Result<Option<(String, Vec<String>)>, Error> {
+        let v = self.json("/connections").await?;
+        let port = source.to_string();
+        let found = v["connections"].as_array().into_iter().flatten().find(|c| c["metadata"]["sourceIP"] == "127.0.0.1" && c["metadata"]["sourcePort"] == port.as_str());
+        Ok(found.and_then(|c| Some((c["id"].as_str()?.to_string(), chains_of(c)))))
     }
 
     pub async fn close_all(&self) -> Result<(), Error> {

@@ -6,6 +6,7 @@
   import { app } from '../lib/state.svelte';
   import AppRules from '../components/AppRules.svelte';
   import Icon from '../components/Icon.svelte';
+  import RouteLookup from '../components/RouteLookup.svelte';
 
   let PRESETS = $derived<{ id: Preset; title: string; desc: string; needs?: 'runetfreedom' }[]>([
     { id: 'proxy-blocked-ru', title: t('Only blocked sites through the proxy'), desc: t('Sites blocked in Russia use the proxy; everything else goes direct. Uses the Russia routing data.'), needs: 'runetfreedom' },
@@ -285,6 +286,7 @@
       </div>
     </div>
   {/if}
+  <RouteLookup presetTitle={(id) => PRESETS.find((p) => p.id === id)?.title ?? id} reason={(code) => REASON[code] ?? code} />
   <section class="presets">
     <div class="card-h"><h2>{t('Routing presets')}</h2></div>
     <div class="pgrid">

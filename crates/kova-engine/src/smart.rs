@@ -191,6 +191,9 @@ pub async fn refresh(api: &Mihomo) {
 
 /// What the learner needs from the engine.
 pub struct Hooks {
+    /// A line of Mihomo's log is about a connection Kova opened to ask about a route:
+    /// nothing is learned from it, and nothing is done about it.
+    pub asked: Box<dyn Fn(&str) -> bool + Send + Sync>,
     /// Learning happens only while this holds (Rule mode, smart routing on).
     pub active: Box<dyn Fn() -> bool + Send + Sync>,
     /// The phone's screen is off: look at connections less often, to save battery.
@@ -226,7 +229,7 @@ pub async fn learn(smart: Arc<Smart>, api: Mihomo, ports: SmartRuntime, hooks: H
     let opened: Opened = Default::default();
     let (tx, rx) = mpsc::channel(256);
     tokio::join!(
-        watch_logs(api.clone(), tx.clone(), scope.clone(), opened.clone()),
+        watch_logs(api.clone(), tx.clone(), hooks.clone(), scope.clone(), opened.clone()),
         watch_connections(api.clone(), tx, hooks.clone(), scope, opened),
         check(smart, api, ports, hooks, rx)
     );
@@ -235,11 +238,14 @@ pub async fn learn(smart: Arc<Smart>, api: Mihomo, ports: SmartRuntime, hooks: H
 /// Mihomo logs every connection it opens, with the rule that chose its route, and
 /// warns about each it could not open. Subscribing through the controller gets these
 /// whatever log level the user chose.
-async fn watch_logs(api: Mihomo, tx: mpsc::Sender<Suspect>, scope: Arc<smart::Scope>, opened: Opened) {
+async fn watch_logs(api: Mihomo, tx: mpsc::Sender<Suspect>, hooks: Arc<Hooks>, scope: Arc<smart::Scope>, opened: Opened) {
     loop {
         let _ = api
             .stream("/logs?level=info", |v| {
                 let line = v["payload"].as_str().unwrap_or_default();
+                if (hooks.asked)(line) {
+                    return !tx.is_closed();
+                }
                 // Only routes no rule chose on purpose: the user's rules and presets
                 // are never second-guessed, a subscription's only when allowed.
                 if let Some(f) = smart::parse_dial_failure(line) {
@@ -596,6 +602,42 @@ Connection: close
         // The direct path is down altogether (no internet): one site proves nothing.
         let p = ports(&["blocked.test", "health.test"], &[]).await;
         assert!(confirm(site, Route::Direct, &p, &health()).await.is_none());
+    }
+
+    /// Kova's own questions about a route fail and succeed like any connection, and
+    /// teach nothing.
+    #[tokio::test]
+    async fn lines_about_kovas_own_questions_are_passed_over() {
+        let lines = [
+            "[TCP] 127.0.0.1:7(kova.exe) --> asked.example.org:443 match Match using DIRECT",
+            "[TCP] dial DIRECT (match Match/) 127.0.0.1:7(kova.exe) --> asked.example.org:443 error: EOF",
+            "[TCP] 127.0.0.1:8(chrome.exe) --> opened.example.org:443 match Match using DIRECT",
+            "[TCP] dial DIRECT (match Match/) 127.0.0.1:9(chrome.exe) --> failed.example.org:443 error: EOF",
+        ];
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.read(&mut [0u8; 2048]).await;
+            let body: String = lines.iter().map(|line| format!("{}\n", serde_json::json!({ "type": "info", "payload": line }))).collect();
+            let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{body}").as_bytes()).await;
+            std::future::pending::<()>().await;
+        });
+        let hooks = Arc::new(Hooks {
+            asked: Box::new(|line| line.contains("127.0.0.1:7(")),
+            active: Box::new(|| true),
+            quiet: Box::new(|| false),
+            learned: Box::new(|_| {}),
+            suggested: Box::new(|_| {}),
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let opened: Opened = Default::default();
+        let watching = tokio::spawn(watch_logs(Mihomo::new(port, "secret"), tx, hooks, Arc::new(smart::Scope::default()), opened.clone()));
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(first.host, "failed.example.org");
+        assert!(rx.try_recv().is_err());
+        assert_eq!(opened.lock().unwrap().keys().collect::<Vec<_>>(), ["opened.example.org"]);
+        watching.abort();
     }
 
     #[tokio::test]

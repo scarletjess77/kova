@@ -8,6 +8,7 @@ use serde_yaml_ng::{Mapping, Value as Yaml};
 
 use crate::clash::to_clash;
 use crate::compat::Plan;
+use crate::lookup::{Owner, Owners};
 use crate::model::Node;
 use crate::options::*;
 
@@ -80,6 +81,41 @@ fn sniffer() -> Value {
         },
         "skip-domain": ["Mijia Cloud", "+.push.apple.com"],
     })
+}
+
+/// Whether Mihomo, with Kova's sniffer settings (see [`sniffer`]), waits for what a TCP
+/// connection to a bare address on `port` sends, to read a site name from it.
+pub fn sniffs_port(port: u16) -> bool {
+    matches!(port, 80 | 443 | 8080..=8880)
+}
+
+/// An imported profile, read once for what looking up a route needs to know of it.
+pub struct Imported(Yaml);
+
+impl Imported {
+    pub fn read(raw: &str) -> Self {
+        Self(read_yaml(raw).unwrap_or(Yaml::Null))
+    }
+
+    /// It has sniffer settings of its own, which stay: on which ports Mihomo then sniffs
+    /// is the profile's choice.
+    pub fn has_own_sniffer(&self) -> bool {
+        self.0.get("sniffer").is_some()
+    }
+
+    /// The names its `hosts` give in place of other names: Mihomo logs a connection
+    /// under them.
+    pub fn host_aliases(&self) -> Vec<String> {
+        let hosts = self.0.get("hosts").and_then(Yaml::as_mapping).into_iter().flat_map(|m| m.values());
+        hosts.filter_map(Yaml::as_str).filter(|to| to.parse::<IpAddr>().is_err() && crate::smart::is_dns_name(to)).map(String::from).collect()
+    }
+
+    /// Whether its own catch-all already goes direct or rejects, so that "only blocked
+    /// sites" leaves it as it is.
+    fn ends_without_a_server(&self) -> bool {
+        let target = self.0.get("rules").and_then(Yaml::as_sequence).and_then(|r| r.iter().filter_map(Yaml::as_str).find(|r| is_match_rule(r))).and_then(match_target);
+        target.is_some_and(|t| ["DIRECT", "REJECT", "REJECT-DROP"].contains(&t.as_str()))
+    }
 }
 
 fn dns(opts: &RuntimeOptions) -> Value {
@@ -247,6 +283,32 @@ pub fn smart_scope(opts: &RuntimeOptions, profile_rules: bool) -> crate::smart::
         profile_rules,
         proxy_failures: opts.smart_learn_direct,
     }
+}
+
+/// Whose each rule is in the config made with `opts`, by its place, as [`from_nodes`] and
+/// [`merge_clash`] order them. `clash`: the imported profile the config was merged from,
+/// `None` for one made from servers.
+pub fn rule_owners(opts: &RuntimeOptions, clash: Option<&Imported>) -> Owners {
+    let applies = clash.is_none() || opts.apply_rules_to_clash_profiles;
+    let mut owners = Owners { head: vec![Owner::Builtin; opts.bypass_processes.len()], ..Default::default() };
+    if !applies {
+        return owners;
+    }
+    owners.head.extend(opts.owned_rules().into_iter().map(|(owner, _)| owner));
+    owners.learned = opts.smart.is_some();
+    let blocked_only = blocked_only(opts) && !opts.without_geodata;
+    match clash {
+        Some(profile) => {
+            if blocked_only {
+                owners.head.extend(opts.tail_rules().iter().filter(|r| r.kind != RuleKind::Match).map(|_| Owner::Builtin));
+                owners.catch_all_direct = !profile.ends_without_a_server();
+            }
+        }
+        None => {
+            owners.tail = opts.tail_rules().iter().map(|r| if r.kind == RuleKind::Match && blocked_only { Owner::Preset { preset: Preset::ProxyBlockedRu } } else { Owner::Builtin }).collect();
+        }
+    }
+    owners
 }
 
 /// Address of the local Xray bridge for each bridged node.
@@ -2132,6 +2194,109 @@ rules:\n  - DOMAIN-SUFFIX,corp.example,Work\n  - RULE-SET,mine,Sel\n  - GEOSITE,
             assert!(on.contains(r), "{r} is gone: {on:?}");
         }
         assert_eq!(on.len(), off.len() + 2, "only the preset's own two rules are added: {on:?}");
+    }
+
+    /// Whose each rule of `config` is, in order, as the look-up of a route tells it.
+    fn owned(config: &str, o: &RuntimeOptions, clash: Option<&str>) -> Vec<(String, Owner)> {
+        let doc: Value = serde_yaml_ng::from_str(config).unwrap();
+        let rules: Vec<String> = doc["rules"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
+        let owners = rule_owners(o, clash.map(Imported::read).as_ref());
+        rules
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let parts: Vec<&str> = line.split(',').collect();
+                let (kind, payload, target) = match parts[0] {
+                    "MATCH" => ("Match", "", parts[1]),
+                    "RULE-SET" => ("RuleSet", parts[1], parts[2]),
+                    kind => (kind, parts[1], parts[2]),
+                };
+                (line.clone(), owners.of(i, rules.len(), kind, payload, target))
+            })
+            .collect()
+    }
+
+    /// The owners as runs: how many rules in a row have each.
+    fn runs(owned: &[(String, Owner)]) -> Vec<(Owner, usize)> {
+        let mut out: Vec<(Owner, usize)> = Vec::new();
+        for (_, owner) in owned {
+            match out.last_mut() {
+                Some((o, n)) if o == owner => *n += 1,
+                _ => out.push((*owner, 1)),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_rule_of_a_config_is_told_whose_it_is() {
+        use Owner::{Builtin, Learned, Profile, Torrent, User};
+        let blocked = Owner::Preset { preset: Preset::ProxyBlockedRu };
+        let ads = Owner::Preset { preset: Preset::BlockAds };
+        let torrents = TORRENT_CLIENTS.len();
+        let mut o = opts();
+        o.bypass_processes = vec!["xray.exe".into()];
+        // The same rule as the profile below has, and one too broken to be used.
+        o.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "corp.example".into(), target: "DIRECT".into() }, Rule { kind: RuleKind::IpCidr, value: "broken".into(), target: "DIRECT".into() }];
+        o.torrent = Some(TorrentRoute::Block);
+        o.presets = vec![Preset::BlockAds, Preset::ProxyBlockedRu];
+        o.smart = Some(SmartRuntime { lists_url: "http://127.0.0.1:5000/t/".into(), direct_port: 5001, proxy_port: 5002, password: "pw".into(), scope: Default::default() });
+
+        // A profile of servers: every rule is Kova's.
+        let nodes = vec![parse_link("trojan://pw@b.example:443#TR").unwrap()];
+        let p = plan(&nodes, CorePreference::Auto);
+        let list = |o: &RuntimeOptions| owned(&from_nodes(&nodes, &p, &Bridges::new(), o), o, None);
+        assert_eq!(runs(&list(&o)), [(Builtin, 1), (User, 1), (Torrent, torrents), (blocked, 2), (ads, 1), (Learned, 4), (Builtin, 5), (blocked, 1)]);
+        // Whether or not the rules are applied to Clash profiles.
+        o.apply_rules_to_clash_profiles = false;
+        assert_eq!(runs(&list(&o)), [(Builtin, 1), (User, 1), (Torrent, torrents), (blocked, 2), (ads, 1), (Learned, 4), (Builtin, 5), (blocked, 1)]);
+        o.apply_rules_to_clash_profiles = true;
+        // Without the routing data the rules that need it are gone, and so is the preset's
+        // catch-all.
+        let without = RuntimeOptions { without_geodata: true, ..o.clone() };
+        assert_eq!(runs(&list(&without)), [(Builtin, 1), (User, 1), (Torrent, torrents), (Learned, 4), (Builtin, 5)]);
+
+        // A Clash profile with rules, "only blocked sites": its catch-all is the preset's.
+        let merged = |o: &RuntimeOptions, raw: &str| owned(&merge_clash(raw, o).unwrap(), o, Some(raw));
+        let list = merged(&o, OWN_RULES);
+        assert_eq!(runs(&list), [(Builtin, 1), (User, 1), (Torrent, torrents), (blocked, 2), (ads, 1), (Builtin, 5), (Profile, 3), (Learned, 4), (blocked, 1)], "{list:?}");
+        // One that ends direct by itself keeps its catch-all.
+        let ends_direct = OWN_RULES.replace("MATCH,Sel", "MATCH,DIRECT");
+        assert_eq!(runs(&merged(&o, &ends_direct)).last(), Some(&(Profile, 1)));
+
+        // Without that preset, corrections of the profile's rules go first among them.
+        o.presets = vec![Preset::BlockAds];
+        o.smart_profile_rules = true;
+        let list = merged(&o, OWN_RULES);
+        assert_eq!(runs(&list), [(Builtin, 1), (User, 1), (Torrent, torrents), (ads, 1), (Learned, 4), (Profile, 4)], "{list:?}");
+
+        // Not applied: all the profile's, also what reads like Kova's or the user's.
+        o.apply_rules_to_clash_profiles = false;
+        o.presets = vec![Preset::ProxyBlockedRu];
+        let raw = OWN_RULES.replace("  - MATCH,Sel", "  - GEOSITE,private,DIRECT\n  - MATCH,DIRECT");
+        let list = merged(&o, &raw);
+        assert_eq!(runs(&list), [(Builtin, 1), (Profile, 5)], "{list:?}");
+    }
+
+    #[test]
+    fn what_mihomo_sniffs_and_renames_is_read_from_the_settings() {
+        let listed = sniffer();
+        for protocol in ["HTTP", "TLS"] {
+            for ports in listed["sniff"][protocol]["ports"].as_array().unwrap() {
+                let text = ports.as_str().map_or_else(|| ports.to_string(), String::from);
+                let (from, to) = text.split_once('-').unwrap_or((&text, &text));
+                for port in [from, to] {
+                    assert!(sniffs_port(port.parse().unwrap()), "{port}");
+                }
+            }
+        }
+        assert!([80, 443, 8080, 8443, 8880].into_iter().all(sniffs_port));
+        assert!(![53, 79, 81, 8079, 8881, 50000].into_iter().any(sniffs_port));
+
+        let raw = "hosts:\n  a.example: real.example\n  b.example: 203.0.113.7\n  c.example: [203.0.113.8, '2001:db8::1']\n  d.example: 'x:443 --> y'\n  e.example: 'two words'\nsniffer: {enable: true}\n";
+        let (own, plain) = (Imported::read(raw), Imported::read(OWN_RULES));
+        assert_eq!(own.host_aliases(), ["real.example"]);
+        assert!(own.has_own_sniffer() && !plain.has_own_sniffer() && plain.host_aliases().is_empty());
     }
 
     #[test]

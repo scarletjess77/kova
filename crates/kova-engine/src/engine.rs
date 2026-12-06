@@ -25,6 +25,7 @@ use crate::store::{Paths, Profile, ProfileIndex, Settings, Source, now};
 use crate::{Error, Result, fetch, sysproxy};
 
 mod drain;
+pub mod lookup;
 mod ready;
 
 #[derive(Debug, Clone, Serialize)]
@@ -355,6 +356,8 @@ struct Running {
     clash: Option<ClashContent>,
     /// Set when the core can take a changed config without a restart.
     live: Option<Box<Live>>,
+    /// What looking up a route needs to know of Mihomo (see [`Engine::route_of`]).
+    known: lookup::Known,
     metrics_port: u16,
     /// The group `GLOBAL` should point at in Global mode.
     main_group: String,
@@ -447,6 +450,10 @@ pub struct Engine {
     geodata_lock: Mutex<()>,
     /// Sites smart routing learned.
     smart: Arc<crate::smart::Smart>,
+    /// The connections Kova opened to ask about routes (see [`lookup`]).
+    asked: lookup::Asked,
+    /// Addresses are asked about one at a time.
+    asking: Mutex<()>,
     /// Android: the VPN interface the system opened for Kova. Mihomo reads and writes
     /// it directly; it stays open across core restarts and is closed on disconnect.
     tun_fd: std::sync::Mutex<Option<i32>>,
@@ -897,6 +904,8 @@ impl Engine {
             tun_error: RwLock::new(None),
             geodata_lock: Mutex::new(()),
             smart,
+            asked: Default::default(),
+            asking: Default::default(),
             tun_fd: std::sync::Mutex::new(None),
             node_failures: Default::default(),
             quiet: Default::default(),
@@ -1097,9 +1106,12 @@ impl Engine {
                 // are not affected and stay. Rule and Global mode may send a Direct
                 // connection to the proxy, so every connection starts over there.
                 if !core_changed {
-                    if let Some(live) = self.run.lock().await.as_mut().and_then(|r| r.live.as_mut()) {
-                        live.settings.mode = new.core.mode;
-                        live.opts.mode = new.core.mode;
+                    if let Some(r) = self.run.lock().await.as_mut() {
+                        r.known.mode = new.core.mode;
+                        if let Some(live) = r.live.as_mut() {
+                            live.settings.mode = new.core.mode;
+                            live.opts.mode = new.core.mode;
+                        }
                     }
                     let _ = if new.core.mode == Mode::Direct { api.close_not_direct().await } else { api.close_all().await };
                 }
@@ -1270,12 +1282,16 @@ impl Engine {
         if !st.running {
             return None;
         }
-        let password = self.settings().core.local_password;
-        Some(if self.has_tun_fd() && !password.is_empty() {
-            format!("http://{}:{password}@127.0.0.1:{}", kova_core::options::LOCAL_USER, st.mixed_port)
-        } else {
-            format!("http://127.0.0.1:{}", st.mixed_port)
+        Some(match self.proxy_login() {
+            Some((user, password)) => format!("http://{user}:{password}@127.0.0.1:{}", st.mixed_port),
+            None => format!("http://127.0.0.1:{}", st.mixed_port),
         })
+    }
+
+    /// Kova's login on the proxy port, where the port asks it of Kova (Android).
+    fn proxy_login(&self) -> Option<(String, String)> {
+        let password = self.settings().core.local_password;
+        (self.has_tun_fd() && !password.is_empty()).then(|| (kova_core::options::LOCAL_USER.to_string(), password))
     }
 
     /// Add a profile from a subscription URL, or from pasted share links / config text.
@@ -1930,6 +1946,7 @@ impl Engine {
                 self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("the change could not be applied to the running core, reconnecting: {e}") });
                 return false;
             }
+            r.known.loaded();
             // As after a connect, then what was chosen just before, which may differ
             // from the saved choice (a server picked after one stopped answering). A
             // choice that is gone is refused by Mihomo and the above stands.
@@ -1974,6 +1991,7 @@ impl Engine {
         r.nodes = nodes;
         r.clash = runs_clash_config(&next.profile).then(|| ClashContent::of(&next.localized, &next.files));
         r.main_group = main_group;
+        r.known.change(lookup::Known::of(&next.opts, (next.profile.format == Format::Clash).then_some(next.localized.as_str())));
         let plan = next.plan.clone();
         r.live = Some(Box::new(next));
         self.set_status(|s| {
@@ -2783,6 +2801,10 @@ impl Engine {
             }
             if let Some(e) = me.upgrade() {
                 let (level, message) = parse_log(core, line);
+                // Kova's own questions about a route are not the user's traffic.
+                if core == "mihomo" && e.asked.owns(&message) {
+                    return;
+                }
                 if core == "mihomo" && message.contains("TUN listening error") {
                     e.note_tun_failure(&message);
                 }
@@ -2911,6 +2933,7 @@ impl Engine {
                 nodes,
                 clash: None,
                 live: None,
+                known: Default::default(),
                 metrics_port: opts.xray_metrics_port,
                 main_group: PROXY.into(),
                 tun_active: false,
@@ -3130,6 +3153,7 @@ impl Engine {
         let yaml = mihomo_config(profile.format, &localized, &nodes, &plan, &bridges, &opts, sanitize)?;
         let cfg = home.join("config.yaml");
         std::fs::write(&cfg, &yaml)?;
+        let known = lookup::Known::of(&opts, (profile.format == Format::Clash).then_some(localized.as_str()));
         // What a live reload needs. Not on Android, nor for a run without the routing
         // data, which reconnects once it has it.
         let live = (!quiet && !cfg!(target_os = "android") && opts.tun_fd.is_none() && !opts.without_geodata).then(|| Live {
@@ -3265,6 +3289,7 @@ impl Engine {
             nodes,
             clash,
             live: live.map(Box::new),
+            known,
             metrics_port: 0,
             main_group,
             tun_active: opts.tun.enabled,
@@ -3294,8 +3319,9 @@ impl Engine {
 
     fn spawn_learner(&self, api: Mihomo, sm: SmartRuntime) -> JoinHandle<()> {
         use crate::smart::Hooks;
-        let (me, me2, me3, me4) = (self.me.clone(), self.me.clone(), self.me.clone(), self.me.clone());
+        let (me, me2, me3, me4, me5) = (self.me.clone(), self.me.clone(), self.me.clone(), self.me.clone(), self.me.clone());
         let hooks = Hooks {
+            asked: Box::new(move |line| me5.upgrade().is_some_and(|e| e.asked.owns(line))),
             quiet: Box::new(move || me4.upgrade().is_some_and(|e| e.quiet.load(std::sync::atomic::Ordering::Relaxed))),
             active: Box::new(move || me.upgrade().is_some_and(|e| {
                 let c = e.settings().core;
@@ -4851,7 +4877,7 @@ mod update_tests {
             #[cfg(not(windows))]
             let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
             let core = CoreProcess::spawn("mihomo", &bin, args, &e.paths.runtime_dir(), &[], Arc::new(|_, _| {}))?;
-            let mut run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
+            let mut run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
             with(&mut run);
             Ok((run, kova_core::compat::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }))
         };
@@ -4981,7 +5007,7 @@ mod update_tests {
         let core = CoreProcess::spawn("mihomo", &bin, args, &dir, &[], Arc::new(|_, _| {})).unwrap();
         let id = next_run_id();
         let geodata = crate::geodata::installed(&e.paths.cores_dir());
-        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, probe: None, geodata, ended: false, unheard: false });
+        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, probe: None, geodata, ended: false, unheard: false });
         id
     }
 

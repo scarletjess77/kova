@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use kova_core::CoreKind;
+use kova_core::lookup::Owner;
 use kova_core::options::{Mode, PROXY, Preset, Rule, RuleKind, TorrentRoute};
-use kova_engine::{Engine, cores};
+use kova_engine::{Engine, RouteAnswer, Way, cores};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn cache_dir() -> PathBuf {
@@ -2294,4 +2295,477 @@ async fn mihomo_accepts_tricky_strings() {
         let out = std::process::Command::new(&mihomo).arg("-t").arg("-d").arg(dir.path()).arg("-f").arg(&file).output().unwrap();
         assert!(out.status.success(), "{what}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
+}
+
+/// A DNS server for the test's own names, so that none is looked up elsewhere: those
+/// under `kova-far.org` get an address of the documentation range, so that no rule on a
+/// local address takes them once resolved, all others this computer's.
+async fn dns_server() -> u16 {
+    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = s.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            // Windows reports an answer nobody waited for as a failed receive.
+            let Ok((n, from)) = s.recv_from(&mut buf).await else { continue };
+            // The header, then the name as labels with their lengths, the type, the class.
+            let (mut at, mut name) = (12, String::new());
+            while at < n && buf[at] != 0 {
+                let end = (at + 1 + buf[at] as usize).min(n);
+                name.push_str(&String::from_utf8_lossy(&buf[at + 1..end]).to_ascii_lowercase());
+                name.push('.');
+                at = end;
+            }
+            if at + 5 > n {
+                continue;
+            }
+            let a = buf[at + 1..at + 3] == [0, 1];
+            let mut reply = buf[..at + 5].to_vec();
+            reply[2..4].copy_from_slice(&[0x81, 0x80]);
+            reply[6..12].copy_from_slice(&[0, u8::from(a), 0, 0, 0, 0]);
+            if a {
+                reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+                reply.extend_from_slice(if name.ends_with("kova-far.org.") { &[192, 0, 2, 77] } else { &[127, 0, 0, 1] });
+            }
+            let _ = s.send_to(&reply, from).await;
+        }
+    });
+    port
+}
+
+/// A SOCKS5 server that takes every destination, whatever its name, to this computer.
+async fn local_socks_server() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else { return };
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                s.read_exact(&mut head).await.ok()?;
+                let mut methods = vec![0u8; head[1] as usize];
+                s.read_exact(&mut methods).await.ok()?;
+                s.write_all(&[5, 0]).await.ok()?;
+                let mut request = [0u8; 4];
+                s.read_exact(&mut request).await.ok()?;
+                let len = match request[3] {
+                    1 => 4,
+                    4 => 16,
+                    3 => s.read_u8().await.ok()? as usize,
+                    _ => return None,
+                };
+                s.read_exact(&mut vec![0u8; len]).await.ok()?;
+                let to = s.read_u16().await.ok()?;
+                let mut out = tokio::net::TcpStream::connect(("127.0.0.1", to)).await.ok()?;
+                s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
+                tokio::io::copy_bidirectional(&mut s, &mut out).await.ok()
+            });
+        }
+    });
+    port
+}
+
+/// An echo server that counts what it is sent.
+async fn counting_echo() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = received.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let count = count.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n @ 1..) = s.read(&mut buf).await {
+                    count.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                    if s.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (port, received)
+}
+
+/// The lines Mihomo logs, as the user's log gets them.
+type CoreLines = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+fn core_lines(engine: &Engine) -> CoreLines {
+    let lines = CoreLines::default();
+    let (kept, mut events) = (lines.clone(), engine.subscribe());
+    tokio::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(kova_engine::Event::Log { source, message, .. }) if source == "mihomo" => kept.lock().unwrap().push(message),
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            }
+        }
+    });
+    lines
+}
+
+/// Whether `line` is about a connection from `source` on this computer.
+fn from_port(line: &str, source: u16) -> bool {
+    line.contains(&format!(" 127.0.0.1:{source}(")) || line.contains(&format!(" 127.0.0.1:{source} "))
+}
+
+/// What Mihomo reports about a real connection to `to`: one a program makes through the
+/// proxy port and sends data into.
+struct Real {
+    rule: String,
+    /// From the controller, the rule's target first; `None` when it isn't listed.
+    chain: Option<Vec<String>>,
+    failed: bool,
+    source: u16,
+}
+
+async fn really_routed(ctl: &Controller, proxy: u16, to: &str, lines: &CoreLines) -> Real {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let source = socket.local_addr().unwrap().port();
+    let mut s = socket.connect(std::net::SocketAddr::from(([127, 0, 0, 1], proxy))).await.unwrap();
+    s.write_all(format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\nping").as_bytes()).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let line = loop {
+        let found = lines.lock().unwrap().iter().find(|l| from_port(l, source) && l.contains(&format!("--> {to} "))).cloned();
+        if let Some(line) = found {
+            break line;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "Mihomo logged nothing about {to}: {:#?}", lines.lock().unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let failed = line.starts_with("[TCP] dial ");
+    let logged = if failed {
+        let (rule, _) = line.split_once(" (match ").unwrap().1.split_once(&format!(") 127.0.0.1:{source}")).unwrap();
+        let (kind, payload) = rule.split_once('/').unwrap();
+        if payload.is_empty() { kind.to_string() } else { format!("{kind}({payload})") }
+    } else {
+        line.split_once(" match ").unwrap().1.rsplit_once(" using ").unwrap().0.to_string()
+    };
+    // The controller's own account of the connection, while it is open; a rejected one
+    // is closed at once.
+    let mut chain = None;
+    if !failed && !line.ends_with("REJECT") && !line.ends_with("REJECT]") {
+        let open = ctl.get("/connections").await;
+        let c = open["connections"].as_array().unwrap().iter().find(|c| c["metadata"]["sourcePort"] == source.to_string().as_str()).unwrap_or_else(|| panic!("{to} is not listed"));
+        let (kind, payload) = (c["rule"].as_str().unwrap(), c["rulePayload"].as_str().unwrap());
+        assert_eq!(logged, if payload.is_empty() { kind.to_string() } else { format!("{kind}({payload})") }, "the controller and the log disagree about {to}");
+        chain = Some(c["chains"].as_array().unwrap().iter().rev().map(|x| x.as_str().unwrap().to_string()).collect());
+    }
+    Real { rule: logged, chain, failed, source }
+}
+
+/// One question and what is expected of it.
+struct Case {
+    input: String,
+    /// The destination as Mihomo writes it.
+    to: String,
+    rule: &'static str,
+    owner: Owner,
+    way: Way,
+    /// Nothing listens there.
+    failed: bool,
+}
+
+fn case(input: impl Into<String>, to: impl Into<String>, rule: &'static str, owner: Owner, way: Way) -> Case {
+    Case { input: input.into(), to: to.into(), rule, owner, way, failed: false }
+}
+
+impl Case {
+    fn unreachable(self) -> Self {
+        Self { failed: true, ..self }
+    }
+}
+
+/// Everything the look-up tests share.
+struct Asking {
+    engine: std::sync::Arc<Engine>,
+    root: PathBuf,
+    proxy: u16,
+    lines: CoreLines,
+    received: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// The destinations asked about, and the ports of the real connections.
+    asked: Vec<String>,
+    real: Vec<u16>,
+}
+
+impl Asking {
+    /// Each answer is what is expected, and what Mihomo reports for a real connection.
+    async fn check(&mut self, cases: &[Case]) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let ctl = Controller::read(&self.root);
+        for c in cases {
+            let sent = self.received.load(SeqCst);
+            let began = std::time::Instant::now();
+            let answer = self.engine.route_of(&c.input).await.unwrap_or_else(|e| panic!("{}: {e}", c.input));
+            eprintln!("{:<40} {:?} {answer:?}", c.input, began.elapsed());
+            let RouteAnswer::Address { host, port, rule: Some(taken), way, chain, failure, .. } = answer else { panic!("{}: {answer:?}", c.input) };
+            assert_eq!(kova_core::lookup::authority(&host, port), c.to, "{}", c.input);
+            assert_eq!(taken.rule, c.rule, "{}", c.input);
+            assert_eq!(taken.owner, Some(c.owner), "{}", c.input);
+            assert_eq!(way, c.way, "{}: {chain:?}", c.input);
+            assert_eq!(failure.is_some(), c.failed, "{}: {failure:?}", c.input);
+            assert_eq!(taken.learned.is_some(), c.owner == Owner::Learned, "{}", c.input);
+            // The connection is closed as soon as the answer is known, with nothing sent.
+            let mut left = true;
+            for _ in 0..40 {
+                let open = ctl.get("/connections").await;
+                left = open["connections"].as_array().is_some_and(|l| l.iter().any(|x| x["metadata"]["destinationPort"] == port.to_string().as_str() && !self.real.contains(&x["metadata"]["sourcePort"].as_str().unwrap().parse().unwrap())));
+                if !left {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(!left, "{}: Kova's connection stays open", c.input);
+            assert_eq!(self.received.load(SeqCst), sent, "{}: something was sent to the destination", c.input);
+            let real = really_routed(&ctl, self.proxy, &c.to, &self.lines).await;
+            self.real.push(real.source);
+            self.asked.push(c.to.clone());
+            assert_eq!(taken.rule, real.rule, "{}: not the rule of a real connection", c.input);
+            assert_eq!(failure.is_some(), real.failed, "{}", c.input);
+            if let Some(real) = real.chain {
+                assert_eq!(chain, real, "{}", c.input);
+            }
+            // A real connection's echo arrives before the next question is counted.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn program(&self, name: &str) -> Option<kova_engine::Naming> {
+        match self.engine.route_of(name).await.unwrap() {
+            RouteAnswer::Program { name: asked, rule } => {
+                assert_eq!(asked, name);
+                eprintln!("{name:<40} {rule:?}");
+                rule
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
+/// "Where does this go?" against the real Mihomo: for domains and addresses under the
+/// user's rules, presets, learned sites, Kova's own rules and a Clash profile's, the
+/// answer is the rule Mihomo reports for a real connection. Kova's own connections stay
+/// out of the log, send nothing, and teach smart routing nothing. Everything stays on
+/// this computer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs real processes"]
+async fn the_route_look_up_answers_as_mihomo_routes() {
+    let cores_cache = cache_dir();
+    if cores::installed_version(&cores_cache, CoreKind::Mihomo).is_none() || !cores_cache.join("geosite.dat").exists() {
+        ensure_cores().await;
+    }
+    let root = tempfile::tempdir().unwrap();
+    // Sites learned earlier: a name and a bare address.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let learned = serde_json::json!([
+        { "domain": "learned.kova-far.org", "route": "proxy", "reason": "reset", "learned_at": now },
+        { "domain": "127.0.0.9", "route": "direct", "reason": "refused", "learned_at": now },
+    ]);
+    std::fs::write(root.path().join("learned.json"), learned.to_string()).unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    for entry in std::fs::read_dir(&cores_cache).unwrap() {
+        let e = entry.unwrap();
+        if e.path().is_file() {
+            std::fs::copy(e.path(), engine.paths.cores_dir().join(e.file_name())).unwrap();
+        }
+    }
+    let (echo, received) = counting_echo().await;
+    let (socks, dns, web) = (local_socks_server().await, dns_server().await, target_server().await);
+    let dead = free_port();
+    let rule = |kind, value: &str, target: &str| Rule { kind, value: value.into(), target: target.into() };
+
+    // Never the real system proxy, nor a port that may be somebody's: every port is the
+    // test's own. Names are looked up, and groups tested, on this computer only.
+    let mut s = engine.settings();
+    s.system_proxy = false;
+    s.core.mixed_port = free_port_pair();
+    s.core.test_url = format!("http://127.0.0.1:{web}/");
+    s.core.dns.nameservers = vec![format!("127.0.0.1:{dns}")];
+    s.core.dns.direct_nameservers = vec![format!("127.0.0.1:{dns}")];
+    s.core.dns.override_profile = true;
+    s.core.smart_routing = true;
+    s.core.torrent = Some(TorrentRoute::Block);
+    s.core.presets = vec![Preset::BlockAds, Preset::DirectIr];
+    s.core.custom_rules = vec![
+        rule(RuleKind::Domain, "exact.kova-lookup.test", "REJECT"),
+        rule(RuleKind::DomainSuffix, "suffix.kova-lookup.test", PROXY),
+        rule(RuleKind::DomainKeyword, "kovakeyword", "REJECT"),
+        rule(RuleKind::DomainSuffix, "xn--e1afmkfd.test", "REJECT"),
+        rule(RuleKind::IpCidr, "127.0.0.2/32", "REJECT"),
+        rule(RuleKind::IpCidr, "127.0.0.3/32", PROXY),
+        rule(RuleKind::IpCidr, "::1/128", "DIRECT"),
+        rule(RuleKind::ProcessName, "steam.exe", "DIRECT"),
+    ];
+    engine.update_settings(s.clone()).await.unwrap();
+    assert_eq!(engine.status().mixed_port, s.core.mixed_port);
+    assert_eq!(engine.route_of("exact.kova-lookup.test").await.unwrap(), RouteAnswer::NotConnected);
+
+    let links = engine.add_profile(&format!("socks://127.0.0.1:{socks}#Local\n"), Some("Look-up".into())).await.unwrap();
+    let lines = core_lines(&engine);
+    let mut events = engine.subscribe();
+    start_or_explain(&engine, &mut events).await;
+    engine.select(PROXY, "Local").await.unwrap();
+    let mut asking = Asking { engine: engine.clone(), root: root.path().into(), proxy: s.core.mixed_port, lines, received, asked: Vec::new(), real: Vec::new() };
+    // The learned lists are loaded just after the connect.
+    let ctl = Controller::read(root.path());
+    for list in ["kova-learned-proxy", "kova-learned-direct-ip"] {
+        for _ in 0..50 {
+            if ctl.rule_count(list).await == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(ctl.rule_count(list).await, 2, "{list} not loaded");
+    }
+
+    use Owner::{Builtin, Learned, Profile, User};
+    let ads = Owner::Preset { preset: Preset::BlockAds };
+    let iran = Owner::Preset { preset: Preset::DirectIr };
+    let at = |host: &str| format!("{host}:{echo}");
+    let closed = |host: &str| format!("{host}:{dead}");
+    asking
+        .check(&[
+            case("exact.kova-lookup.test", "exact.kova-lookup.test:443", "Domain(exact.kova-lookup.test)", User, Way::Reject),
+            case(format!("  EXACT.Kova-Lookup.TEST.:{echo} "), at("exact.kova-lookup.test"), "Domain(exact.kova-lookup.test)", User, Way::Reject),
+            case(at("a.suffix.kova-lookup.test"), at("a.suffix.kova-lookup.test"), "DomainSuffix(suffix.kova-lookup.test)", User, Way::Proxy),
+            case(at("my-kovakeyword.test"), at("my-kovakeyword.test"), "DomainKeyword(kovakeyword)", User, Way::Reject),
+            case(at("www.пример.test"), at("www.xn--e1afmkfd.test"), "DomainSuffix(xn--e1afmkfd.test)", User, Way::Reject),
+            case("127.0.0.2", "127.0.0.2:443", "IPCIDR(127.0.0.2/32)", User, Way::Reject),
+            case(at("127.0.0.3"), at("127.0.0.3"), "IPCIDR(127.0.0.3/32)", User, Way::Proxy),
+            case(closed("[::1]"), closed("[::1]"), "IPCIDR(::1/128)", User, Way::Direct).unreachable(),
+            case(at("doubleclick.net"), at("doubleclick.net"), "GeoSite(category-ads-all)", ads, Way::Reject),
+            case(at("site.kova-lookup.ir"), at("site.kova-lookup.ir"), "DomainSuffix(ir)", iran, Way::Direct),
+            case(closed("gone.kova-lookup.ir"), closed("gone.kova-lookup.ir"), "DomainSuffix(ir)", iran, Way::Direct).unreachable(),
+            case(at("learned.kova-far.org"), at("learned.kova-far.org"), "RuleSet(kova-learned-proxy)", Learned, Way::Proxy),
+            case(at("127.0.0.9"), at("127.0.0.9"), "RuleSet(kova-learned-direct-ip)", Learned, Way::Direct).unreachable(),
+            case(at("127.0.0.1"), at("127.0.0.1"), "IPCIDR(127.0.0.0/8)", Builtin, Way::Direct),
+            case(closed("127.0.0.1"), closed("127.0.0.1"), "IPCIDR(127.0.0.0/8)", Builtin, Way::Direct).unreachable(),
+            case(at("printer.kova-lookup.lan"), at("printer.kova-lookup.lan"), "GeoSite(private)", Builtin, Way::Direct),
+            case(at("other.kova-far.org"), at("other.kova-far.org"), "Match", Builtin, Way::Proxy),
+        ])
+        .await;
+    let n = asking.program("Steam.exe").await.expect("the user's rule");
+    assert_eq!((n.rule.as_str(), n.owner, n.conditional, n.way), ("ProcessName(steam.exe)", User, false, Some(Way::Direct)));
+    let n = asking.program("qbittorrent.exe").await.expect("the torrent clients' rule");
+    assert_eq!((n.owner, n.way), (Owner::Torrent, Some(Way::Reject)));
+    assert_eq!(asking.program("nothing.exe").await, None);
+
+    // A Clash profile, with the user's rules and presets applied to it. Its own rules
+    // include one that reads like one of Kova's.
+    let (base, pages) = pages_server().await;
+    let clash = format!(
+        "proxies:\n  - {{name: Local, type: socks5, server: 127.0.0.1, port: {socks}}}\n\
+         proxy-groups:\n  - {{name: Pick, type: select, proxies: [Local, DIRECT]}}\n  - {{name: Blocker, type: select, proxies: [REJECT, DIRECT]}}\n\
+         rule-providers:\n  names: {{type: inline, behavior: domain, payload: ['+.listed.test']}}\n  nets: {{type: inline, behavior: ipcidr, payload: ['127.0.0.6/32']}}\n\
+         rules:\n  - DOMAIN-SUFFIX,clash.kova-lookup.test,Blocker\n  - RULE-SET,names,Pick\n  - RULE-SET,nets,REJECT,no-resolve\n\
+         \x20 - AND,((DOMAIN-KEYWORD,logical),(NETWORK,TCP)),REJECT\n  - AND,((PROCESS-NAME,both.exe),(NETWORK,UDP)),REJECT\n\
+         \x20 - PROCESS-NAME,gamez.exe,DIRECT\n  - PROCESS-PATH,/opt/games/pathed.exe,Pick\n\
+         \x20 - GEOIP,PRIVATE,DIRECT,no-resolve\n  - GEOSITE,private,DIRECT\n  - MATCH,Pick\n"
+    );
+    pages.lock().unwrap().insert("/sub", clash);
+    // Learned sites go ahead of the profile's own rules, which would take them.
+    s = engine.settings();
+    s.core.smart_profile_rules = true;
+    engine.update_settings(s.clone()).await.unwrap();
+    let profile = engine.add_profile(&format!("{base}/sub"), Some("Clash".into())).await.unwrap();
+    engine.set_active_profile(&profile.id).await.unwrap();
+    assert!(engine.status().running, "{:?}", engine.status());
+    asking.root = root.path().into();
+    let ctl = Controller::read(root.path());
+    for _ in 0..50 {
+        if ctl.rule_count("kova-learned-proxy").await == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    asking
+        .check(&[
+            case(at("a.clash.kova-lookup.test"), at("a.clash.kova-lookup.test"), "DomainSuffix(clash.kova-lookup.test)", Profile, Way::Reject),
+            case(at("one.listed.test"), at("one.listed.test"), "RuleSet(names)", Profile, Way::Proxy),
+            case(at("127.0.0.6"), at("127.0.0.6"), "RuleSet(nets)", Profile, Way::Reject),
+            case(at("a.logical.test"), at("a.logical.test"), "AND(((DomainKeyword,logical) && (Network,tcp)))", Profile, Way::Reject),
+            case(at("127.0.0.7"), at("127.0.0.7"), "GeoIP(private)", Profile, Way::Direct).unreachable(),
+            case(at("a.suffix.kova-lookup.test"), at("a.suffix.kova-lookup.test"), "DomainSuffix(suffix.kova-lookup.test)", User, Way::Proxy),
+            case(at("site.kova-lookup.ir"), at("site.kova-lookup.ir"), "DomainSuffix(ir)", iran, Way::Direct),
+            case(at("learned.kova-far.org"), at("learned.kova-far.org"), "RuleSet(kova-learned-proxy)", Learned, Way::Proxy),
+            // A preset's address rule has looked the name up by then.
+            case(at("printer.kova-lookup.lan"), at("printer.kova-lookup.lan"), "GeoIP(private)", Profile, Way::Direct),
+        ])
+        .await;
+    let n = asking.program("steam.exe").await.expect("the user's rule");
+    assert_eq!(n.owner, User);
+    let n = asking.program("gamez.exe").await.expect("the profile's rule");
+    assert_eq!((n.rule.as_str(), n.owner, n.conditional, n.way), ("ProcessName(gamez.exe)", Profile, false, Some(Way::Direct)));
+    let n = asking.program("pathed.exe").await.expect("the rule on its path");
+    assert_eq!((n.rule.as_str(), n.chain), ("ProcessPath(/opt/games/pathed.exe)", vec!["Pick".to_string(), "Local".to_string()]));
+    let n = asking.program("both.exe").await.expect("the rule with two conditions");
+    assert_eq!((n.owner, n.conditional, n.way), (Profile, true, Some(Way::Reject)));
+
+    // The group's choice is where the traffic goes now.
+    engine.select("Pick", "DIRECT").await.unwrap();
+    asking.check(&[case(at("one.listed.test"), at("one.listed.test"), "RuleSet(names)", Profile, Way::Direct)]).await;
+    engine.select("Pick", "Local").await.unwrap();
+
+    // Not applied to Clash profiles: the profile's rules alone, loaded without a restart.
+    s = engine.settings();
+    s.core.apply_rules_to_clash_profiles = false;
+    engine.update_settings(s.clone()).await.unwrap();
+    asking
+        .check(&[
+            // Without the user's rule the profile's own list of local names takes it.
+            case(at("a.suffix.kova-lookup.test"), at("a.suffix.kova-lookup.test"), "GeoSite(private)", Profile, Way::Direct),
+            case(at("other.kova-far.org"), at("other.kova-far.org"), "Match", Profile, Way::Proxy),
+        ])
+        .await;
+    assert_eq!(asking.program("steam.exe").await, None);
+
+    // The log level doesn't matter to the question.
+    s.core.log_level = kova_core::options::LogLevel::Silent;
+    engine.update_settings(s.clone()).await.unwrap();
+    let answer = engine.route_of(&at("a.clash.kova-lookup.test")).await.unwrap();
+    assert!(matches!(&answer, RouteAnswer::Address { rule: Some(t), way: Way::Reject, .. } if t.owner == Some(Profile)), "{answer:?}");
+    s.core.log_level = kova_core::options::LogLevel::Info;
+
+    for mode in [Mode::Global, Mode::Direct] {
+        s.core.mode = mode;
+        engine.update_settings(s.clone()).await.unwrap();
+        for input in ["other.kova-far.org", "steam.exe"] {
+            assert_eq!(engine.route_of(input).await.unwrap(), RouteAnswer::Mode { mode }, "{input}");
+        }
+    }
+    s.core.mode = Mode::Rule;
+    engine.update_settings(s.clone()).await.unwrap();
+
+    // Xray in front can't be asked.
+    engine.stop().await.unwrap();
+    // Xray reads no port in a resolver's address; nothing is looked up here.
+    s.core.dns.nameservers = vec!["127.0.0.1".into()];
+    s.core.dns.direct_nameservers = s.core.dns.nameservers.clone();
+    engine.update_settings(s.clone()).await.unwrap();
+    engine.set_active_profile(&links.id).await.unwrap();
+    engine.edit_profile(&links.id, kova_engine::engine::ProfilePatch { core: Some(kova_core::CorePreference::Xray), ..Default::default() }).await.unwrap();
+    start_or_explain(&engine, &mut events).await;
+    assert_eq!(engine.status().core, Some(CoreKind::Xray), "{:?}", engine.status());
+    assert_eq!(engine.route_of("other.kova-far.org").await.unwrap(), RouteAnswer::Xray);
+
+    // None of Kova's own connections reached the user's log: every line about a
+    // destination asked about is about a real connection. Waited out first, Mihomo's
+    // retries of what it couldn't open.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let lines = asking.lines.lock().unwrap().clone();
+    for to in &asking.asked {
+        for line in lines.iter().filter(|l| l.contains(&format!("--> {to} "))) {
+            assert!(asking.real.iter().any(|source| from_port(line, *source)), "a question reached the log: {line}");
+        }
+    }
+    assert!(!lines.iter().any(|l| l.contains(&at("a.clash.kova-lookup.test")) && !asking.real.iter().any(|source| from_port(l, *source))));
+    assert_eq!(engine.learned_sites().len(), 2, "{:?}", engine.learned_sites());
+    assert!(engine.smart_suggestions().is_empty(), "{:?}", engine.smart_suggestions());
+    assert!(asking.asked.len() >= 20, "{}", asking.asked.len());
+
+    engine.stop().await.unwrap();
+    assert_eq!(engine.route_of("other.kova-far.org").await.unwrap(), RouteAnswer::NotConnected);
 }

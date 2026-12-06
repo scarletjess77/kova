@@ -517,6 +517,12 @@ async fn check_site(engine: Eng<'_>, url: String) -> R<kova_engine::sitecheck::S
     Ok(engine.check_site(url).await)
 }
 
+/// "Where does this go?": the rule that takes a domain, an address or a program.
+#[tauri::command]
+async fn route_of(engine: Eng<'_>, input: String) -> R<kova_engine::RouteAnswer> {
+    engine.route_of(&input).await
+}
+
 /// Off the main thread: the first look at the Russian lists reads ~90 MB.
 #[tauri::command]
 async fn geodata_info(engine: Eng<'_>) -> R<kova_engine::geodata::GeoInfo> {
@@ -1322,6 +1328,7 @@ pub fn run() {
             running_programs,
             program_icons,
             check_site,
+            route_of,
             service_install,
             service_uninstall,
             window_action,

@@ -257,7 +257,7 @@ pub fn rule_domain(host: &str) -> Option<String> {
 /// A plain DNS name: dot-separated labels of letters, digits, `-` and `_` (punycode for
 /// other scripts). Names come from what apps asked for, and one with a comma or a line
 /// break would end up as a broken rule or as extra lines in a learned list.
-fn is_dns_name(host: &str) -> bool {
+pub(crate) fn is_dns_name(host: &str) -> bool {
     host.len() <= 253
         && host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
