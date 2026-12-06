@@ -32,7 +32,7 @@ jobs:
       - run: npm run check
       - run: npm run build
       - name: Script tests
-        run: node --test scripts/check-version.test.mjs scripts/build-docs.test.mjs
+        run: npm run test:scripts
       - name: Documentation pages are up to date
         run: node scripts/build-docs.mjs --check
       # Warnings fail the build here, so they are fixed as they appear.

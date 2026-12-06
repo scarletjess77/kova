@@ -12,13 +12,16 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
-use crate::store::{Profile, Settings};
+use crate::store::{Profile, Settings, Source};
+use kova_core::subscription;
 
 const FORMAT: u32 = 1;
 /// The format of a backup that holds a rule switched off. A Kova from before that switch
 /// would read the rule as on, so it must refuse the file ("from a newer Kova") instead;
 /// every other backup stays in [`FORMAT`] and stays readable by it.
 const FORMAT_SWITCHED_OFF: u32 = 2;
+/// Older versions would lose rule details or restore custom roots without asking.
+const FORMAT_RULE_DETAILS_AND_TRUST: u32 = 3;
 const ITERATIONS: u32 = 600_000;
 
 /// What a backup holds.
@@ -39,6 +42,53 @@ pub struct BackupProfile {
     /// The profile's content as last downloaded or edited, so it works before the
     /// first update on the new device.
     pub body: String,
+}
+
+/// The opened backup and the authority-free bodies for a restore on this device.
+pub struct PreparedRestore {
+    backup: Backup,
+    stripped_bodies: Vec<Option<String>>,
+    authorities: usize,
+}
+
+impl PreparedRestore {
+    pub fn authorities(&self) -> usize {
+        self.authorities
+    }
+
+    pub(crate) fn into_parts(self) -> (Backup, Vec<Option<String>>) {
+        (self.backup, self.stripped_bodies)
+    }
+}
+
+impl Backup {
+    pub fn prepare_restore(mut self) -> Result<PreparedRestore, Error> {
+        let mut authorities = 0;
+        let mut stripped_bodies = Vec::with_capacity(self.profiles.len());
+        for bp in &mut self.profiles {
+            let mut stripped = None;
+            if let Ok(parsed) = subscription::parse(&bp.body) {
+                // Older backups have no consent record. The format comes from the
+                // actual body, so backup metadata cannot select a different runner.
+                bp.profile.format = parsed.format;
+                match bp.profile.source {
+                    Source::Local => {
+                        if let Some((count, body)) = subscription::without_certificate_authorities(&bp.body, &parsed)? {
+                            authorities += count;
+                            stripped = Some(body);
+                        }
+                    }
+                    Source::Remote { .. } => {
+                        if let Some((_, body)) = subscription::without_xray_certificate_authorities(&bp.body, parsed.format) {
+                            bp.body = body;
+                        }
+                    }
+                }
+            }
+            stripped_bodies.push(stripped);
+        }
+        Ok(PreparedRestore { backup: self, stripped_bodies, authorities })
+    }
 }
 
 /// The file: a marker, then the backup or its encrypted form.
@@ -79,7 +129,23 @@ fn not_a_backup() -> Error {
 
 /// The backup as file text; encrypted when `password` is given and not empty.
 pub fn write(b: &Backup, password: Option<&str>) -> Result<String, Error> {
-    let format = if b.settings.core.custom_rules.iter().any(|r| r.disabled) { FORMAT_SWITCHED_OFF } else { FORMAT };
+    let rules = &b.settings.core.custom_rules;
+    let has_details = rules.iter().any(|r| r.server.is_some() || r.note.is_some() || r.group.is_some());
+    let has_authorities = b.profiles.iter().any(|p| {
+        // A missing body is exported as empty text and cannot carry certificates.
+        if p.body.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').is_empty() {
+            return false;
+        }
+        let Ok(parsed) = subscription::parse(&p.body) else { return true };
+        subscription::without_certificate_authorities(&p.body, &parsed).map_or(true, |result| result.is_some())
+    });
+    let format = if has_details || has_authorities {
+        FORMAT_RULE_DETAILS_AND_TRUST
+    } else if rules.iter().any(|r| r.disabled) {
+        FORMAT_SWITCHED_OFF
+    } else {
+        FORMAT
+    };
     let file = match password.filter(|p| !p.is_empty()) {
         None => File { kova_backup: format, backup: Some(b.clone()), encrypted: None },
         Some(password) => {
@@ -99,7 +165,7 @@ pub fn write(b: &Backup, password: Option<&str>) -> Result<String, Error> {
 
 fn parse(text: &str) -> Result<File, Error> {
     let file: File = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| not_a_backup())?;
-    if file.kova_backup == 0 || file.kova_backup > FORMAT_SWITCHED_OFF {
+    if file.kova_backup == 0 || file.kova_backup > FORMAT_RULE_DETAILS_AND_TRUST {
         return Err(Error::Other("This backup is from a newer Kova. Update Kova first".into()));
     }
     Ok(file)
@@ -138,6 +204,8 @@ mod tests {
     use crate::store::Source;
     use kova_core::subscription::Format;
 
+    const SHARE_LINK: &str = "vless://00000000-0000-4000-8000-000000000000@example.com:443#Night%20Owl";
+
     fn sample() -> Backup {
         let profile = Profile {
             id: "abc123".into(),
@@ -152,7 +220,7 @@ mod tests {
             support_url: None,
             announce: None,
         };
-        Backup { kova: "0.0.0".into(), created: 1, settings: Settings::default(), profiles: vec![BackupProfile { profile, body: "vless://example".into() }] }
+        Backup { kova: "0.0.0".into(), created: 1, settings: Settings::default(), profiles: vec![BackupProfile { profile, body: SHARE_LINK.into() }] }
     }
 
     #[test]
@@ -161,7 +229,7 @@ mod tests {
         assert!(!needs_password(&text).unwrap());
         let b = read(&text, None).unwrap();
         assert_eq!(b.profiles[0].profile.name, "Night Owl");
-        assert_eq!(b.profiles[0].body, "vless://example");
+        assert_eq!(b.profiles[0].body, SHARE_LINK);
     }
 
     #[test]
@@ -179,12 +247,14 @@ mod tests {
     #[test]
     fn a_backup_with_a_rule_switched_off_is_of_a_newer_format() {
         use kova_core::options::{Rule, RuleKind};
-        let rule = |disabled| Rule { kind: RuleKind::Domain, value: "a.example".into(), target: "DIRECT".into(), disabled };
+        let rule = |disabled| Rule { disabled, ..Rule::new(RuleKind::Domain, "a.example", "DIRECT") };
         let format = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap()["kova_backup"].as_u64().unwrap();
         let mut b = sample();
         b.settings.core.custom_rules = vec![rule(false)];
         for password in [None, Some("pw")] {
-            assert_eq!(format(&write(&b, password).unwrap()), u64::from(FORMAT), "{password:?}");
+            let text = write(&b, password).unwrap();
+            assert_eq!(format(&text), u64::from(FORMAT), "{password:?}");
+            assert_eq!(read(&text, password).unwrap().settings.core.custom_rules, b.settings.core.custom_rules);
         }
         b.settings.core.custom_rules.push(rule(true));
         for password in [None, Some("pw")] {
@@ -194,7 +264,32 @@ mod tests {
             // What Kova 0.5 does with it: it knows format 1 only.
             assert!(FORMAT < format(&text) as u32);
         }
-        assert!(read(r#"{"kova_backup": 3}"#, None).unwrap_err().to_string().contains("newer Kova"));
+        b.profiles[0].body.clear();
+        assert_eq!(format(&write(&b, None).unwrap()), u64::from(FORMAT_SWITCHED_OFF));
+        b.settings.core.custom_rules.clear();
+        assert_eq!(format(&write(&b, None).unwrap()), u64::from(FORMAT));
+        b.profiles[0].body = r#"{"outbounds":[{"streamSettings":{"tlsSettings":{"certificates":["#.into();
+        assert_eq!(format(&write(&b, None).unwrap()), u64::from(FORMAT_RULE_DETAILS_AND_TRUST));
+        assert!(read(r#"{"kova_backup": 4}"#, None).unwrap_err().to_string().contains("newer Kova"));
+    }
+
+    #[test]
+    fn backups_with_rule_details_or_custom_roots_need_the_newer_reader() {
+        use kova_core::options::{Rule, RuleKind};
+        let mut b = sample();
+        let mut rule = Rule::new(RuleKind::Domain, "a.example", "DIRECT");
+        rule.note = Some("Only on weekdays".into());
+        rule.group = Some("Work".into());
+        b.settings.core.custom_rules.push(rule);
+        let text = write(&b, None).unwrap();
+        assert_eq!(parse(&text).unwrap().kova_backup, FORMAT_RULE_DETAILS_AND_TRUST);
+        assert_eq!(read(&text, None).unwrap().settings.core.custom_rules, b.settings.core.custom_rules);
+        b.settings.core.custom_rules.clear();
+        b.profiles[0].profile.source = Source::Local;
+        b.profiles[0].body = "proxies: [{name: A, type: socks5, server: a.example, port: 1080}]\ntls: {custom-certifactes: [roots.pem]}".into();
+        let text = write(&b, None).unwrap();
+        assert_eq!(parse(&text).unwrap().kova_backup, FORMAT_RULE_DETAILS_AND_TRUST);
+        assert_eq!(read(&text, None).unwrap().prepare_restore().unwrap().authorities(), 1);
     }
 
     #[test]

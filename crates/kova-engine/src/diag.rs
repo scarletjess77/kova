@@ -8,6 +8,9 @@ use serde::Serialize;
 
 use crate::Engine;
 
+#[cfg(any(windows, test))]
+mod qbittorrent;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {
@@ -78,6 +81,14 @@ impl Engine {
 
         let missing: Vec<String> = self.core_status(false).await.into_iter().filter(|c| c.installed.is_none() && c.core != kova_core::CoreKind::Shoes).map(|c| c.core.label().to_string()).collect();
         out.push(if missing.is_empty() { check("cores", Ok, None, None) } else { check("cores", Fail, Some(missing.join(", ")), Some("install-cores")) });
+
+        // This local check can help even when the network probes below fail.
+        #[cfg(windows)]
+        if self.active_fake_ip_tun().await
+            && let Result::Ok(Some(warning)) = tokio::task::spawn_blocking(qbittorrent::warning).await
+        {
+            out.push(warning);
+        }
 
         // The network itself, without Kova: a captive portal or no signal looks like a
         // broken VPN otherwise.

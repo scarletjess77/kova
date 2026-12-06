@@ -188,7 +188,7 @@ impl Engine {
         self.watch_draining(id, api);
         // A setting stored while this was under way found the connection still up, so
         // `apply_change_from` did not end the wait.
-        if differ_beyond_mode(&self.settings().core, &built_with) {
+        if differ_beyond_mode(&self.settings().core.without_rule_metadata(), &built_with) {
             self.stop_draining(run).await;
         }
         true

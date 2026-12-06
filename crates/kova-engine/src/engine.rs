@@ -280,10 +280,60 @@ fn mihomo_config(format: Format, body: &str, nodes: &[Node], plan: &Plan, bridge
     if sanitize { gen_mihomo::sanitize_for_service(&yaml).map_err(|e| Error::Config(e.to_string())) } else { Ok(yaml) }
 }
 
-/// Whether `profile` is the user's own config: a local one. The combined list says it is
-/// local too, but it is made of other profiles' servers.
+#[cfg(any(windows, test))]
+fn mihomo_fake_ip_enabled(config: &str) -> bool {
+    use serde_yaml_ng::Value;
+
+    let Ok(config) = serde_yaml_ng::from_str::<Value>(config) else {
+        return false;
+    };
+    config.get("dns").is_some_and(|dns| {
+        dns.get("enable").and_then(Value::as_bool) == Some(true)
+            && dns.get("enhanced-mode").and_then(Value::as_str) == Some("fake-ip")
+    })
+}
+
+/// A parsed local profile waiting for a decision on its certificate authorities.
+pub struct ProfileConsent {
+    profile: Profile,
+    body: String,
+    stripped: String,
+    authorities: usize,
+}
+
+impl ProfileConsent {
+    pub fn authorities(&self) -> usize {
+        self.authorities
+    }
+
+    pub fn name(&self) -> &str {
+        &self.profile.name
+    }
+}
+
+pub enum ProfileImport {
+    Added(Profile),
+    NeedsConsent(ProfileConsent),
+}
+
+/// A local config belongs to the user. The combined list is assembled from other profiles.
 fn is_own(profile: &Profile) -> bool {
     profile.id != COMBINED && matches!(profile.source, Source::Local)
+}
+
+fn xray_authority_format(format: Format) -> bool {
+    matches!(format, Format::Xray | Format::Links)
+}
+
+fn nodes_for_profile(body: &str, approved_xray_authorities: bool) -> Result<Vec<Node>> {
+    let parsed = subscription::parse(body)?;
+    if !approved_xray_authorities
+        && let Some((_, stripped)) = subscription::without_xray_certificate_authorities(body, parsed.format)
+    {
+        // Choose cores for the nodes that will actually run.
+        return Ok(subscription::parse(&stripped)?.nodes);
+    }
+    Ok(parsed.nodes)
 }
 
 /// The servers called `names`, to tell whether a helper core still gets the same ones.
@@ -291,6 +341,16 @@ fn named<'a>(nodes: &'a [Node], names: &[String]) -> Vec<&'a Node> {
     let mut out: Vec<&Node> = nodes.iter().filter(|n| names.contains(&n.name)).collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// Carry the first matching rule's presentation fields over to a replacement.
+fn remove_replaced_rules(rules: &mut Vec<Rule>, replacement: &mut Rule) {
+    let matches = |r: &Rule| r.kind == replacement.kind && r.value == replacement.value;
+    if let Some(first) = rules.iter().find(|r| matches(r)) {
+        replacement.note.clone_from(&first.note);
+        replacement.group.clone_from(&first.group);
+    }
+    rules.retain(|r| !matches(r));
 }
 
 /// The whole-settings save `new`, prepared from `before`, for settings that are `now`:
@@ -1027,7 +1087,9 @@ impl Engine {
             change(s);
             // One switched off is left out of every config, so it can do no harm; it is
             // checked when it is switched on.
-            if let Some((r, why)) = s.core.custom_rules.iter().filter(|r| !r.disabled && !rules.contains(r)).find_map(|r| r.problem().map(|why| (r, why))) {
+            if let Some((r, why)) = s.core.custom_rules.iter().filter(|r| !r.disabled).find_map(|r| {
+                r.problem().filter(|_| !rules.iter().any(|old| r.same_route(old))).map(|why| (r, why))
+            }) {
                 return Err(Error::Other(format!("The rule \"{}\" can't be used: {why}", r.value.trim())));
             }
             match s.core.test_url_problem().filter(|_| s.core.test_url != test_url) {
@@ -1046,8 +1108,10 @@ impl Engine {
     /// Do what the settings now in use need, compared with `old`. They are stored
     /// already: an error here is about putting them into effect. `download_failed`: the
     /// new routing data source was tried just now (see `check_new_lists`).
-    async fn apply_change_from(&self, old: Settings, download_failed: Option<Error>) -> Result<()> {
-        let new = self.settings();
+    async fn apply_change_from(&self, mut old: Settings, download_failed: Option<Error>) -> Result<()> {
+        let mut new = self.settings();
+        old.core = old.core.without_rule_metadata();
+        new.core = new.core.without_rule_metadata();
         // A new source stays chosen when its files can't be downloaded (the background
         // updater tries again) and the rest of the change still applies; the error is
         // returned at the end.
@@ -1296,16 +1360,25 @@ impl Engine {
         (self.has_tun_fd() && !password.is_empty()).then(|| (kova_core::options::LOCAL_USER.to_string(), password))
     }
 
-    /// Add a profile from a subscription URL, or from pasted share links / config text.
+    /// Add without granting new certificate trust. Interactive imports use
+    /// the prepared profile returned by the first step to ask about its authorities.
     pub async fn add_profile(&self, input: &str, name: Option<String>) -> Result<Profile> {
+        match self.begin_profile_import(input, name).await? {
+            ProfileImport::Added(profile) => Ok(profile),
+            ProfileImport::NeedsConsent(import) => self.finish_profile_import(import, false).await,
+        }
+    }
+
+    pub async fn begin_profile_import(&self, input: &str, name: Option<String>) -> Result<ProfileImport> {
         let input = input.trim();
         let is_url = (input.starts_with("http://") || input.starts_with("https://")) && !input.contains(char::is_whitespace);
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-        let (body, profile) = if is_url {
+        if is_url {
             let sub = self.fetch_subscription(input, None, &[], true).await?;
             let parsed = subscription::parse(&sub.body)?;
-            let p = Profile {
-                id: id.clone(),
+            let body = subscription::without_xray_certificate_authorities(&sub.body, parsed.format).map_or(sub.body, |(_, stripped)| stripped);
+            let profile = Profile {
+                id,
                 name: name.or(sub.title).unwrap_or_else(|| host_of(input)),
                 source: Source::Remote { url: input.to_string(), user_agent: None, update_hours: sub.update_hours.unwrap_or(12), via_proxy: true, headers: Vec::new() },
                 format: parsed.format,
@@ -1317,31 +1390,48 @@ impl Engine {
                 support_url: sub.support_url,
                 announce: sub.announce,
             };
-            (sub.body, p)
-        } else {
-            let parsed = subscription::parse(input)?;
-            let default_name = if parsed.nodes.len() == 1 { parsed.nodes[0].name.clone() } else { format!("Imported · {} nodes", parsed.nodes.len()) };
-            let p = Profile {
-                id: id.clone(),
-                name: name.unwrap_or(default_name),
-                source: Source::Local,
-                format: parsed.format,
-                core: CorePreference::Auto,
-                node_count: parsed.nodes.len(),
-                usage: None,
-                updated_at: now(),
-                warnings: parsed.warnings,
-                support_url: None,
-                announce: None,
-            };
-            (input.to_string(), p)
+            return self.store_imported_profile(&body, profile, false).await.map(ProfileImport::Added);
+        }
+        let parsed = subscription::parse(input)?;
+        let authorities = subscription::without_certificate_authorities(input, &parsed)?;
+        let default_name = if parsed.nodes.len() == 1 { parsed.nodes[0].name.clone() } else { format!("Imported · {} nodes", parsed.nodes.len()) };
+        let profile = Profile {
+            id,
+            name: name.unwrap_or(default_name),
+            source: Source::Local,
+            format: parsed.format,
+            core: CorePreference::Auto,
+            node_count: parsed.nodes.len(),
+            usage: None,
+            updated_at: now(),
+            warnings: parsed.warnings,
+            support_url: None,
+            announce: None,
         };
-        self.paths.write_body(&id, &body)?;
+        if let Some((authorities, stripped)) = authorities {
+            return Ok(ProfileImport::NeedsConsent(ProfileConsent { profile, body: input.to_string(), stripped, authorities }));
+        }
+        self.store_imported_profile(input, profile, false).await.map(ProfileImport::Added)
+    }
+
+    pub async fn finish_profile_import(&self, import: ProfileConsent, allow_authorities: bool) -> Result<Profile> {
+        let ProfileConsent { profile, body, stripped, .. } = import;
+        let approve_xray = allow_authorities && xray_authority_format(profile.format);
+        let body = if allow_authorities { body } else { stripped };
+        self.store_imported_profile(&body, profile, approve_xray).await
+    }
+
+    async fn store_imported_profile(&self, body: &str, profile: Profile, approve_xray: bool) -> Result<Profile> {
+        let id = &profile.id;
+        self.paths.write_body(id, body)?;
+        if approve_xray {
+            self.paths.approve_xray_body(id, body)?;
+        }
         self.profiles.write().unwrap().profiles.push(profile.clone());
         let first = self.settings().active_profile.is_none();
         self.save_profiles()?;
         if first {
-            self.set_active_profile(&id).await?;
+            self.set_active_profile(id).await?;
         }
         Ok(profile)
     }
@@ -1374,11 +1464,12 @@ impl Engine {
         };
         let sub = self.fetch_subscription(url, user_agent.as_deref(), headers, *via_proxy).await?;
         let parsed = subscription::parse(&sub.body)?;
+        let body = subscription::without_xray_certificate_authorities(&sub.body, parsed.format).map_or(sub.body, |(_, stripped)| stripped);
         let updated = {
             let mut idx = self.profiles.write().unwrap();
             // The profile may have been deleted while the download was in flight.
             let e = idx.get_mut(id).ok_or_else(|| Error::Other("the profile was removed during the update".into()))?;
-            self.paths.write_body(id, &sub.body)?;
+            self.paths.write_body(id, &body)?;
             e.format = parsed.format;
             e.node_count = parsed.nodes.len();
             e.usage = sub.usage.or(e.usage.take());
@@ -1524,18 +1615,17 @@ impl Engine {
             let own = self.profiles.read().unwrap().get(id).is_some_and(is_own);
             self.validate_clash(text, own).await?;
         }
-        if self.profiles.read().unwrap().get(id).is_none() {
-            return Err(Error::Other("profile not found".into()));
-        }
-        self.paths.write_body(id, text)?;
         {
             let mut idx = self.profiles.write().unwrap();
-            if let Some(p) = idx.get_mut(id) {
-                p.format = parsed.format;
-                p.node_count = parsed.nodes.len();
-                p.warnings = parsed.warnings;
-                p.updated_at = now();
+            let p = idx.get_mut(id).ok_or_else(|| Error::Other("profile not found".into()))?;
+            if !self.paths.read_body(id).is_ok_and(|body| body == text) {
+                self.paths.clear_xray_approval(id)?;
             }
+            self.paths.write_body(id, text)?;
+            p.format = parsed.format;
+            p.node_count = parsed.nodes.len();
+            p.warnings = parsed.warnings;
+            p.updated_at = now();
         }
         self.save_profiles()?;
         self.reload_if_active(id).await
@@ -1566,21 +1656,38 @@ impl Engine {
     /// effect (routing data that can't be downloaded) don't end the restore: they are
     /// reported as a warning.
     pub async fn import_backup(&self, b: crate::backup::Backup, with_settings: bool) -> Result<(usize, usize)> {
+        self.restore_backup(b.prepare_restore()?, with_settings, false).await
+    }
+
+    pub async fn restore_backup(&self, restore: crate::backup::PreparedRestore, with_settings: bool, allow_authorities: bool) -> Result<(usize, usize)> {
+        let (b, stripped_bodies) = restore.into_parts();
         let mut ids: HashMap<String, String> = HashMap::new(); // backup's id -> id here
         let (mut added, mut skipped) = (0, 0);
-        for bp in b.profiles {
+        let mut approved_active = None;
+        for (bp, stripped) in b.profiles.into_iter().zip(stripped_bodies) {
+            let approve_xray = allow_authorities && stripped.is_some() && is_own(&bp.profile) && xray_authority_format(bp.profile.format);
+            let incoming = if allow_authorities { &bp.body } else { stripped.as_ref().unwrap_or(&bp.body) };
             let here = self.profiles().into_iter().find(|p| match (&p.source, &bp.profile.source) {
                 (Source::Remote { url: a, .. }, Source::Remote { url: b, .. }) => a == b,
-                (Source::Local, Source::Local) => self.paths.read_body(&p.id).is_ok_and(|body| body == bp.body),
+                (Source::Local, Source::Local) => self.paths.read_body(&p.id).is_ok_and(|body| &body == incoming),
                 _ => false,
             });
             if let Some(p) = here {
+                if approve_xray && !self.paths.has_xray_approval(&p.id, incoming) {
+                    self.paths.approve_xray_body(&p.id, incoming)?;
+                    if self.settings().active_profile.as_deref() == Some(p.id.as_str()) {
+                        approved_active = Some(p.id.clone());
+                    }
+                }
                 ids.insert(bp.profile.id, p.id);
                 skipped += 1;
                 continue;
             }
             let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-            self.paths.write_body(&id, &bp.body)?;
+            self.paths.write_body(&id, incoming)?;
+            if approve_xray {
+                self.paths.approve_xray_body(&id, incoming)?;
+            }
             let mut p = bp.profile;
             let old = std::mem::replace(&mut p.id, id.clone());
             ids.insert(old, id);
@@ -1603,7 +1710,15 @@ impl Engine {
             // An older backup may hold a range such as `/032`. Its rules are all new here
             // and so checked: left as written, one would end the restore with the profiles
             // already added.
-            s.core.custom_rules = s.core.custom_rules.iter().map(Rule::with_plain_length).collect();
+            s.core.custom_rules = s.core.custom_rules.iter().map(|r| {
+                let mut rule = r.with_plain_length();
+                if let Some((profile, fingerprint, name)) = rule.server.as_deref().and_then(kova_core::rule_target::server_parts)
+                    && let Some(id) = ids.get(profile)
+                {
+                    rule.server = Some(format!("{}{id}/{fingerprint}/{name}", kova_core::rule_target::SERVER));
+                }
+                rule
+            }).collect();
             let active = s.active_profile.take().and_then(|id| if id == COMBINED { Some(id) } else { ids.get(&id).cloned() });
             s.combined_skip = s.combined_skip.iter().filter_map(|id| ids.get(id).cloned()).collect();
             // Favorites are "<profile id>/<server>": the id changed if the profile was added anew.
@@ -1652,6 +1767,9 @@ impl Engine {
                 self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: text.clone() });
                 self.emit(Event::Notice { text });
             }
+        }
+        if !with_settings && let Some(id) = approved_active {
+            self.reload_if_active(&id).await?;
         }
         if self.settings().active_profile.is_none()
             && let Some(id) = self.profiles().first().map(|p| p.id.clone())
@@ -2016,7 +2134,7 @@ impl Engine {
         if self.tun_error.read().unwrap().is_some() {
             return None;
         }
-        let settings = self.settings().core;
+        let settings = self.settings().core.without_rule_metadata();
         let (profile, body, nodes) = self.active().ok()?;
         let url = |p: &Profile| match &p.source {
             Source::Remote { url, .. } => Some(url.clone()),
@@ -2107,17 +2225,47 @@ impl Engine {
     }
 
     pub fn profile_nodes(&self, id: &str) -> Result<Vec<NodeView>> {
+        Ok(self.stored_profile_nodes(id)?.iter().map(NodeView::of).collect())
+    }
+
+    fn stored_profile_nodes(&self, id: &str) -> Result<Vec<Node>> {
         if id == COMBINED {
-            return Ok(self.combined_nodes()?.iter().map(NodeView::of).collect());
+            return self.combined_nodes();
         }
+        let profile = self.profiles.read().unwrap().get(id).cloned().ok_or_else(|| Error::Other("profile not found".into()))?;
         let body = self.profile_content(id)?;
-        Ok(subscription::parse(&body)?.nodes.iter().map(NodeView::of).collect())
+        nodes_for_profile(&body, self.approved_xray_body(&profile, &body))
+    }
+
+    fn approved_xray_body(&self, profile: &Profile, body: &str) -> bool {
+        is_own(profile) && xray_authority_format(profile.format) && self.paths.has_xray_approval(&profile.id, body)
+    }
+
+    /// Specific rule targets of the active profile using its normal generator.
+    pub fn rule_servers(&self) -> Result<kova_core::rule_target::ServerTargets> {
+        let Ok((profile, body, nodes)) = self.active() else { return Ok(Default::default()) };
+        let mut opts = self.settings().core;
+        opts.rule_profile = profile.id.clone();
+        opts.own_profile = is_own(&profile);
+        let mut targets = if runs_clash_config(&profile) {
+            gen_mihomo::clash_server_targets(&body, &opts).map_err(|e| Error::Config(e.to_string()))?
+        } else if profile.core == CorePreference::Xray && !cfg!(target_os = "android") {
+            gen_xray::node_server_targets(&nodes, &profile.id)
+        } else {
+            let plan = compat::plan(&nodes, if cfg!(target_os = "android") && profile.core == CorePreference::Xray { CorePreference::Auto } else { profile.core });
+            gen_mihomo::node_server_targets(&nodes, &plan, &profile.id)
+        };
+        let status = self.status();
+        if status.running {
+            targets.retain(|_, name| !status.dropped.iter().any(|(n, _)| n == name));
+        }
+        Ok(targets)
     }
 
     /// Everything known about one server of profile `id` (or of the combined list), for the
     /// details view.
     pub fn node_details(&self, id: &str, name: &str) -> Result<crate::node_details::NodeDetails> {
-        let nodes = if id == COMBINED { self.combined_nodes()? } else { subscription::parse(&self.profile_content(id)?)?.nodes };
+        let nodes = self.stored_profile_nodes(id)?;
         let node = nodes.iter().find(|n| n.name == name).ok_or_else(|| Error::Other(format!("The server \"{name}\" is not in this profile any more")))?;
         Ok(crate::node_details::details(node))
     }
@@ -2136,8 +2284,8 @@ impl Engine {
         let mut taken = std::collections::HashSet::new();
         for p in self.combined_members() {
             let Ok(body) = self.profile_content(&p.id) else { continue };
-            let Ok(parsed) = subscription::parse(&body) else { continue };
-            for mut n in parsed.nodes {
+            let Ok(nodes) = nodes_for_profile(&body, false) else { continue };
+            for mut n in nodes {
                 if taken.contains(&n.name) {
                     let base = format!("{} · {}", n.name, p.name);
                     let mut name = base.clone();
@@ -2183,7 +2331,7 @@ impl Engine {
         } else {
             let p = self.profiles.read().unwrap().get(&id).cloned().ok_or_else(|| Error::Other("The active profile was removed. Choose another one".into()))?;
             let body = self.profile_content(&id)?;
-            let nodes = subscription::parse(&body)?.nodes;
+            let nodes = nodes_for_profile(&body, self.approved_xray_body(&p, &body))?;
             (p, body, nodes)
         };
         // Servers the user hid (by country or protocol) are left out, unless that would
@@ -2816,6 +2964,7 @@ impl Engine {
     }
 
     async fn launch(&self, purpose: Purpose, mut opts: RuntimeOptions) -> Result<(Running, Plan)> {
+        opts = opts.without_rule_metadata();
         let (profile, body, nodes) = self.active()?;
         let cores_dir = self.paths.cores_dir();
         let sub = if purpose == Purpose::Tester { "tester" } else { "main" };
@@ -2824,7 +2973,9 @@ impl Engine {
         let quiet = purpose == Purpose::Tester;
         // As the user has them, before this run's own values go in.
         let settings = opts.clone();
+        opts.rule_profile = profile.id.clone();
         opts.own_profile = is_own(&profile);
+        opts.approved_xray_authorities = self.approved_xray_body(&profile, &body);
         // Internal ports are picked fresh each run so they can't collide with other clients
         // (Clash Verge also defaults its controller to 9097) or with a leftover core.
         opts.controller_port = free_port()?;
@@ -3375,14 +3526,14 @@ impl Engine {
             kova_core::smart::Route::Proxy => PROXY,
             kova_core::smart::Route::Direct => "DIRECT",
         };
-        let rule = match kova_core::smart::parse_ip(&l.domain) {
-            Some(std::net::IpAddr::V4(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/32"), target: target.into(), disabled: false },
-            Some(std::net::IpAddr::V6(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/128"), target: target.into(), disabled: false },
-            None => Rule { kind: RuleKind::DomainSuffix, value: l.domain.clone(), target: target.into(), disabled: false },
+        let mut rule = match kova_core::smart::parse_ip(&l.domain) {
+            Some(std::net::IpAddr::V4(ip)) => Rule::new(RuleKind::IpCidr, format!("{ip}/32"), target),
+            Some(std::net::IpAddr::V6(ip)) => Rule::new(RuleKind::IpCidr, format!("{ip}/128"), target),
+            None => Rule::new(RuleKind::DomainSuffix, l.domain.clone(), target),
         };
         self.smart.forget(domain);
         self.apply_settings(move |s| {
-            s.core.custom_rules.retain(|r| !(r.kind == rule.kind && r.value == rule.value));
+            remove_replaced_rules(&mut s.core.custom_rules, &mut rule);
             // On top, like every new rule.
             s.core.custom_rules.insert(0, rule);
         })
@@ -3411,14 +3562,14 @@ impl Engine {
             kova_core::smart::Route::Proxy => PROXY,
             kova_core::smart::Route::Direct => "DIRECT",
         };
-        let rule = match kova_core::smart::parse_ip(&s.domain) {
-            Some(std::net::IpAddr::V4(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/32"), target: target.into(), disabled: false },
-            Some(std::net::IpAddr::V6(ip)) => Rule { kind: RuleKind::IpCidr, value: format!("{ip}/128"), target: target.into(), disabled: false },
-            None => Rule { kind: RuleKind::DomainSuffix, value: s.domain.clone(), target: target.into(), disabled: false },
+        let mut rule = match kova_core::smart::parse_ip(&s.domain) {
+            Some(std::net::IpAddr::V4(ip)) => Rule::new(RuleKind::IpCidr, format!("{ip}/32"), target),
+            Some(std::net::IpAddr::V6(ip)) => Rule::new(RuleKind::IpCidr, format!("{ip}/128"), target),
+            None => Rule::new(RuleKind::DomainSuffix, s.domain.clone(), target),
         };
         self.apply_settings(move |settings| {
             let rules = &mut settings.core.custom_rules;
-            rules.retain(|r| !(r.kind == rule.kind && r.value == rule.value));
+            remove_replaced_rules(rules, &mut rule);
             let at = rules.iter().position(|r| !r.disabled && r.log_key() == s.rule).unwrap_or(0);
             rules.insert(at, rule);
         })
@@ -4102,6 +4253,17 @@ impl Engine {
         self.api().await
     }
 
+    #[cfg(windows)]
+    pub(crate) async fn active_fake_ip_tun(&self) -> bool {
+        let run = self.run.lock().await;
+        let st = self.status();
+        // The running config includes any DNS section kept from an imported profile.
+        // Skip the diagnostic if there is no tracked config for this run.
+        st.running && st.tun_active
+            && run.as_ref().and_then(|r| r.live.as_deref())
+                .is_some_and(|live| mihomo_fake_ip_enabled(&live.config))
+    }
+
     async fn api(&self) -> Option<Mihomo> {
         self.run.lock().await.as_ref().and_then(|r| r.api.clone())
     }
@@ -4209,6 +4371,34 @@ fn shoes_drop_reason(available: bool, failure: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Engine, parse_log, live_favorites, shoes_drop_reason};
+
+    #[test]
+    fn confirms_fake_ip_from_the_merged_mihomo_config() {
+        use super::{RuntimeOptions, gen_mihomo, mihomo_fake_ip_enabled};
+
+        let clash_fake_ip = "dns: {enable: true, enhanced-mode: fake-ip}";
+        let clash_redir = "dns: {enable: true, enhanced-mode: redir-host}";
+        let clash_disabled = "dns: {enable: false, enhanced-mode: fake-ip}";
+        let mut opts = RuntimeOptions::default();
+        let confirmed = |clash: &str, opts: &RuntimeOptions| {
+            mihomo_fake_ip_enabled(&gen_mihomo::merge_clash(clash, opts).unwrap())
+        };
+
+        assert!(confirmed(clash_fake_ip, &opts));
+        assert!(!confirmed(clash_redir, &opts));
+        assert!(!confirmed(clash_disabled, &opts));
+        assert!(confirmed("{}", &opts));
+
+        opts.dns.fake_ip = false;
+        assert!(confirmed(clash_fake_ip, &opts));
+        opts.dns.override_profile = true;
+        assert!(!confirmed(clash_fake_ip, &opts));
+        opts.dns.fake_ip = true;
+        assert!(confirmed(clash_redir, &opts));
+
+        assert!(!mihomo_fake_ip_enabled("dns: {enhanced-mode: fake-ip}"));
+        assert!(!mihomo_fake_ip_enabled("dns: ["));
+    }
 
     #[test]
     fn a_proxy_port_taken_for_udp_alone_is_reported() {
@@ -4613,7 +4803,7 @@ rules:
         use kova_core::options::{Rule, RuleKind};
         let dir = tempfile::tempdir().unwrap();
         let e = Engine::new(dir.path()).unwrap();
-        let rule = |value: &str| Rule { kind: RuleKind::IpCidr, value: value.into(), target: "DIRECT".into(), disabled: false };
+        let rule = |value: &str| Rule::new(RuleKind::IpCidr, value, "DIRECT");
         let mut settings = crate::store::Settings { system_proxy: false, ..Default::default() };
         settings.core.custom_rules = vec![rule("10.0.0.0/08"), rule("2001:db8::/+32")];
         let b = crate::backup::Backup { kova: "0.0.0".into(), created: 1, settings, profiles: vec![] };
@@ -5532,6 +5722,218 @@ mod update_tests {
     }
 
     #[tokio::test]
+    async fn specific_rules_fall_back_after_a_subscription_update() {
+        use super::{CorePreference, PROXY, Rule, RuleKind, RuntimeOptions, gen_xray};
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        quiet_settings(&e);
+        let (base, pages) = site().await;
+        set(&pages, "/sub", "trojan://pw@a.example:443#Same\ntrojan://pw@b.example:443#Same\n");
+        let p = e.add_profile(&format!("{base}/sub"), None).await.unwrap();
+        let choices = e.rule_servers().unwrap();
+        assert_eq!(choices.len(), 2);
+        let (picked, label) = choices.iter().find(|(_, name)| name.as_str() == "Same 2").unwrap();
+        let server = format!("{picked}/{label}");
+        let mut settings = e.settings();
+        settings.core.custom_rules = vec![
+            Rule { kind: RuleKind::Domain, value: "site.example".into(), target: PROXY.into(), server: Some(server.clone()), disabled: false, note: None, group: None },
+            Rule { kind: RuleKind::ProcessName, value: "game.exe".into(), target: PROXY.into(), server: Some(server.clone()), disabled: false, note: None, group: None },
+        ];
+        e.update_settings(settings).await.unwrap();
+
+        let configs = |name: Option<&str>| {
+            let (profile, body, nodes) = e.active().unwrap();
+            let opts = RuntimeOptions { rule_profile: profile.id, ..e.settings().core };
+            let plan = super::compat::plan(&nodes, CorePreference::Auto);
+            let mihomo = super::mihomo_config(profile.format, &body, &nodes, &plan, &Default::default(), &opts, false).unwrap();
+            let xray = gen_xray::full(&nodes, &super::Selection::Auto, &opts);
+            let expected = name.unwrap_or(PROXY);
+            assert!(mihomo.contains(&format!("DOMAIN,site.example,{expected}")), "{mihomo}");
+            assert!(mihomo.contains(&format!("PROCESS-NAME,game.exe,{expected}")), "{mihomo}");
+            let json: serde_json::Value = serde_json::from_str(&xray).unwrap();
+            for rule in &json["routing"]["rules"].as_array().unwrap()[..2] {
+                if let Some(name) = name {
+                    assert_eq!(rule["outboundTag"], format!("node:{name}"));
+                } else {
+                    assert_eq!(rule["balancerTag"], kova_core::options::AUTO);
+                }
+            }
+        };
+        configs(Some("Same 2"));
+
+        // Removing the first server changes the remaining server's generated name.
+        set(&pages, "/sub", "trojan://pw@b.example:443#Same\n");
+        e.update_profile(&p.id).await.unwrap();
+        assert_eq!(e.rule_servers().unwrap()[picked], "Same");
+        configs(Some("Same"));
+
+        // Distinct names cannot disambiguate identical connection settings.
+        set(&pages, "/sub", "trojan://pw@b.example:443#Same\ntrojan://pw@b.example:443#Alias\n");
+        e.update_profile(&p.id).await.unwrap();
+        assert!(!e.rule_servers().unwrap().contains_key(picked));
+        configs(None);
+
+        // A different server can reuse the saved name.
+        set(&pages, "/sub", "trojan://pw@a.example:443#Same%202\n");
+        e.update_profile(&p.id).await.unwrap();
+        assert!(!e.rule_servers().unwrap().contains_key(picked));
+        assert!(e.settings().core.custom_rules.iter().all(|r| r.target == PROXY && r.server.as_deref() == Some(server.as_str())));
+        configs(None);
+    }
+
+    fn xray_tls_import(name: &str, protocol: &str) -> String {
+        serde_json::json!({"outbounds": [{
+            "tag": name, "protocol": protocol, "settings": {
+                "address": "example.com", "port": 443, "password": "test", "id": "b831381d-6324-4d53-ad4f-8cda48b30811"
+            },
+            "streamSettings": {"security": "tls", "tlsSettings": {
+                "serverName": "example.com", "disableSystemRoot": true, "certificates": [
+                    {"usage": "verify", "certificate": ["test root"]},
+                    {"usage": "encipherment", "certificate": ["test client"], "key": ["test key"]},
+                    {"certificateFile": "some-file.pem"}
+                ]
+            }}
+        }]}).to_string()
+    }
+
+    #[tokio::test]
+    async fn local_xray_consent_controls_the_generated_outbound() {
+        use super::{ProfileImport, gen_xray};
+        use kova_core::{RuntimeOptions, compat};
+        use serde_json::Value;
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        for protocol in ["vless", "trojan"] {
+            let source = xray_tls_import(protocol, protocol);
+            for allow in [true, false] {
+                let ProfileImport::NeedsConsent(preview) = e.begin_profile_import(&source, None).await.unwrap() else {
+                    panic!("the inline certificates need consent");
+                };
+                assert_eq!(preview.authorities(), 2);
+                let profile = e.finish_profile_import(preview, allow).await.unwrap();
+                let body = e.profile_content(&profile.id).unwrap();
+                let nodes = e.stored_profile_nodes(&profile.id).unwrap();
+                let plan = compat::plan(&nodes, compat::CorePreference::Auto);
+                assert_eq!(plan.needs_sidecar(), allow);
+                let approved_xray_authorities = e.approved_xray_body(&profile, &body);
+                assert_eq!(approved_xray_authorities, allow);
+                let opts = RuntimeOptions { approved_xray_authorities, ..Default::default() };
+                let mut configs = vec![gen_xray::full(&nodes, &gen_xray::Selection::Auto, &opts)];
+                if plan.needs_sidecar() {
+                    configs.push(gen_xray::sidecar(&[(&nodes[0], 1234)], &opts));
+                }
+                for config in configs {
+                    let config: Value = serde_json::from_str(&config).unwrap();
+                    let outbound = &config["outbounds"][0];
+                    assert_eq!(outbound["protocol"], protocol);
+                    let tls = &outbound["streamSettings"]["tlsSettings"];
+                    assert_eq!(tls["serverName"], "example.com");
+                    if allow {
+                        assert_eq!(tls["certificates"].as_array().unwrap().len(), 2);
+                        assert_eq!(tls["disableSystemRoot"], true);
+                    } else {
+                        assert!(tls.get("certificates").is_none());
+                        assert!(tls.get("disableSystemRoot").is_none());
+                    }
+                    assert!(!config.to_string().contains("some-file.pem"));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_xray_bodies_keep_their_core_and_cannot_gain_unapproved_trust() {
+        use super::{ProfileImport, gen_xray};
+        use kova_core::{RuntimeOptions, compat};
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let source = xray_tls_import("Legacy", "trojan");
+        let legacy = e.add_profile(&source, None).await.unwrap();
+        // A pre-consent release stored the original text without a separate approval.
+        e.paths.write_body(&legacy.id, &source).unwrap();
+        drop(e);
+
+        let e = Engine::new(dir.path()).unwrap();
+        let (profile, body, nodes) = e.active().unwrap();
+        assert_eq!(body, source);
+        assert!(!compat::plan(&nodes, compat::CorePreference::Auto).needs_sidecar());
+        let approved_xray_authorities = e.approved_xray_body(&profile, &body);
+        assert!(!approved_xray_authorities);
+        let opts = RuntimeOptions { own_profile: true, approved_xray_authorities, ..Default::default() };
+        let config = gen_xray::full(&nodes, &gen_xray::Selection::Auto, &opts);
+        assert!(!config.contains("certificates") && !config.contains("disableSystemRoot"));
+
+        let ProfileImport::NeedsConsent(preview) = e.begin_profile_import(&source, None).await.unwrap() else { panic!("expected a review") };
+        let approved = e.finish_profile_import(preview, true).await.unwrap();
+        drop(e);
+
+        let e = Engine::new(dir.path()).unwrap();
+        assert!(e.approved_xray_body(&approved, &source));
+        e.save_profile_content(&approved.id, &source).await.unwrap();
+        assert!(e.approved_xray_body(&approved, &source));
+        let edited = xray_tls_import("Edited", "trojan");
+        e.save_profile_content(&approved.id, &edited).await.unwrap();
+        assert!(!e.approved_xray_body(&approved, &edited));
+        e.save_profile_content(&approved.id, &source).await.unwrap();
+        assert!(!e.approved_xray_body(&approved, &source));
+        assert!(!compat::plan(&e.stored_profile_nodes(&approved.id).unwrap(), compat::CorePreference::Auto).needs_sidecar());
+    }
+
+    #[tokio::test]
+    async fn restoring_a_backup_requires_xray_approval_on_this_device() {
+        use super::ProfileImport;
+        use kova_core::compat;
+
+        let from_dir = tempfile::tempdir().unwrap();
+        let from = Engine::new(from_dir.path()).unwrap();
+        let body = xray_tls_import("Backup", "trojan");
+        let ProfileImport::NeedsConsent(preview) = from.begin_profile_import(&body, None).await.unwrap() else { panic!("expected a review") };
+        from.finish_profile_import(preview, true).await.unwrap();
+        let backup = from.export_backup(None).unwrap();
+
+        for allow in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let to = Engine::new(dir.path()).unwrap();
+            let restore = crate::backup::read(&backup, None).unwrap().prepare_restore().unwrap();
+            assert_eq!(restore.authorities(), 2);
+            assert_eq!(to.restore_backup(restore, false, allow).await.unwrap(), (1, 0));
+            let (profile, body, nodes) = to.active().unwrap();
+            assert_eq!(to.approved_xray_body(&profile, &body), allow);
+            assert_eq!(compat::plan(&nodes, compat::CorePreference::Auto).needs_sidecar(), allow);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_xray_import_and_refresh_store_no_inline_tls_certificates() {
+        use crate::engine::ProfileImport;
+        use kova_core::subscription::Format;
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", xray_tls_import("First", "vless"));
+        let ProfileImport::Added(profile) = e.begin_profile_import(&format!("{base}/sub"), None).await.unwrap() else {
+            panic!("a remote profile cannot ask to install roots");
+        };
+        assert_eq!(profile.format, Format::Xray);
+        assert!(!e.profile_content(&profile.id).unwrap().contains("certificates"));
+        assert_eq!(e.profile_nodes(&profile.id).unwrap()[0].name, "First");
+
+        set(&pages, "/sub", xray_tls_import("Refreshed", "trojan"));
+        e.update_profile(&profile.id).await.unwrap();
+        let stored = e.profile_content(&profile.id).unwrap();
+        assert!(!stored.contains("certificates") && !stored.contains("disableSystemRoot"));
+        assert!(stored.contains("serverName"));
+        let nodes = kova_core::subscription::parse(&stored).unwrap().nodes;
+        let effective = super::gen_xray::full(&nodes, &super::gen_xray::Selection::Auto, &kova_core::RuntimeOptions::default());
+        assert!(!effective.contains("certificates") && !effective.contains("disableSystemRoot"));
+        assert_eq!(e.profile_nodes(&profile.id).unwrap()[0].name, "Refreshed");
+    }
+
+    #[tokio::test]
     async fn an_update_reconnects_only_when_the_servers_changed() {
         let dir = tempfile::tempdir().unwrap();
         let e = Engine::new(dir.path()).unwrap();
@@ -5969,13 +6371,13 @@ mod routing_data_tests {
         let before = e.settings();
         let refused = change(&e, |c| c.presets.push(Preset::ProxyBlockedRu)).await.unwrap_err().to_string();
         assert!(refused.starts_with("Nothing was changed.") && refused.contains("geosite:ru-blocked") && refused.contains("runetfreedom"), "{refused}");
-        let refused = change(&e, |c| c.custom_rules.push(Rule { kind: RuleKind::Geosite, value: "no-such-list".into(), target: "REJECT".into(), disabled: false })).await.unwrap_err();
+        let refused = change(&e, |c| c.custom_rules.push(Rule::new(RuleKind::Geosite, "no-such-list", "REJECT"))).await.unwrap_err();
         assert!(refused.to_string().contains("geosite:no-such-list"), "{refused}");
         assert_eq!(e.settings(), before);
         assert_eq!(Engine::new(dir.path()).unwrap().settings(), before, "nothing was saved");
         // What the data has can be turned on, and other settings change as ever.
         change(&e, |c| c.presets = vec![Preset::DirectRu]).await.unwrap();
-        change(&e, |c| c.custom_rules.push(Rule { kind: RuleKind::Geoip, value: "RU".into(), target: "DIRECT".into(), disabled: false })).await.unwrap();
+        change(&e, |c| c.custom_rules.push(Rule::new(RuleKind::Geoip, "RU", "DIRECT"))).await.unwrap();
         change(&e, |c| c.mixed_port = 7999).await.unwrap();
     }
 
@@ -5985,7 +6387,7 @@ mod routing_data_tests {
     async fn a_rule_switched_off_needs_no_routing_data() {
         let dir = tempfile::tempdir().unwrap();
         let e = engine(dir.path());
-        let off = Rule { kind: RuleKind::Geosite, value: "no-such-list".into(), target: "REJECT".into(), disabled: true };
+        let off = Rule { kind: RuleKind::Geosite, value: "no-such-list".into(), target: "REJECT".into(), disabled: true, server: None, note: None, group: None };
         change(&e, |c| c.custom_rules.push(off.clone())).await.unwrap();
         assert_eq!(e.settings().core.custom_rules, std::slice::from_ref(&off));
         assert!(e.check_geodata(&e.settings().core).await.is_ok());
@@ -5995,7 +6397,7 @@ mod routing_data_tests {
         assert!(refused.to_string().contains("geosite:no-such-list"), "{refused}");
         assert!(e.settings().core.custom_rules[0].disabled, "nothing was changed");
         // A rule that can't be read is the same: kept while off, refused when switched on.
-        change(&e, |c| c.custom_rules[0] = Rule { kind: RuleKind::IpCidr, value: "nonsense".into(), target: "DIRECT".into(), disabled: true }).await.unwrap();
+        change(&e, |c| c.custom_rules[0] = Rule { kind: RuleKind::IpCidr, value: "nonsense".into(), target: "DIRECT".into(), disabled: true, server: None, note: None, group: None }).await.unwrap();
         let refused = change(&e, |c| c.custom_rules[0].disabled = false).await.unwrap_err();
         assert!(refused.to_string().contains("can't be used"), "{refused}");
     }
@@ -6093,7 +6495,7 @@ mod suggestion_tests {
     async fn an_accepted_suggestion_goes_right_above_the_users_rule() {
         let dir = tempfile::tempdir().unwrap();
         let e = Engine::new(dir.path()).unwrap();
-        let rule = |kind, value: &str, target: &str| Rule { kind, value: value.into(), target: target.into(), disabled: false };
+        let rule = |kind, value: &str, target: &str| Rule::new(kind, value, target);
         let mut s = e.settings();
         s.system_proxy = false;
         s.core.custom_rules = vec![rule(RuleKind::DomainSuffix, "a.example", PROXY), rule(RuleKind::Geosite, "category-games", "DIRECT")];
@@ -6130,7 +6532,7 @@ mod suggestion_tests {
     async fn a_rule_switched_off_is_not_the_one_a_suggestion_is_about() {
         let dir = tempfile::tempdir().unwrap();
         let e = Engine::new(dir.path()).unwrap();
-        let rule = |value: &str, disabled| Rule { kind: RuleKind::DomainSuffix, value: value.into(), target: "DIRECT".into(), disabled };
+        let rule = |value: &str, disabled| Rule { kind: RuleKind::DomainSuffix, value: value.into(), target: "DIRECT".into(), disabled, server: None, note: None, group: None };
         let mut s = e.settings();
         s.system_proxy = false;
         s.core.custom_rules = vec![rule("same.example", true), rule("other.example", false), rule("same.example", false)];

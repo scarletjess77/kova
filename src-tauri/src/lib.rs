@@ -10,6 +10,7 @@ mod i18n;
 mod links;
 mod logfile;
 mod receive;
+mod import;
 #[cfg(desktop)]
 mod shortcuts;
 mod updates;
@@ -177,8 +178,14 @@ async fn receive_start(app: AppHandle, engine: Eng<'_>) -> R<receive::Receiving>
 }
 
 #[tauri::command]
-fn receive_stop() {
-    receive::stop();
+fn receive_stop(id: String) {
+    receive::stop(Some(&id));
+}
+
+#[tauri::command]
+async fn receive_finish(engine: Eng<'_>, session: String, id: String, allow_authorities: bool) -> R<Profile> {
+    let import = receive::take_consent(&session, &id)?;
+    engine.finish_profile_import(import, allow_authorities).await
 }
 
 /// Android: the installed apps, for choosing which go through the VPN.
@@ -281,6 +288,11 @@ async fn save_profile_content(engine: Eng<'_>, id: String, text: String) -> R<()
 #[tauri::command]
 fn profile_nodes(engine: Eng, id: String) -> R<Vec<NodeView>> {
     engine.profile_nodes(&id)
+}
+
+#[tauri::command]
+fn rule_servers(engine: Eng) -> R<kova_core::rule_target::ServerTargets> {
+    engine.rule_servers()
 }
 
 #[tauri::command]
@@ -1249,6 +1261,7 @@ pub fn run() {
             shortcuts::setup(app.handle(), &engine.paths.root);
             app.manage(updates::PendingUpdate::default());
             app.manage(backup::Opened::default());
+            app.manage(import::Pending::<kova_engine::engine::ProfileConsent>::default());
             links::setup(app);
             let handle = app.handle().clone();
             forward_events(handle.clone(), engine.clone());
@@ -1279,6 +1292,7 @@ pub fn run() {
             lan_address,
             receive_start,
             receive_stop,
+            receive_finish,
             updates::install_update,
             learned_sites,
             forget_learned,
@@ -1291,6 +1305,9 @@ pub fn run() {
             disconnect,
             save_settings,
             add_profile,
+            import::begin_profile_import,
+            import::finish_profile_import,
+            import::cancel_profile_import,
             update_profile,
             update_all_profiles,
             remove_profile,
@@ -1300,6 +1317,7 @@ pub fn run() {
             get_profile_content,
             save_profile_content,
             profile_nodes,
+            rule_servers,
             node_details,
             get_proxies,
             select_proxy,
@@ -1326,6 +1344,7 @@ pub fn run() {
             backup::backup_save,
             backup::backup_open,
             backup::backup_restore,
+            backup::backup_cancel,
             backup::pick_text_file,
             geodata_info,
             update_geodata,

@@ -41,6 +41,32 @@ pub fn parse_link(s: &str) -> Result<Node, LinkError> {
     }
 }
 
+/// Rewrite only the query value that supplied the parsed XHTTP options.
+pub(crate) fn without_certificate_authorities(line: &str) -> Option<(usize, String)> {
+    let Transport::Xhttp { extra: Some(mut extra), .. } = parse_link(line).ok()?.transport else { return None };
+    let count = crate::xray_json::remove_certificate_authorities(&mut extra);
+    if count == 0 {
+        return None;
+    }
+
+    let (address, query) = line.trim_end().split('#').next()?.split_once('?')?;
+    let mut offset = address.len() + 1;
+    let mut value_range = None;
+    for pair in query.split('&') {
+        if let Some((key, value)) = pair.split_once('=')
+            && decode(key).eq_ignore_ascii_case("extra")
+        {
+            let start = offset + key.len() + 1;
+            // The URI reader uses the last occurrence of a query key.
+            value_range = Some(start..start + value.len());
+        }
+        offset += pair.len() + 1;
+    }
+    let mut stripped = line.to_string();
+    stripped.replace_range(value_range?, &utf8_percent_encode(&extra.to_string(), NON_ALPHANUMERIC).to_string());
+    Some((count, stripped))
+}
+
 // ---------------------------------------------------------------------------------------
 // Generic URI pieces
 

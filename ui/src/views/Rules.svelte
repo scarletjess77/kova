@@ -1,11 +1,17 @@
 <script lang="ts">
+  import { save as saveDialog } from '@tauri-apps/plugin-dialog';
   import { onDestroy } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
   import { api, type Learned, type Preset, type Rule, type RuleHits, type RuleKind, type Suggestion, type TorrentRoute } from '../lib/api';
   import { countryCode, fmtAgo } from '../lib/format';
-  import { i18n, t } from '../lib/i18n.svelte';
+  import { i18n, t, tn } from '../lib/i18n.svelte';
+  import { coveringRules, readRuleFile, RULE_FILE_LIMIT, sameRules, writeRuleFile } from '../lib/rulelist';
+  import { missingServer, serverName, serverValue, serverWarning } from '../lib/rule-targets';
   import { app } from '../lib/state.svelte';
+  import { saveTextDocument } from '../lib/themefile';
   import AppRules from '../components/AppRules.svelte';
   import Icon from '../components/Icon.svelte';
+  import Modal from '../components/Modal.svelte';
   import RouteLookup from '../components/RouteLookup.svelte';
 
   let PRESETS = $derived<{ id: Preset; title: string; desc: string; needs?: 'runetfreedom' }[]>([
@@ -28,7 +34,7 @@
 
   let kind = $state<RuleKind>('domain-suffix');
   let value = $state('');
-  let target = $state('Proxy');
+  let routeChoice = $state('route:Proxy');
   let routingApps = $state(false);
 
   // Edits here wait for Apply (each one would restart the connection), so the page shows
@@ -38,11 +44,149 @@
   // Countries the active profile has servers in: a rule can send a site through the
   // fastest of them (`country:US`; the engine makes the group).
   let countries = $derived([...new Set([...Object.keys(app.proxies.proxies), ...Object.keys(app.nodes)].map(countryCode).filter((c): c is string => !!c))].sort());
-  let targets = $derived(['Proxy', 'DIRECT', 'REJECT', ...countries.map((c) => `country:${c}`), ...app.proxies.groups.map((g) => g.name).filter((g) => !['Proxy', 'GLOBAL'].includes(g) && !g.endsWith(' · fastest'))]);
+  let targets = $derived([...new Set(['Proxy', 'DIRECT', 'REJECT', ...countries.map((c) => `country:${c}`), ...app.proxies.groups.map((g) => g.name).filter((g) => g !== 'GLOBAL' && !g.endsWith(' · fastest'))])]);
+  let serverTargets = $state<Record<string, string> | null>(null);
+  let servers = $derived(Object.entries(serverTargets ?? {}).sort((a, b) => a[1].localeCompare(b[1])));
+  let target = $derived(routeChoice?.startsWith('route:') ? routeChoice.slice('route:'.length) : undefined);
+  let server = $derived(serverValue(routeChoice, serverTargets));
+
+  $effect(() => {
+    void app.profiles; // refreshed after subscriptions change
+    void app.settings?.active_profile;
+    void app.settings?.combined_skip;
+    void app.settings?.core.hidden_countries;
+    void app.settings?.core.hidden_protocols;
+    void app.status.running;
+    void app.status.dropped;
+    let current = true;
+    serverTargets = null;
+    void api.ruleServers().then((serverList) => {
+      if (current) serverTargets = serverList;
+    }).catch(() => {});
+    return () => { current = false; };
+  });
+
   function targetLabel(x: string): string {
     if (x === 'Proxy') return t('Proxy (main group)');
     const c = x.startsWith('country:') ? x.slice(8) : null;
     return c ? t('Fastest in {country}', { country: c }) : x;
+  }
+
+  let search = $state('');
+  let query = $derived(search.trim().toLowerCase());
+  const foldedGroups = new SvelteSet<string>();
+  const matches = (r: Rule) => [r.kind, KIND_LABEL[r.kind], r.value, r.target, targetLabel(r.target), serverName(r.server, serverTargets), r.note, r.group]
+    .some((value) => value?.toLowerCase().includes(query));
+  let groups = $derived([...new Set(rules.map((r) => r.group).filter((g): g is string => !!g))]);
+  // Keep the full list's positions for every action and count. Search includes folded groups.
+  let visible = $derived(rules.map((r, i) => ({ r, i })).filter(({ r }) =>
+    query ? matches(r) : !r.group || !foldedGroups.has(r.group)));
+  let canReorder = $derived(!query && visible.length === rules.length);
+
+  function foldGroup(group: string) {
+    endDrag();
+    if (!foldedGroups.delete(group)) foldedGroups.add(group);
+  }
+
+  let editRow = $state.raw<{ i: number; rule: Rule } | null>(null);
+  let note = $state('');
+  let group = $state('');
+  function editDetails(i: number) {
+    const rule = rules[i];
+    note = rule.note ?? '';
+    group = rule.group ?? '';
+    editRow = { i, rule };
+  }
+
+  function saveDetails() {
+    if (!editRow) return;
+    const { i, rule } = editRow;
+    const current = rules[i];
+    editRow = null;
+    if (!current || !sameRules([current], [rule])) {
+      app.notify(t('The rule changed. Open its details again.'));
+      return;
+    }
+    app.stageRules((x) => {
+      const r = x.core.custom_rules[i];
+      if (note !== (r.note ?? '')) r.note = note || undefined;
+      if (group !== (r.group ?? '')) r.group = group.trim() || undefined;
+    });
+  }
+
+  let fileInput = $state<HTMLInputElement>();
+  let fileBusy = $state(false);
+  let imported = $state.raw<Rule[] | null>(null);
+
+  async function exportRules() {
+    const text = writeRuleFile(rules);
+    if (new TextEncoder().encode(text).length > RULE_FILE_LIMIT) {
+      app.notify(t('The rules file is larger than 8 MB.'));
+      return;
+    }
+    fileBusy = true;
+    try {
+      const name = 'kova-rules.json';
+      const saved = await app.run(async () => {
+        const path = app.mobile ? null : await saveDialog({ defaultPath: name, filters: [{ name: t('Kova rules file'), extensions: ['json'] }] });
+        if (!app.mobile && !path) return false;
+        return saveTextDocument(path, name, text);
+      });
+      if (saved) app.notify(t('Rules exported'));
+    } finally {
+      fileBusy = false;
+    }
+  }
+
+  function loadRulesFile(text: string) {
+    try {
+      imported = readRuleFile(text);
+    } catch (e) {
+      app.notify(e instanceof Error && e.message === 'newer'
+        ? t('This rules file was made by a newer Kova. Update Kova to use it.')
+        : t('This isn’t a Kova rules file.'));
+    }
+  }
+
+  async function importRules() {
+    if (!app.mobile) {
+      fileInput?.click();
+      return;
+    }
+    fileBusy = true;
+    try {
+      const text = await app.run(() => api.pickTextFile());
+      if (text != null) loadRulesFile(text);
+    } finally {
+      fileBusy = false;
+    }
+  }
+
+  async function readPickedFile(input: HTMLInputElement) {
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    if (file.size > RULE_FILE_LIMIT) {
+      app.notify(t('The rules file is larger than 8 MB.'));
+      return;
+    }
+    fileBusy = true;
+    try {
+      const text = await app.run(() => file.text());
+      if (text !== undefined) loadRulesFile(text);
+    } finally {
+      fileBusy = false;
+    }
+  }
+
+  function stageImportedRules() {
+    const list = imported;
+    if (!list) return;
+    imported = null;
+    endDrag();
+    foldedGroups.clear();
+    search = '';
+    app.stageRules((x) => (x.core.custom_rules = list));
   }
 
   // AI services block Russia and some other countries: one rule sends them all abroad.
@@ -84,6 +228,9 @@
     try { localStorage.setItem(OPEN_KEY, JSON.stringify(openRows)); } catch { /* closed again next time */ }
   }
   let isClash = $derived(app.activeProfile?.format === 'clash');
+  let covering = $derived(coveringRules(rules, !isClash));
+  let usesServerRules = $derived(!isClash || !!s?.core.apply_rules_to_clash_profiles
+    || (app.activeProfile?.core === 'xray' && app.platform !== 'android'));
 
   function togglePreset(p: Preset) {
     app.stageRules((x) => {
@@ -97,8 +244,8 @@
 
   function add() {
     const v = value.trim();
-    if (!v) return;
-    const rule: Rule = { kind, value: v, target };
+    if (!v || (!target && !server)) return;
+    const rule: Rule = { kind, value: v, target: target ?? 'Proxy', server };
     // On top: the newest rule wins over older ones that match the same sites.
     app.stageRules((x) => (x.core.custom_rules = [rule, ...x.core.custom_rules]));
     value = '';
@@ -129,7 +276,7 @@
   const tableTop = () => tbody?.getBoundingClientRect().top ?? 0;
 
   function grab(e: PointerEvent, i: number) {
-    if (e.button !== 0 || !tbody) return;
+    if (e.button !== 0 || !tbody || !canReorder) return;
     e.preventDefault();
     const grip = e.currentTarget as HTMLElement;
     grip.setPointerCapture(e.pointerId);
@@ -167,7 +314,7 @@
   function onUp() {
     const d = drag;
     endDrag();
-    if (d && d.to !== d.from) {
+    if (d && d.to !== d.from && canReorder) {
       const next = [...rules];
       const [moved] = next.splice(d.from, 1);
       next.splice(d.to, 0, moved);
@@ -207,7 +354,7 @@
   }
 
   function gripKey(e: KeyboardEvent, k: number) {
-    if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+    if (canReorder && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       e.preventDefault();
       move(k, e.key === 'ArrowUp' ? -1 : 1);
     }
@@ -395,10 +542,15 @@
         {#each KINDS as [k, l] (k)}<option value={k}>{l}</option>{/each}
       </select>
       <input class="input mono" bind:value={value} placeholder={KINDS.find((k) => k[0] === kind)?.[2]} aria-label={t('Value')} />
-      <select class="input" bind:value={target} aria-label={t('Send to')}>
-        {#each targets as x (x)}<option value={x}>{targetLabel(x)}</option>{/each}
+      <select class="input" bind:value={routeChoice} aria-label={t('Send to')}>
+        {#each targets as x (x)}<option value={`route:${x}`}>{targetLabel(x)}</option>{/each}
+        {#if servers.length}
+          <optgroup label={t('This server')}>
+            {#each servers as [key, name] (key)}<option value={key}>{name}</option>{/each}
+          </optgroup>
+        {/if}
       </select>
-      <button class="btn primary" type="submit" disabled={!value.trim()}><Icon name="plus" />{t('Add rule')}</button>
+      <button class="btn primary" type="submit" disabled={!value.trim() || (!target && !server)}><Icon name="plus" />{t('Add rule')}</button>
     </form>
     {#if !hasAiRule && countries.length}
       <div class="ai">
@@ -409,29 +561,64 @@
         <button class="btn" onclick={addAiRule}><Icon name="plus" />{t('Add rule')}</button>
       </div>
     {/if}
-    {#if rules.length}
+    <div class="rule-tools">
+      <label class="search">
+        <Icon name="search" />
+        <input class="input" type="search" bind:value={search} oninput={endDrag} placeholder={t('Search rules')} aria-label={t('Search rules')} />
+      </label>
+      <div class="actions">
+        <input type="file" accept=".json,application/json" hidden bind:this={fileInput} onchange={(e) => readPickedFile(e.currentTarget)} />
+        <button class="btn" disabled={fileBusy} onclick={importRules}>{t('Import rules…')}</button>
+        <button class="btn" disabled={fileBusy} onclick={exportRules}>{t('Export rules…')}</button>
+      </div>
+    </div>
+    {#if groups.length && !query}
+      <div class="rule-groups" role="group" aria-label={t('Rule groups')}>
+        {#each groups as name (name)}
+          <button class="chip group-toggle" aria-expanded={!foldedGroups.has(name)} onclick={() => foldGroup(name)}>
+            <Icon name="chevron" /><span title={name} dir="auto">{name}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+    {#if visible.length}
       <div class="twrap list">
         <table class="own">
           <thead><tr><th></th><th>#</th><th>{t('On')}</th><th>{t('Match')}</th><th>{t('Value')}</th><th>{t('Send to')}</th>{#if counted}<th>{t('Matches')}</th>{/if}<th></th></tr></thead>
           <tbody bind:this={tbody}>
-            {#each rules as r, i (i)}
+            {#each visible as { r, i } (i)}
               {@const n = app.hitsAt(i)}
+              {@const earlier = usesServerRules ? covering[i] : undefined}
+              {@const missing = !r.disabled && usesServerRules ? missingServer(r.server, serverTargets) : undefined}
               <tr class:dragging={drag?.from === i} class:moving={drag !== null && drag.from !== i} class:off={r.disabled} style:transform={drag ? `translateY(${shift(i)}px)` : null}>
                 <td class="grip-cell">
-                  <button class="grip" aria-label={t('Move rule {n}: drag, or use the arrow keys', { n: i + 1 })}
+                  <button class="grip" disabled={!canReorder} aria-label={t('Move rule {n}: drag, or use the arrow keys', { n: i + 1 })}
                     onpointerdown={(e) => grab(e, i)} onkeydown={(e) => gripKey(e, i)}><Icon name="grip" /></button>
                 </td>
                 <td class="num muted">{i + 1}</td>
                 <td><button class="switch" role="switch" aria-label={t('Use rule {n}', { n: i + 1 })} aria-checked={!r.disabled} onclick={() => toggle(i)}></button></td>
                 <td class="dim"><span class="rt">{KIND_LABEL[r.kind] ?? r.kind}</span></td>
-                <td class="dim mono small selectable">{r.value}</td>
-                <td class="dim"><span class="pol {polClass(r.target)}">{targetLabel(r.target)}</span></td>
+                <td class="dim">
+                  <span class="mono small selectable">{r.value}</span>
+                  {#if r.group}<span class="rule-meta rule-group" title={r.group}><Icon name="folder" /><bdi>{r.group}</bdi></span>{/if}
+                  {#if r.note}<span class="rule-meta rule-note selectable" title={r.note} dir="auto">{r.note}</span>{/if}
+                  {#if earlier !== undefined}
+                    <span class="rule-meta rule-warning"><Icon name="alert" />{t('Rule {n} matches this traffic first', { n: earlier + 1 })}</span>
+                  {/if}
+                </td>
+                <td class="dim">
+                  <span class="pol {polClass(r.target)}">{(!missing && serverName(r.server, serverTargets)) || targetLabel(r.target)}</span>
+                  {#if missing}<div class="warn-text small">{serverWarning(missing)}</div>{/if}
+                </td>
                 {#if counted}
                   <td class="dim hits">
                     {#if r.disabled || n == null}<span class="muted">–</span>{:else if n === 0}<span class="muted">{t('no matches yet')}</span>{:else}<span class="num">{n.toLocaleString(i18n.lang)}</span>{/if}
                   </td>
                 {/if}
-                <td class="r"><button class="x" onclick={() => remove(i)} aria-label={t('Delete rule {n}', { n: i + 1 })}><Icon name="x" /></button></td>
+                <td class="r"><div class="row-actions">
+                  <button class="x" onclick={() => editDetails(i)} aria-label={t('Edit note and group for rule {n}', { n: i + 1 })} title={t('Edit note and group')}><Icon name="edit" /></button>
+                  <button class="x" onclick={() => remove(i)} aria-label={t('Delete rule {n}', { n: i + 1 })}><Icon name="x" /></button>
+                </div></td>
               </tr>
             {/each}
           </tbody>
@@ -440,8 +627,10 @@
       {#if counted}<p class="hint">{t('Matches are the connections a rule took since you connected or the running configuration last changed, for example by new rules or a subscription update.')}</p>{/if}
       {#if app.status.running && (app.ruleHits?.kind === 'xray' || app.ruleHits?.kind === 'mode')}<p class="hint">{t('Matches are counted while connected with Mihomo in Rule mode.')}</p>{/if}
       {#if app.status.running && app.ruleHits?.kind === 'unused' && app.settings?.core.custom_rules.some((r) => !r.disabled)}<p class="hint">{t('None of your rules is in the running configuration, so nothing is counted.')}{#if isClash && !app.settings?.core.apply_rules_to_clash_profiles} {t('A Clash profile gets them only with “Apply to imported Clash profiles” on.')}{/if}</p>{/if}
-      {#if rules.length > 1}<p class="hint">{t('Drag')} <Icon name="grip" class="inline-grip" /> {t('to change the order, or focus it and press ↑ or ↓. Rules higher up win.')}</p>{/if}
-    {:else}
+      {#if canReorder && rules.length > 1}<p class="hint">{t('Drag')} <Icon name="grip" class="inline-grip" /> {t('to change the order, or focus it and press ↑ or ↓. Rules higher up win.')}</p>{/if}
+    {:else if query}
+      <p class="hint" role="status">{t('No rules match your search')}</p>
+    {:else if !rules.length}
       <p class="hint">{t('No rules of your own yet. Add one to send a site or app through the proxy, direct, or block it.')}</p>
     {/if}
     <div class="prow apply">
@@ -539,7 +728,38 @@
 {/if}
 
 
-{#if routingApps}<AppRules onclose={() => (routingApps = false)} />{/if}
+{#if routingApps}<AppRules {servers} {serverTargets} {usesServerRules} onclose={() => (routingApps = false)} />{/if}
+
+{#if editRow}
+  <Modal title={t('Edit note and group for rule {n}', { n: editRow.i + 1 })} onclose={() => (editRow = null)}>
+    <div class="fld">
+      <label for="rule-note">{t('Rule note')}</label>
+      <textarea class="input" id="rule-note" rows="3" bind:value={note}></textarea>
+    </div>
+    <div class="fld">
+      <label for="rule-group">{t('Rule group')}</label>
+      <input class="input" id="rule-group" list="rule-group-names" placeholder={t('Choose or type a group name')} bind:value={group} />
+      <datalist id="rule-group-names">
+        {#each groups as name (name)}<option value={name}></option>{/each}
+      </datalist>
+    </div>
+    {#snippet footer()}
+      <button class="btn ghost" onclick={() => (editRow = null)}>{t('Cancel')}</button>
+      <button class="btn primary" onclick={saveDetails}>{t('Save')}</button>
+    {/snippet}
+  </Modal>
+{/if}
+
+{#if imported}
+  <Modal title={t('Import rules')} onclose={() => (imported = null)}>
+    <div>{tn(imported.length, 'Replace your rules with {n} rule from this file?', 'Replace your rules with {n} rules from this file?')}</div>
+    <div class="muted">{t('Use Apply to save the imported list.')}</div>
+    {#snippet footer()}
+      <button class="btn ghost" onclick={() => (imported = null)}>{t('Cancel')}</button>
+      <button class="btn primary" onclick={stageImportedRules}>{t('Import')}</button>
+    {/snippet}
+  </Modal>
+{/if}
 
 <style>
   .pending { position: sticky; top: 0; z-index: 3; display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--accent); border-radius: 8px; background: var(--sunk); font-size: 13px; }
@@ -580,17 +800,34 @@
   .ai { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; font-size: 13px; color: var(--muted); }
   .ai .input { width: auto; }
   @container (max-width: 760px) { .add { grid-template-columns: 1fr 1fr; } }
+  .rule-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .rule-tools .search { flex: 1 1 180px; }
+  .rule-tools .search .input { width: 100%; }
+  .rule-groups { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .group-toggle { min-width: 0; max-width: 100%; }
+  .group-toggle span { overflow: hidden; text-overflow: ellipsis; }
+  .group-toggle :global(.i) { flex: none; }
+  .group-toggle[aria-expanded='true'] :global(.i) { transform: rotate(90deg); }
+  .group-toggle[aria-expanded='false'] :global(.i):dir(rtl) { transform: scaleX(-1); }
+  :global(.app.mobile) .group-toggle { min-height: 40px; }
   .list { margin-top: 12px; }
   .small { font-size: 12px; }
   .grip-cell { width: 1%; padding-inline-end: 0; }
   .grip { border: 0; background: none; color: var(--faint); width: 22px; height: 26px; border-radius: 5px; display: grid; place-items: center; cursor: grab; touch-action: none; }
-  .grip:hover { color: var(--fg); background: var(--sunk); }
+  .grip:hover:not(:disabled) { color: var(--fg); background: var(--sunk); }
+  .grip:disabled { visibility: hidden; }
   .grip:active { cursor: grabbing; }
   .grip :global(.i) { width: 16px; height: 16px; stroke-width: 2.8; }
   /* A rule that is switched off is dimmed; its switch and the buttons stay as they are. */
   tr.off td.dim { opacity: .45; }
   .hits { white-space: nowrap; }
-  /* Where the table scrolls sideways (a phone) the delete button stays in reach. */
+  .rule-meta { display: block; max-width: 16rem; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--muted); }
+  .rule-meta :global(.i) { width: 12px; height: 12px; margin-inline-end: 4px; vertical-align: -2px; }
+  .rule-note { white-space: pre; }
+  .rule-warning { color: var(--warn); white-space: normal; }
+  .row-actions { display: flex; justify-content: flex-end; gap: 4px; }
+  :global(.app.mobile) .row-actions .x { width: 34px; min-height: 40px; }
+  /* Where the table scrolls sideways (a phone) the row actions stay in reach. */
   table.own th:last-child, table.own td.r { position: sticky; inset-inline-end: 0; background: var(--panel); }
   tr.dragging td { background: var(--accent-soft); }
   /* The sticky cell has a background of its own: the tint goes over it, as over the rest of the row. */

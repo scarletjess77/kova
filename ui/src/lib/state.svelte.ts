@@ -4,11 +4,13 @@ import { listen } from '@tauri-apps/api/event';
 import { friendly } from './errors';
 import { enableTvNavigation } from './tvnav';
 import { api, COMBINED, errText, type CoreStatus, type EngineEvent, type NodeView, type Profile, type ProxySnapshot, type RuleHits, type Settings, type Status, type UpdateInfo, type DeviceInfo } from './api';
+import { sameRules } from './rulelist';
 import { i18n, isRtl, resolveLang, t, tn } from './i18n.svelte';
 import { resolveTheme } from './themes';
 import { preset, resolve, type Form, type Layout, type Preset } from './layout';
 import { applyLook, type Look } from './look';
 import { loadPicture, type Picture } from './pictures';
+import { serverId } from './rule-targets';
 
 export type View = 'dashboard' | 'proxies' | 'profiles' | 'connections' | 'rules' | 'check' | 'logs' | 'settings';
 export interface LogLine { id: number; time: string; source: string; level: string; message: string }
@@ -22,7 +24,10 @@ type Core = Settings['core'];
 function coreChanges(saved: Core, core: Core): Partial<Core> | null {
   const changed: Record<string, unknown> = {};
   for (const k of Object.keys(core) as (keyof Core)[]) {
-    if (JSON.stringify(core[k]) !== JSON.stringify(saved[k])) changed[k] = core[k];
+    const same = k === 'custom_rules'
+      ? sameRules(core[k], saved[k])
+      : JSON.stringify(core[k]) === JSON.stringify(saved[k]);
+    if (!same) changed[k] = core[k];
   }
   return Object.keys(changed).length ? (changed as Partial<Core>) : null;
 }
@@ -521,6 +526,7 @@ class AppState {
     if (hits?.kind !== 'counts' || !rule) return undefined;
     const running = hits.rules[i];
     if (!running || running.rule.kind !== rule.kind || running.rule.value !== rule.value || running.rule.target !== rule.target) return undefined;
+    if ((serverId(running.rule.server) ?? running.rule.server) !== (serverId(rule.server) ?? rule.server)) return undefined;
     return running.hits;
   }
 

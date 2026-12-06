@@ -47,6 +47,8 @@ pub enum ParseError {
     Empty,
     #[error("invalid Clash config: {0}")]
     Clash(String),
+    #[error("Kova cannot apply all certificates in this Xray import. Remove certificates from unsupported or unused TLS settings and try again")]
+    XrayAuthorities,
 }
 
 /// Detect the format of `body` and extract its nodes.
@@ -88,11 +90,8 @@ pub fn parse(body: &str) -> Result<Parsed, ParseError> {
         return Ok(Parsed { format: Format::Clash, nodes, warnings });
     }
 
-    let text = if body.contains("://") {
-        body.to_string()
-    } else {
-        links::b64_decode(body).and_then(|b| String::from_utf8(b).ok()).unwrap_or_else(|| body.to_string())
-    };
+    let decoded = decoded_links(body);
+    let text = decoded.as_deref().unwrap_or(body);
     let mut nodes = Vec::new();
     let mut warnings = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -102,6 +101,64 @@ pub fn parse(body: &str) -> Result<Parsed, ParseError> {
         }
     }
     finish(Format::Links, &mut nodes, warnings)
+}
+
+/// The count and stripped body for an incoming config that supplies authorities.
+pub fn without_certificate_authorities(body: &str, parsed: &Parsed) -> Result<Option<(usize, String)>, ParseError> {
+    if parsed.format == Format::Clash {
+        return crate::gen_mihomo::without_certificate_authorities(body.trim().trim_start_matches('\u{feff}').trim()).map_err(|e| ParseError::Clash(e.to_string()));
+    }
+    let Some((count, stripped)) = without_xray_certificate_authorities(body, parsed.format) else { return Ok(None) };
+    // Review only a set that can be carried into Kova's generated Xray outbounds.
+    let outgoing: usize = parsed.nodes.iter()
+        .filter(|node| crate::compat::supports(crate::CoreKind::Xray, node))
+        .filter_map(crate::gen_xray::outbound)
+        .map(|outbound| xray_json::outgoing_certificate_authorities(&outbound))
+        .sum();
+    if outgoing != count {
+        return Err(ParseError::XrayAuthorities);
+    }
+    Ok(Some((count, stripped)))
+}
+
+/// Remove Xray authorities from the stored body of a remote subscription.
+pub fn without_xray_certificate_authorities(body: &str, format: Format) -> Option<(usize, String)> {
+    let body = body.trim_start_matches('\u{feff}').trim();
+    match format {
+        Format::Xray => xray_json::without_certificate_authorities(body),
+        Format::Links => {
+            let decoded = decoded_links(body);
+            let text = decoded.as_deref().unwrap_or(body);
+            let mut count = 0;
+            let mut stripped = String::new();
+            for line in text.split_inclusive('\n') {
+                if !line.trim_start().starts_with('#')
+                    && let Some((removed, new_line)) = links::without_certificate_authorities(line)
+                {
+                    count += removed;
+                    stripped.push_str(&new_line);
+                } else {
+                    stripped.push_str(line);
+                }
+            }
+            if count == 0 {
+                return None;
+            }
+            if decoded.is_some() {
+                use base64::Engine as _;
+                stripped = base64::engine::general_purpose::STANDARD.encode(stripped);
+            }
+            Some((count, stripped))
+        }
+        _ => None,
+    }
+}
+
+fn decoded_links(body: &str) -> Option<String> {
+    if body.contains("://") {
+        return None;
+    }
+    links::b64_decode(body).and_then(|b| String::from_utf8(b).ok())
 }
 
 fn finish(format: Format, nodes: &mut Vec<Node>, warnings: Vec<String>) -> Result<Parsed, ParseError> {
@@ -234,6 +291,56 @@ mod tests {
         assert_eq!(p.nodes.len(), 2);
         assert_eq!(p.nodes[1].name, "One 2");
         assert_eq!(p.warnings.len(), 1);
+    }
+
+    #[test]
+    fn stripping_link_authorities_preserves_other_link_and_list_content() {
+        use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+        use serde_json::json;
+
+        let client = json!({"usage": "encipherment", "certificate": ["client cert"], "key": ["client key"]});
+        let extra = json!({"downloadSettings": {"security": "tls", "tlsSettings": {
+            "disableSystemRoot": true, "serverName": "download.example", "certificates": [
+                {"Usage": "Verify", "Certificate": ["test root"]}, client
+            ]
+        }}}).to_string();
+        let prefix = "# A list\r\n  trojan://pw@example.com:443?security=tls&type=xhttp&extra=%7B%7D&%45xtra=";
+        let suffix = "&future=value#First%20node  \r\ntrojan://pw@other.example:443#Second";
+        let raw = format!("{prefix}{}{suffix}", utf8_percent_encode(&extra, NON_ALPHANUMERIC));
+        let base64 = base64::engine::general_purpose::STANDARD;
+        for encoded in [false, true] {
+            let body = if encoded { base64.encode(&raw) } else { raw.clone() };
+            let parsed = parse(&body).unwrap();
+            let (count, stripped) = without_certificate_authorities(&body, &parsed).unwrap().unwrap();
+            assert_eq!(count, 2);
+            let clean = parse(&stripped).unwrap();
+            assert!(without_certificate_authorities(&stripped, &clean).unwrap().is_none());
+            let nodes = clean.nodes;
+            assert_eq!(nodes[0].name, "First node");
+            assert_eq!(nodes[1], parsed.nodes[1]);
+            let crate::model::Transport::Xhttp { extra: Some(extra), .. } = &nodes[0].transport else { panic!("lost XHTTP options") };
+            let tls = &extra["downloadSettings"]["tlsSettings"];
+            assert_eq!(tls, &json!({"serverName": "download.example"}));
+            let text = if encoded { String::from_utf8(base64.decode(stripped).unwrap()).unwrap() } else { stripped };
+            assert!(text.starts_with(prefix) && text.ends_with(suffix), "{text}");
+        }
+    }
+
+    #[test]
+    fn local_review_refuses_certificates_outside_supported_outgoing_tls() {
+        use serde_json::json;
+
+        let tls = json!({"certificates": [{"certificate": ["test root"]}]});
+        for stream in [
+            json!({"network": "raw", "tlsSettings": tls}),
+            json!({"network": "xhttp", "xhttpSettings": {"downloadSettings": {"security": "tls", "tlsSettings": tls}}}),
+            json!({"network": "xhttp", "xhttpSettings": {"mode": "stream-one", "extra": {"downloadSettings": {"security": "tls", "tlsSettings": tls}}}}),
+        ] {
+            let raw = json!({"outbounds": [{"protocol": "trojan", "settings": {"address": "example.com", "port": 443, "password": "test"}, "streamSettings": stream}]}).to_string();
+            let parsed = parse(&raw).unwrap();
+            assert!(matches!(without_certificate_authorities(&raw, &parsed), Err(ParseError::XrayAuthorities)));
+            assert_eq!(without_xray_certificate_authorities(&raw, parsed.format).unwrap().0, 1);
+        }
     }
 
     #[test]

@@ -223,7 +223,7 @@ async fn connects_through_ws_and_bridged_xhttp() {
     s.core.mixed_port = free_port();
     s.core.controller_port = free_port();
     s.core.presets.clear();
-    s.core.custom_rules = vec![Rule { kind: RuleKind::Domain, value: "localhost".into(), target: PROXY.into(), disabled: false }];
+    s.core.custom_rules = vec![Rule::new(RuleKind::Domain, "localhost", PROXY)];
     engine.update_settings(s.clone()).await.unwrap();
 
     let links = format!(
@@ -560,7 +560,7 @@ async fn smart_routing_knows_its_rules_as_real_mihomo_names_them() {
     s.core.smart_routing = true;
     s.core.presets = vec![Preset::DirectRu, Preset::BlockAds, Preset::DirectCn, Preset::DirectIr];
     s.core.torrent = Some(TorrentRoute::Direct);
-    let rule = |kind, value: &str| Rule { kind, value: value.into(), target: "DIRECT".into(), disabled: false };
+    let rule = |kind, value: &str| Rule::new(kind, value, "DIRECT");
     s.core.custom_rules = vec![
         rule(RuleKind::Domain, "Upper.Example.ORG"),
         rule(RuleKind::Domain, "\u{130}stanbul.example"),
@@ -1177,7 +1177,7 @@ async fn xray_shares_with_the_network_only_with_the_login() {
     s.core.presets.clear();
     // By address, not by name: no DNS, so a Kova running in TUN mode on this machine
     // (fake-IP answers) can't get in the way.
-    s.core.custom_rules = vec![Rule { kind: RuleKind::IpCidr, value: "127.0.0.1/32".into(), target: PROXY.into(), disabled: false }];
+    s.core.custom_rules = vec![Rule::new(RuleKind::IpCidr, "127.0.0.1/32", PROXY)];
     engine.update_settings(s.clone()).await.unwrap();
     let password = engine.settings().core.local_password;
     assert!(!password.is_empty());
@@ -1460,14 +1460,16 @@ async fn combined_profiles_and_protocol_filter() {
 
 /// A subscription can't make Mihomo trust a certificate authority it brings; a local
 /// profile, the user's own config, can. The same config either way, with a server whose
-/// certificate nothing else vouches for.
+/// certificate nothing else vouches for. Native Xray also uses an authority
+/// approved for a local profile.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "downloads cores and runs real processes"]
 async fn only_a_local_profile_adds_a_certificate_authority() {
+    assert!(std::env::var_os("KOVA_FORCE_SERVICE").is_none(), "unset KOVA_FORCE_SERVICE for this test");
     let cores_cache = ensure_cores().await;
     let root = tempfile::tempdir().unwrap();
     let engine = Engine::new(root.path()).unwrap();
-    for file in [cores::binary_name(CoreKind::Mihomo), "geoip.dat", "geosite.dat"] {
+    for file in [cores::binary_name(CoreKind::Mihomo), cores::binary_name(CoreKind::Xray), "geoip.dat", "geosite.dat"] {
         std::fs::copy(cores_cache.join(file), engine.paths.cores_dir().join(file)).unwrap();
     }
     let xray = cores::binary_path(&cores_cache, CoreKind::Xray);
@@ -1504,12 +1506,17 @@ async fn only_a_local_profile_adds_a_certificate_authority() {
 
     let mut s = engine.settings();
     s.system_proxy = false;
-    s.core.mixed_port = free_port();
+    s.core.tun.enabled = false;
+    s.core.mixed_port = free_port_pair();
     s.core.presets.clear();
     s.core.test_url = format!("http://localhost:{target}/");
     engine.update_settings(s.clone()).await.unwrap();
     let subscription = engine.add_profile(&format!("{base}/sub"), Some("subscription".into())).await.unwrap();
-    let local = engine.add_profile(&config, Some("mine".into())).await.unwrap();
+    let kova_engine::engine::ProfileImport::NeedsConsent(local) = engine.begin_profile_import(&config, Some("mine".into())).await.unwrap() else {
+        panic!("this configuration supplies an authority");
+    };
+    assert_eq!(local.authorities(), 1);
+    let local = engine.finish_profile_import(local, true).await.unwrap();
 
     let client = reqwest::Client::builder().proxy(reqwest::Proxy::all(format!("http://127.0.0.1:{}", s.core.mixed_port)).unwrap()).timeout(Duration::from_secs(10)).build().unwrap();
     let mut events = engine.subscribe();
@@ -1557,6 +1564,46 @@ async fn only_a_local_profile_adds_a_certificate_authority() {
         }
         engine.stop().await.unwrap();
     }
+    let config = serde_json::json!({
+        "outbounds": [{
+            "tag": "Signed",
+            "protocol": "vless",
+            "settings": { "vnext": [{
+                "address": "127.0.0.1", "port": tls_port, "users": [{ "id": uuid, "encryption": "none" }]
+            }] },
+            "streamSettings": {
+                "network": "tcp", "security": "tls",
+                "tlsSettings": {
+                    "serverName": "localhost", "disableSystemRoot": true,
+                    "certificates": [{ "usage": "verify", "certificate": cert["certificate"] }]
+                }
+            }
+        }]
+    }).to_string();
+    let kova_engine::engine::ProfileImport::NeedsConsent(local) = engine.begin_profile_import(&config, Some("local Xray".into())).await.unwrap() else {
+        panic!("this configuration supplies an Xray authority");
+    };
+    assert_eq!(local.authorities(), 1);
+    let local = engine.finish_profile_import(local, true).await.unwrap();
+    let patch = kova_engine::engine::ProfilePatch { core: Some(kova_core::CorePreference::Xray), ..Default::default() };
+    engine.edit_profile(&local.id, patch).await.unwrap();
+    engine.set_active_profile(&local.id).await.unwrap();
+    engine.select(PROXY, "Signed").await.unwrap();
+    let mut s = engine.settings();
+    s.core.mode = Mode::Global;
+    engine.update_settings(s).await.unwrap();
+    engine.start().await.expect("start native Xray with the approved profile");
+    let status = engine.status();
+    assert_eq!(status.core, Some(CoreKind::Xray));
+    assert!(!status.tun_active && !status.system_proxy_active);
+
+    // Check the generated route so a direct connection cannot satisfy the HTTP assertion.
+    let config: serde_json::Value = serde_json::from_slice(&std::fs::read(root.path().join("runtime/main/xray.json")).unwrap()).unwrap();
+    assert_eq!(config["routing"]["rules"][0]["outboundTag"], kova_core::gen_xray::node_tag("Signed"));
+    let body = client.get(format!("http://127.0.0.1:{target}/")).send().await
+        .expect("request through native Xray").error_for_status().unwrap().text().await.unwrap();
+    assert_eq!(body, "hello from target");
+    engine.stop().await.unwrap();
     let _ = server.kill().await;
 }
 
@@ -1757,7 +1804,7 @@ async fn rules_and_servers_change_without_a_restart() {
 
     // A rule of the user's own that matches none of them: loaded live. What the
     // catch-all routed ends; connections whose rule stays do not.
-    s.core.custom_rules = vec![Rule { kind: RuleKind::DomainSuffix, value: "blocked.example".into(), target: "REJECT".into(), disabled: false }];
+    s.core.custom_rules = vec![Rule::new(RuleKind::DomainSuffix, "blocked.example", "REJECT")];
     engine.update_settings(s.clone()).await.unwrap();
     assert!(applied_live(&mut events), "the rule change was not loaded live: {:?}", engine.status());
     assert!(!alive(&mut direct).await, "a connection the catch-all routed stays");
@@ -1767,7 +1814,7 @@ async fn rules_and_servers_change_without_a_restart() {
 
     // One that takes them: it ends them although their own rule is still there, and it
     // decides new connections.
-    s.core.custom_rules = vec![Rule { kind: RuleKind::IpCidr, value: "127.0.0.1/32".into(), target: "REJECT".into(), disabled: false }];
+    s.core.custom_rules = vec![Rule::new(RuleKind::IpCidr, "127.0.0.1/32", "REJECT")];
     engine.update_settings(s.clone()).await.unwrap();
     assert!(applied_live(&mut events), "the rule change was not loaded live: {:?}", engine.status());
     assert!(!alive(&mut ruled).await, "the new rule does not end the connection it takes");
@@ -1878,6 +1925,69 @@ async fn rules_and_servers_change_without_a_restart() {
     assert!(refused.is_err(), "{refused:?}");
     assert!(!applied_live(&mut events));
     assert!(!engine.status().running);
+    engine.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs pinned Mihomo"]
+async fn specific_server_rule_falls_back_to_proxy_after_removal() {
+    assert!(std::env::var_os("KOVA_FORCE_SERVICE").is_none(), "unset KOVA_FORCE_SERVICE for this test");
+    let cores_cache = cache_dir();
+    let pinned = cores::pinned_tag(CoreKind::Mihomo);
+    if cores::installed_version(&cores_cache, CoreKind::Mihomo).as_deref().map(|v| v.trim_start_matches('v')) != Some(pinned.trim_start_matches('v'))
+        || !cores_cache.join("geosite.dat").is_file() || !cores_cache.join("geoip.dat").is_file()
+    {
+        ensure_cores().await;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let engine = Engine::new(root.path()).unwrap();
+    for file in [cores::binary_name(CoreKind::Mihomo), "geoip.dat", "geosite.dat"] {
+        std::fs::copy(cores_cache.join(file), engine.paths.cores_dir().join(file)).unwrap();
+    }
+
+    let (picked, remaining) = (socks_server().await, socks_server().await);
+    let (base, pages) = pages_server().await;
+    let config = |extra: &str| format!("proxies:\n{extra}  - {{name: Remaining, type: socks5, server: 127.0.0.1, port: {remaining}}}\n\
+         proxy-groups:\n  - {{name: Proxy, type: select, proxies: [Remaining]}}\nrules:\n  - MATCH,DIRECT\n");
+    let set = |body| pages.lock().unwrap().insert("/sub", body);
+    set(config(&format!("  - {{name: Picked, type: socks5, server: 127.0.0.1, port: {picked}}}\n")));
+
+    let mut s = engine.settings();
+    s.system_proxy = false;
+    s.auto_switch = false;
+    s.core.tun.enabled = false;
+    s.core.mixed_port = free_port();
+    s.core.presets.clear();
+    let port = s.core.mixed_port;
+    engine.update_settings(s).await.unwrap();
+    let profile = engine.add_profile(&format!("{base}/sub"), Some("Removal".into())).await.unwrap();
+    let choices = engine.rule_servers().unwrap();
+    let (id, label) = choices.iter().find(|(_, name)| name.as_str() == "Picked").unwrap();
+    let rule = Rule { server: Some(format!("{id}/{label}")), ..Rule::new(RuleKind::IpCidr, "127.0.0.1/32", PROXY) };
+    let mut s = engine.settings();
+    s.core.custom_rules = vec![rule.clone()];
+    engine.update_settings(s).await.unwrap();
+    start_or_explain(&engine, &mut engine.subscribe()).await;
+    let status = engine.status();
+    assert_eq!(status.core, Some(CoreKind::Mihomo));
+    assert!(!status.tun_active && !status.system_proxy_active);
+
+    let check_route = async |echo: u16, expected: &[&str]| {
+        let echo_port = echo.to_string();
+        let mut connection = tokio::time::timeout(Duration::from_secs(5), tunnel(port, "127.0.0.1", echo)).await.unwrap();
+        assert!(alive(&mut connection).await);
+        let snapshot = engine.connections().await.unwrap();
+        let route = snapshot.connections.iter().find(|c| c.port == echo_port).expect("live echo connection");
+        assert_eq!(route.chains, expected);
+    };
+    check_route(echo_server().await, &["Picked"]).await;
+
+    set(config(""));
+    engine.update_profile(&profile.id).await.unwrap();
+    assert!(!engine.rule_servers().unwrap().contains_key(id));
+    check_route(echo_server().await, &[PROXY, "Remaining"]).await;
+    // The fallback changes the running route. The saved rule still labels Picked.
+    assert_eq!(engine.settings().core.custom_rules, [rule]);
     engine.stop().await.unwrap();
 }
 
@@ -2575,7 +2685,7 @@ async fn the_route_look_up_answers_as_mihomo_routes() {
     let (echo, received) = counting_echo().await;
     let (socks, dns, web) = (local_socks_server().await, dns_server().await, target_server().await);
     let dead = free_port();
-    let rule = |kind, value: &str, target: &str| Rule { kind, value: value.into(), target: target.into(), disabled: false };
+    let rule = |kind, value: &str, target: &str| Rule::new(kind, value, target);
 
     // Never the real system proxy, nor a port that may be somebody's: every port is the
     // test's own. Names are looked up, and groups tested, on this computer only.
@@ -2812,7 +2922,7 @@ async fn rule_hits_count_and_a_rule_switched_off_is_not_followed() {
         }
     }
     let (echo, socks, dns, web) = (echo_server().await, local_socks_server().await, dns_server().await, target_server().await);
-    let rule = |kind, value: &str, target: &str| Rule { kind, value: value.into(), target: target.into(), disabled: false };
+    let rule = |kind, value: &str, target: &str| Rule::new(kind, value, target);
 
     // Never the real system proxy, nor a port that may be somebody's.
     let mut s = engine.settings();

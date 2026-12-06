@@ -92,7 +92,7 @@ impl Preset {
 
     pub fn rules(self) -> Vec<Rule> {
         use RuleKind::*;
-        let r = |k, v: &str, t: &str| Rule { kind: k, value: v.into(), target: t.into(), disabled: false };
+        let r = |k, v: &str, t: &str| Rule::new(k, v, t);
         match self {
             Preset::BlockAds => vec![r(Geosite, "category-ads-all", "REJECT")],
             Preset::DirectRu => vec![
@@ -172,24 +172,40 @@ impl RuleKind {
     }
 }
 
-/// A routing rule. `target` is `DIRECT`, `REJECT` or a group/node name; [`PROXY`] is the
-/// main group.
+/// A routing rule. `target` is a built-in target, a group/node name, or a country.
+/// [`PROXY`] is the main group and the fallback for a specific server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     pub kind: RuleKind,
     #[serde(default)]
     pub value: String,
     pub target: String,
+    /// An explicit [server selection](crate::rule_target), stored with `target` set to [`PROXY`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
     /// Switched off: kept in the settings, but left out of every config. Settings written
     /// before this field existed load with the rule on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// Targets every config understands, whatever its groups.
 const BUILTIN_TARGETS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", PROXY];
 
 impl Rule {
+    pub fn new(kind: RuleKind, value: impl Into<String>, target: impl Into<String>) -> Self {
+        Self { kind, value: value.into(), target: target.into(), server: None, disabled: false, note: None, group: None }
+    }
+
+    /// Whether these are the same rule for routing and validation.
+    pub fn same_route(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.value == other.value && self.target == other.target && self.server == other.server && self.disabled == other.disabled
+    }
+
     /// This rule with its target replaced by [`PROXY`] when `exists` doesn't know it.
     /// Rules are stored globally but groups belong to a profile; a rule written for
     /// another profile's group must not make this profile's config invalid.
@@ -438,6 +454,9 @@ pub struct RuntimeOptions {
     pub presets: Vec<Preset>,
     /// User rules, evaluated before presets.
     pub custom_rules: Vec<Rule>,
+    /// Active profile (or combined list) for specific server targets. Set per run.
+    #[serde(skip)]
+    pub rule_profile: String,
     /// Add presets and custom rules in front of an imported Clash profile's own rules.
     pub apply_rules_to_clash_profiles: bool,
     /// Port Xray exposes its metrics (traffic counters, observatory) on. Picked per run.
@@ -474,9 +493,12 @@ pub struct RuntimeOptions {
     #[serde(skip)]
     pub without_geodata: bool,
     /// The profile is a local one, the user's own config, which may add certificate
-    /// authorities for Mihomo to trust; a subscription may not. Set per run.
+    /// authorities for Mihomo to trust. Set per run.
     #[serde(skip)]
     pub own_profile: bool,
+    /// This exact local profile body has been approved for Xray certificate trust.
+    #[serde(skip)]
+    pub approved_xray_authorities: bool,
     /// Beta. Make connections to the servers harder for DPI to recognise: the TLS
     /// handshake goes out in small pieces and UDP connections start with random packets.
     /// Done by a local Xray that every server connection is dialled through.
@@ -556,6 +578,7 @@ impl Default for RuntimeOptions {
             dns: DnsOptions::default(),
             presets: vec![Preset::DirectRu, Preset::BlockAds],
             custom_rules: Vec::new(),
+            rule_profile: String::new(),
             apply_rules_to_clash_profiles: true,
             xray_metrics_port: 9098,
             geodata: GeoSource::Default,
@@ -568,6 +591,7 @@ impl Default for RuntimeOptions {
             tun_fd: None,
             without_geodata: false,
             own_profile: false,
+            approved_xray_authorities: false,
             anti_dpi: false,
             anti_dpi_port: None,
             xray_legacy_masks: false,
@@ -659,7 +683,7 @@ impl RuntimeOptions {
     pub(crate) fn owned_rules(&self) -> Vec<(Owner, Rule)> {
         let mut out: Vec<(Owner, Rule)> = self.used_custom_rules().map(|(_, r)| (Owner::User, r)).collect();
         if let Some(route) = self.torrent {
-            out.extend(TORRENT_CLIENTS.iter().map(|c| (Owner::Torrent, Rule { kind: RuleKind::ProcessName, value: (*c).into(), target: route.target().into(), disabled: false })));
+            out.extend(TORRENT_CLIENTS.iter().map(|c| (Owner::Torrent, Rule::new(RuleKind::ProcessName, *c, route.target()))));
         }
         for p in Preset::ALL.into_iter().filter(|p| self.presets.contains(p)) {
             out.extend(p.rules().into_iter().map(|r| (Owner::Preset { preset: p }, r)));
@@ -673,12 +697,12 @@ impl RuntimeOptions {
     pub fn tail_rules(&self) -> Vec<Rule> {
         let catch_all = if self.presets.contains(&Preset::ProxyBlockedRu) && !self.without_geodata { "DIRECT" } else { PROXY };
         let mut out = vec![
-            Rule { kind: RuleKind::Geosite, value: "private".into(), target: "DIRECT".into(), disabled: false },
-            Rule { kind: RuleKind::IpCidr, value: "10.0.0.0/8".into(), target: "DIRECT".into(), disabled: false },
-            Rule { kind: RuleKind::IpCidr, value: "172.16.0.0/12".into(), target: "DIRECT".into(), disabled: false },
-            Rule { kind: RuleKind::IpCidr, value: "192.168.0.0/16".into(), target: "DIRECT".into(), disabled: false },
-            Rule { kind: RuleKind::IpCidr, value: "127.0.0.0/8".into(), target: "DIRECT".into(), disabled: false },
-            Rule { kind: RuleKind::Match, value: String::new(), target: catch_all.into(), disabled: false },
+            Rule::new(RuleKind::Geosite, "private", "DIRECT"),
+            Rule::new(RuleKind::IpCidr, "10.0.0.0/8", "DIRECT"),
+            Rule::new(RuleKind::IpCidr, "172.16.0.0/12", "DIRECT"),
+            Rule::new(RuleKind::IpCidr, "192.168.0.0/16", "DIRECT"),
+            Rule::new(RuleKind::IpCidr, "127.0.0.0/8", "DIRECT"),
+            Rule::new(RuleKind::Match, String::new(), catch_all),
         ];
         out.retain(|r| self.can_use(r));
         out
@@ -704,6 +728,15 @@ impl RuntimeOptions {
 
     pub fn listen_addr(&self) -> &'static str {
         if self.allow_lan { "0.0.0.0" } else { "127.0.0.1" }
+    }
+
+    /// Drop presentation fields from the runtime copy of these options.
+    pub fn without_rule_metadata(mut self) -> Self {
+        for rule in &mut self.custom_rules {
+            rule.note = None;
+            rule.group = None;
+        }
+        self
     }
 
     /// These with the fields that only shape rules and groups taken from `from`: what a
@@ -753,7 +786,7 @@ mod tests {
     /// A rule Mihomo would refuse is caught before it stops every connection.
     #[test]
     fn rules_mihomo_cant_read_are_caught() {
-        let rule = |kind, value: &str| Rule { kind, value: value.into(), target: PROXY.into(), disabled: false };
+        let rule = |kind, value: &str| Rule::new(kind, value, PROXY);
         for bad in [rule(RuleKind::DomainSuffix, "a.com,DIRECT"), rule(RuleKind::Domain, ""), rule(RuleKind::IpCidr, "10.0.0.0"), rule(RuleKind::IpCidr, "10.0.0.0/33"), rule(RuleKind::Domain, "a b.com")] {
             assert!(bad.problem().is_some(), "{bad:?}");
         }
@@ -768,7 +801,7 @@ mod tests {
     /// rule may have one, and one saved earlier goes into the config written plainly.
     #[test]
     fn prefix_lengths_are_written_as_mihomo_reads_them() {
-        let rule = |value: &str| Rule { kind: RuleKind::IpCidr, value: value.into(), target: "DIRECT".into(), disabled: false };
+        let rule = |value: &str| Rule::new(RuleKind::IpCidr, value, "DIRECT");
         for bad in ["10.0.0.0/08", "10.0.0.0/00", "10.0.0.0/032", "10.0.0.0/+8", "2001:db8::/032", "2001:db8::/+32"] {
             assert!(rule(bad).problem().is_some(), "{bad}");
         }
@@ -785,7 +818,7 @@ mod tests {
     /// Torrent clients get one rule each, after the user's own rules and before presets.
     #[test]
     fn torrent_choice_makes_one_rule_per_client() {
-        let own = Rule { kind: RuleKind::ProcessName, value: "qbittorrent.exe".into(), target: "DIRECT".into(), disabled: false };
+        let own = Rule::new(RuleKind::ProcessName, "qbittorrent.exe", "DIRECT");
         let mut o = RuntimeOptions { custom_rules: vec![own.clone()], ..Default::default() };
         assert!(!o.rules().iter().any(|r| r.value == "deluge.exe"), "no choice, no rules");
         for (route, target) in [(TorrentRoute::Proxy, PROXY), (TorrentRoute::Direct, "DIRECT"), (TorrentRoute::Block, "REJECT")] {
@@ -815,7 +848,7 @@ mod tests {
     #[test]
     fn only_rule_and_group_settings_count_as_routing() {
         let old = RuntimeOptions::default();
-        let rule = Rule { kind: RuleKind::DomainSuffix, value: "example.com".into(), target: PROXY.into(), disabled: false };
+        let rule = Rule::new(RuleKind::DomainSuffix, "example.com", PROXY);
         for change in [
             RuntimeOptions { presets: Vec::new(), ..old.clone() },
             RuntimeOptions { custom_rules: vec![rule], ..old.clone() },
@@ -849,7 +882,7 @@ mod tests {
 
     #[test]
     fn rule_categories_are_the_ones_the_data_files_list() {
-        let rule = |kind, value: &str| Rule { kind, value: value.into(), target: "DIRECT".into(), disabled: false };
+        let rule = |kind, value: &str| Rule::new(kind, value, "DIRECT");
         let o = RuntimeOptions {
             presets: vec![Preset::ProxyBlockedRu],
             custom_rules: vec![rule(RuleKind::Geosite, "Google@ads"), rule(RuleKind::Geoip, "LAN"), rule(RuleKind::Geoip, "US"), rule(RuleKind::Domain, "a.example")],
@@ -875,7 +908,7 @@ mod tests {
         assert!(old.custom_rules.iter().all(|r| !r.disabled));
         assert_eq!(old.custom_rule_places(), [Some(0), Some(1)]);
 
-        let rule = |kind, value: &str, target: &str, disabled| Rule { kind, value: value.into(), target: target.into(), disabled };
+        let rule = |kind, value: &str, target: &str, disabled| Rule { kind, value: value.into(), target: target.into(), disabled, server: None, note: None, group: None };
         let mut o = RuntimeOptions {
             presets: Vec::new(),
             custom_rules: vec![rule(RuleKind::Geosite, "steam", "country:US", true), rule(RuleKind::Domain, "b.example", "DIRECT", false), rule(RuleKind::Geoip, "DE", "DIRECT", false)],

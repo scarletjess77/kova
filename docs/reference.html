@@ -178,6 +178,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Check again</strong> repeats the checks.</li>
 <li>Uses <code>ya.ru</code> to see whether the network itself works.</li>
 </ul>
+<p>On Windows, with both TUN and Fake-IP active, Kova warns about qBittorrent only when its saved settings explicitly bind to a physical adapter or one of its IP addresses and live UDP sockets confirm the binding. The warning names the adapter and explains how to let qBittorrent use the tunnel.</p>
 <h3 id="connect-and-status">Connect and status</h3>
 <ul>
 <li>The big power button connects and disconnects. It is disabled until a profile exists.</li>
@@ -284,6 +285,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 </ul>
 <p>It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard <code>.conf</code>, base64 subscriptions, and share links of <code>vless</code>, <code>vmess</code>, <code>trojan</code>, <code>ss</code>, <code>hysteria2</code> (<code>hy2</code>), <code>tuic</code>, <code>wireguard</code>, <code>anytls</code>, <code>socks</code> and <code>naive+https</code>. Kova also opens <code>kova://</code> links, which fill in this dialog; you still press <strong>Import</strong>.</p>
 <p>A subscription must be at most 20 MB. When it comes from a link, Kova takes the name and update interval from the provider if given (default 12 hours).</p>
+<p>If a local config adds certificate authorities, Kova shows how many and asks whether to trust them for connections made by the proxy core. Choose <strong>Import without authorities</strong> to leave them out or <strong>Trust and import</strong> to use them. Kova leaves out extra authorities from remote subscriptions. If an existing Xray profile relies on extra certificates, reimport the config, choose <strong>Trust and import</strong> to approve its supported inline certificates, then select the new profile. Kova reports unsupported Xray certificate settings during local import. Existing local Clash profiles running on Mihomo can still use the authorities already in their configs.</p>
 <h3 id="profile-list">Profile list</h3>
 <ul>
 <li><strong>Update all</strong> (shown when a subscription exists): updates every subscription.</li>
@@ -346,7 +348,11 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>Shown <strong>checked before presets</strong>. Add a rule with <strong>Match type</strong>, <strong>Value</strong> and <strong>Send to</strong>, then <strong>Add rule</strong>. A new rule goes to the top.</p>
 <p>Match types: <strong>Domain and subdomains</strong> (<code>example.org</code>), <strong>Exact domain</strong>, <strong>Domain contains</strong>, <strong>Geosite list</strong> (a list name such as <code>youtube</code>), <strong>Country (GeoIP)</strong> (a code such as <code>DE</code>), <strong>IP range</strong> (CIDR such as <code>203.0.113.0/24</code>) and <strong>App (process name)</strong> (<code>steam.exe</code>).</p>
 <p>Targets: <strong>Proxy (main group)</strong>, <strong>DIRECT</strong>, <strong>REJECT</strong> (block), <strong>Fastest in {country}</strong> (one entry per country your servers are in) and any group of the profile.</p>
+<p>Under <strong>This server</strong> in <strong>Send to</strong>, choose a server defined in the active profile. For servers supplied only through Clash <code>proxy-providers</code>, choose their group. If the selected server disappears, such as after a subscription update, the rule uses <strong>Proxy</strong> and its row names the missing server.</p>
 <p>Reorder by dragging the grip or with the arrow keys; rules higher up win. The x deletes a rule.</p>
+<p><strong>Search rules</strong> also finds rules in folded groups. Use <strong>Edit note and group</strong> on a rule to add a local note or assign it to a named group. Click a group name to fold or expand it. Clear the search and expand all groups to reorder.</p>
+<p><strong>Export rules…</strong> saves the full ordered list as a Kova <code>.json</code> file, including targets, switches, notes and groups. <strong>Import rules…</strong> prepares the file’s list to replace yours. Press <strong>Apply</strong> to confirm the replacement.</p>
+<p>Kova warns when it can determine that an earlier enabled domain or IP-range rule fully covers a later rule. The warning gives the earlier rule’s number.</p>
 <p><strong>Switch and matches (new in 0.6.0).</strong> Every rule has a switch. A rule that is switched off stays in the list and in backups, but is left out of the config for Mihomo and for Xray alike, so its traffic falls to the next rule; it stays off after a reconnect and after Kova restarts, and needs no routing data while it is off (it is checked again when switched on). Like other edits on this page the switch waits for <strong>Apply</strong>, then loads without a reconnect. The same switch is on each row of <strong>Route an app</strong>. While Kova is connected with Mihomo in front in <strong>Rule</strong> mode, the <strong>Matches</strong> column shows how many connections each of your rules took since you connected or the running configuration last changed (new rules, a subscription update or other changes loaded without a reconnect start the count again), or <strong>no matches yet</strong>. Kova asks Mihomo about every 5 seconds, and only while this page is open. The counts are not shown with Xray in front, in <strong>Global</strong> or <strong>Direct</strong> mode, or without a connection, nor when none of your rules is in the running configuration (a Clash profile gets them only with <strong>Apply to imported Clash profiles</strong> on); the switch works all the same. The connections Kova opens itself for <strong>Where does this go?</strong> are counted too.</p>
 <ul>
 <li><strong>ChatGPT, Claude, Gemini and other AI services through</strong> a country: one click adds a Geosite rule for <code>category-ai-!cn</code> toward the fastest server of the chosen country. Shown while the rule does not exist.</li>
@@ -472,6 +478,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>All three are beta and off by default. See Settings, Network, and Rules, Smart routing, above.</p>
 <h2 id="backup-and-restore">Backup and restore</h2>
 <p>Settings, App, <strong>Backup</strong>. <strong>Save...</strong> writes one <code>.json</code> file with every profile and the settings. The file holds your subscriptions: anyone who has it can use them. An optional password (asked twice) encrypts it. <strong>Restore...</strong> opens a file, asks for the password if needed, shows the profiles inside and the Kova version that made it, and offers <strong>Also restore the settings: theme, rules, DNS and the rest</strong>. Profiles that are already present are skipped. A backup from a newer Kova is refused.</p>
+<p>If local profiles in the backup add certificate authorities, Kova shows the count and asks for consent again. Choose <strong>Restore without authorities</strong> to leave them out or <strong>Trust and restore</strong> to use them.</p>
 <h2 id="languages-themes-pictures">Languages, themes, pictures</h2>
 <p>Four languages: English, Russian, Persian (right to left) and Chinese. Twelve themes plus <strong>Match system</strong>. Pictures and colours are under Settings, Look. A theme file can carry all of them.</p>
 <h2 id="what-kova-connects-to-1">What Kova connects to</h2>
@@ -573,6 +580,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Проверить снова</strong> повторяет проверки.</li>
 <li>Чтобы узнать, работает ли сама сеть, используется <code>ya.ru</code>.</li>
 </ul>
+<p>В Windows при активных TUN и Fake-IP Kova предупреждает о qBittorrent, только если в его настройках явно выбраны физический сетевой адаптер или один из его IP-адресов, а открытые UDP-сокеты подтверждают привязку. В предупреждении указано имя адаптера и сказано, как направить трафик qBittorrent через туннель.</p>
 <h3 id="ru-connect-and-status">Подключение и статус</h3>
 <ul>
 <li>Большая кнопка питания подключает и отключает. Пока нет профиля, она неактивна.</li>
@@ -679,6 +687,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 </ul>
 <p>Поддерживаются Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard <code>.conf</code>, подписки в base64 и ссылки на серверы <code>vless</code>, <code>vmess</code>, <code>trojan</code>, <code>ss</code>, <code>hysteria2</code> (<code>hy2</code>), <code>tuic</code>, <code>wireguard</code>, <code>anytls</code>, <code>socks</code> и <code>naive+https</code>. Kova также открывает ссылки <code>kova://</code>, которые заполняют это окно; <strong>Импортировать</strong> всё равно нажимаете вы.</p>
 <p>Подписка должна быть не больше 20 МБ. Когда она получена по ссылке, Kova берёт у провайдера название и интервал обновления, если они указаны (по умолчанию 12 часов).</p>
+<p>Если локальная конфигурация добавляет центры сертификации, Kova показывает их число и спрашивает, доверять ли им при соединениях через ядро прокси. Выберите <strong>Импортировать без доверия</strong>, чтобы их исключить, или <strong>Доверять и импортировать</strong>, чтобы их использовать. Дополнительные центры сертификации из удалённых подписок исключаются. Если существующий профиль Xray использует дополнительные сертификаты, импортируйте конфигурацию заново, выберите <strong>Доверять и импортировать</strong>, чтобы одобрить поддерживаемые встроенные сертификаты, и выберите новый профиль. При локальном импорте Kova сообщает о неподдерживаемых настройках сертификатов Xray. Существующие локальные профили Clash при работе через Mihomo по-прежнему могут использовать центры сертификации из своих конфигураций.</p>
 <h3 id="ru-profile-list">Список профилей</h3>
 <ul>
 <li><strong>Обновить все</strong> (показывается, когда есть подписка): обновляет все подписки.</li>
@@ -741,7 +750,11 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>Помечены <strong>проверяются раньше наборов</strong>. Добавьте правило, указав <strong>Тип условия</strong>, <strong>Значение</strong> и <strong>Куда</strong>, затем нажмите <strong>Добавить правило</strong>. Новое правило становится первым.</p>
 <p>Типы условий: <strong>Домен и поддомены</strong> (<code>example.org</code>), <strong>Точный домен</strong>, <strong>Домен содержит</strong>, <strong>Список geosite</strong> (название списка, например <code>youtube</code>), <strong>Страна (GeoIP)</strong> (код, например <code>DE</code>), <strong>Диапазон IP</strong> (CIDR, например <code>203.0.113.0/24</code>) и <strong>Приложение (имя процесса)</strong> (<code>steam.exe</code>).</p>
 <p>Назначения: <strong>Proxy (основная группа)</strong>, <strong>DIRECT</strong>, <strong>REJECT</strong> (блокировать), <strong>Самый быстрый: {country}</strong> (по одному пункту на каждую страну, где есть ваши серверы) и любая группа профиля.</p>
+<p>В списке <strong>Куда</strong> под заголовком <strong>Этот сервер</strong> выберите сервер, заданный в активном профиле. Для серверов, которые Clash загружает только через <code>proxy-providers</code>, выберите их группу. Если выбранный сервер исчезнет, например после обновления подписки, правило использует <strong>Proxy</strong>, а в строке правила будет указано имя пропавшего сервера.</p>
 <p>Порядок меняется перетаскиванием за ручку или клавишами-стрелками; правила выше имеют приоритет. Крестик удаляет правило.</p>
+<p><strong>Поиск по правилам</strong> находит их и в свёрнутых группах. Команда <strong>Изменить заметку и группу</strong> позволяет добавить локальную заметку или отнести правило к именованной группе. Нажмите на имя группы, чтобы свернуть или развернуть её. Чтобы поменять порядок правил, очистите поиск и разверните все группы.</p>
+<p><strong>Экспортировать правила…</strong> сохраняет весь список в исходном порядке в файл Kova <code>.json</code>, включая назначения, состояние переключателей, заметки и группы. <strong>Импортировать правила…</strong> подготавливает замену текущего списка правилами из файла. Подтвердите замену кнопкой <strong>Применить</strong>.</p>
+<p>Kova предупреждает, если может определить, что более раннее включённое правило для домена или диапазона IP полностью перекрывает последующее. В предупреждении указан номер более раннего правила.</p>
 <p><strong>Переключатель и совпадения (новое в 0.6.0).</strong> У каждого правила есть переключатель. Выключенное правило остаётся в списке и в резервных копиях, но не попадает в конфиг ни для Mihomo, ни для Xray, поэтому его трафик достаётся следующему правилу; оно остаётся выключенным после переподключения и перезапуска Kova и, пока выключено, не требует геобаз (при включении его проверяют заново). Как и другие правки на этой странице, переключатель ждёт нажатия <strong>Применить</strong>, после чего загружается без переподключения. Такой же переключатель есть в каждой строке <strong>Маршрут для программы…</strong>. Пока Kova подключён через Mihomo в режиме <strong>По правилам</strong>, столбец <strong>Совпадения</strong> показывает, сколько соединений попало под каждое ваше правило с момента подключения или последнего изменения работающей конфигурации (новые правила, обновление подписки и другие изменения, загруженные без переподключения, начинают счёт заново), или <strong>совпадений пока нет</strong>. Kova спрашивает Mihomo примерно раз в 5 секунд и только пока страница открыта. С Xray, в режимах <strong>Глобальный</strong> и <strong>Напрямую</strong>, а также без подключения счётчики не показываются; не показываются они и тогда, когда ни одно из ваших правил не входит в работающую конфигурацию (профиль Clash получает их, только если включено <strong>Применять к импортированным профилям Clash</strong>). Переключатель при этом работает. Соединения, которые Kova сам открывает для <strong>Куда пойдёт трафик?</strong>, тоже считаются.</p>
 <ul>
 <li><strong>ChatGPT, Claude, Gemini и другие ИИ-сервисы через</strong> страну: одно нажатие добавляет правило Geosite для <code>category-ai-!cn</code> в сторону самого быстрого сервера выбранной страны. Показывается, пока такого правила нет.</li>
@@ -867,6 +880,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>Все три функции находятся в бета-версии и по умолчанию выключены. См. выше «Настройки», «Сеть» и «Правила», «Умная маршрутизация».</p>
 <h2 id="ru-backup-and-restore">Резервная копия и восстановление</h2>
 <p>«Настройки», «Приложение», <strong>Резервная копия</strong>. <strong>Сохранить…</strong> записывает один файл <code>.json</code> со всеми профилями и настройками. В файле есть ваши подписки: любой, у кого он есть, может ими пользоваться. Необязательный пароль (вводится дважды) шифрует его. <strong>Восстановить…</strong> открывает файл, при необходимости спрашивает пароль, показывает профили внутри и версию Kova, создавшую его, и предлагает <strong>Восстановить и настройки: тему, правила, DNS и остальное</strong>. Уже имеющиеся профили пропускаются. Резервная копия из более новой Kova не принимается.</p>
+<p>Если локальные профили в резервной копии добавляют центры сертификации, Kova показывает их число и снова запрашивает согласие. Выберите <strong>Восстановить без доверия</strong>, чтобы их исключить, или <strong>Доверять и восстановить</strong>, чтобы их использовать.</p>
 <h2 id="ru-languages-themes-pictures">Языки, темы, картинки</h2>
 <p>Четыре языка: английский, русский, персидский (справа налево) и китайский. Двенадцать тем плюс <strong>Как в системе</strong>. Картинки и цвета находятся в «Настройки», «Внешний вид». Всё это может содержаться в файле темы.</p>
 <h2 id="ru-what-kova-connects-to-1">Куда подключается Kova</h2>
@@ -968,6 +982,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>بررسی دوباره</strong> بررسی‌ها را تکرار می‌کند.</li>
 <li>برای اینکه ببیند خود شبکه کار می‌کند از <code>ya.ru</code> استفاده می‌کند.</li>
 </ul>
+<p>در ویندوز، وقتی TUN و Fake-IP هر دو فعال‌اند، Kova فقط زمانی دربارهٔ qBittorrent هشدار می‌دهد که تنظیمات ذخیره‌شدهٔ آن صریحاً به یک آداپتور فیزیکی یا یکی از نشانی‌های IP آن محدود شده باشد و سوکت‌های فعال UDP این اتصال را تأیید کنند. هشدار نام آداپتور و روش عبور دادن ترافیک qBittorrent از تونل را نشان می‌دهد.</p>
 <h3 id="fa-connect-and-status">اتصال و وضعیت</h3>
 <ul>
 <li>دکمهٔ بزرگ روشن/خاموش وصل و قطع می‌کند. تا وقتی پروفایلی نباشد غیرفعال است.</li>
@@ -1074,6 +1089,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 </ul>
 <p>قالب‌های Clash/Mihomo YAML، sing-box JSON، Xray JSON، WireGuard <code>.conf</code>، اشتراک‌های base64 و لینک‌های اشتراک‌گذاری <code>vless</code>، <code>vmess</code>، <code>trojan</code>، <code>ss</code>، <code>hysteria2</code> (<code>hy2</code>)، <code>tuic</code>، <code>wireguard</code>، <code>anytls</code>، <code>socks</code> و <code>naive+https</code> را می‌فهمد. Kova لینک‌های <code>kova://</code> را هم باز می‌کند که همین پنجره را پر می‌کنند؛ باز هم خودتان <strong>وارد کردن</strong> را می‌زنید.</p>
 <p>اشتراک باید حداکثر 20 MB باشد. وقتی از لینک می‌آید، Kova نام و بازهٔ به‌روزرسانی را، اگر ارائه‌دهنده داده باشد، از او می‌گیرد (پیش‌فرض 12 ساعت).</p>
+<p>اگر پیکربندی محلی مرجع صدور گواهی اضافه کند، Kova تعداد مراجع را نشان می‌دهد و می‌پرسد آیا هستهٔ پراکسی در اتصال‌هایش به آن‌ها اعتماد کند. برای کنار گذاشتنشان <strong>وارد کردن بدون مراجع گواهی</strong> و برای استفاده از آن‌ها <strong>اعتماد و وارد کردن</strong> را بزنید. Kova مراجع گواهی اضافی را از اشتراک‌های راه دور کنار می‌گذارد. اگر پروفایل Xray فعلی به گواهی‌های اضافی وابسته است، پیکربندی را دوباره وارد کنید، برای تأیید گواهی‌های پشتیبانی‌شده درون پیکربندی <strong>اعتماد و وارد کردن</strong> را بزنید و سپس پروفایل جدید را انتخاب کنید. Kova هنگام وارد کردن پیکربندی محلی، تنظیمات گواهیِ پشتیبانی‌نشدهٔ Xray را گزارش می‌دهد. پروفایل‌های محلی Clash که از قبل وجود دارند، هنگام اجرا با Mihomo همچنان می‌توانند از مراجع گواهی داخل پیکربندی خود استفاده کنند.</p>
 <h3 id="fa-profile-list">فهرست پروفایل‌ها</h3>
 <ul>
 <li><strong>به‌روزرسانی همه</strong> (وقتی اشتراکی وجود دارد نمایش داده می‌شود): همهٔ اشتراک‌ها را به‌روز می‌کند.</li>
@@ -1136,7 +1152,11 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>با عبارت <strong>پیش از پیش‌تنظیم‌ها بررسی می‌شوند</strong> نشان داده می‌شود. با <strong>نوع تطبیق</strong>، <strong>مقدار</strong> و <strong>ارسال به</strong> قانون بسازید، سپس <strong>افزودن قانون</strong>. قانون تازه به بالا می‌رود.</p>
 <p>انواع تطبیق: <strong>دامنه و زیردامنه‌ها</strong> (<code>example.org</code>)، <strong>دامنهٔ دقیق</strong>، <strong>دامنه شامل</strong>، <strong>فهرست Geosite</strong> (نام یک فهرست مانند <code>youtube</code>)، <strong>کشور (GeoIP)</strong> (کدی مانند <code>DE</code>)، <strong>بازهٔ IP</strong> (CIDR مانند <code>203.0.113.0/24</code>) و <strong>برنامه (نام فرایند)</strong> (<code>steam.exe</code>).</p>
 <p>مقصدها: <strong>پراکسی (گروه اصلی)</strong>، <strong>DIRECT</strong>، <strong>REJECT</strong> (مسدود کردن)، <strong>سریع‌ترین در {country}</strong> (برای هر کشوری که سرورهایتان در آن هستند یک مورد) و هر گروهی از پروفایل.</p>
+<p>در <strong>ارسال به</strong>، از بخش <strong>این سرور</strong> یک سرور تعریف‌شده در پروفایل فعال را انتخاب کنید. برای سرورهایی که Clash فقط از طریق <code>proxy-providers</code> می‌گیرد، گروه آن‌ها را انتخاب کنید. اگر سرور انتخابی حذف شود، مثلاً پس از به‌روزرسانی اشتراک، قانون از <strong>Proxy</strong> استفاده می‌کند و نام سرور حذف‌شده در سطر قانون نمایش داده می‌شود.</p>
 <p>ترتیب را با کشیدن دستگیره یا با کلیدهای جهت‌دار عوض کنید؛ قوانین بالاتر برنده‌اند. × قانون را حذف می‌کند.</p>
+<p><strong>جست‌وجوی قوانین</strong> در گروه‌های جمع‌شده هم جست‌وجو می‌کند. با <strong>ویرایش یادداشت و گروه</strong> برای یک قانون یادداشت محلی بنویسید یا آن را به یک گروه نام‌دار اضافه کنید. روی نام گروه بزنید تا باز یا جمع شود. برای تغییر ترتیب، جست‌وجو را پاک کنید و همهٔ گروه‌ها را باز کنید.</p>
+<p><strong>خروجی گرفتن از قوانین…</strong> کل فهرست را به همان ترتیب در فایل <code>.json</code> مخصوص Kova ذخیره می‌کند. مقصدها، وضعیت کلیدها، یادداشت‌ها و گروه‌ها هم در فایل ذخیره می‌شوند. <strong>وارد کردن قوانین…</strong> فهرست فایل را برای جایگزینی فهرست شما آماده می‌کند. برای تأیید جایگزینی <strong>اعمال</strong> را بزنید.</p>
+<p>اگر Kova بتواند تشخیص دهد که یک قانون فعالِ بالاتر برای دامنه یا بازهٔ IP تمام موارد قانون بعدی را پوشش می‌دهد، هشدار می‌دهد. هشدار شمارهٔ قانون بالاتر را نشان می‌دهد.</p>
 <p><strong>کلید و تطبیق‌ها (جدید در 0.6.0).</strong> هر قانون یک کلید دارد. قانونی که خاموش شده در فهرست و در پشتیبان‌ها می‌ماند، اما نه در پیکربندی Mihomo و نه Xray می‌آید و ترافیکش به قانون بعدی می‌رسد؛ پس از اتصال دوباره و راه‌اندازی دوباره Kova هم خاموش می‌ماند و تا وقتی خاموش است به داده‌های مسیریابی نیاز ندارد (هنگام روشن شدن دوباره بررسی می‌شود). مثل دیگر ویرایش‌های این صفحه، کلید منتظر <strong>اعمال</strong> می‌ماند و بعد بدون اتصال دوباره بارگذاری می‌شود. همین کلید در هر ردیف <strong>مسیریابی یک برنامه…</strong> هم هست. تا وقتی Kova با Mihomo در حالت <strong>قوانین</strong> وصل است، ستون <strong>تعداد تطبیق</strong> نشان می‌دهد با هر یک از قوانین شما از زمان اتصال یا آخرین تغییر پیکربندی در حال اجرا چند اتصال منطبق شده است (قوانین تازه، به‌روزرسانی اشتراک و تغییرهای دیگری که بدون اتصال دوباره بارگذاری شوند، شمارش را از نو شروع می‌کنند)، یا <strong>هنوز تطبیقی نبوده</strong>. Kova تقریباً هر 5 ثانیه و فقط تا وقتی این صفحه باز است از Mihomo می‌پرسد. با Xray، در حالت <strong>سراسری</strong> یا <strong>مستقیم</strong>، یا بدون اتصال، شمارنده‌ها نشان داده نمی‌شوند؛ همچنین وقتی هیچ‌یک از قوانین شما در پیکربندی در حال اجرا نیست، نشان داده نمی‌شوند (پروفایل Clash فقط وقتی آن‌ها را می‌گیرد که <strong>اعمال روی پروفایل‌های Clash واردشده</strong> روشن باشد). کلید باز هم کار می‌کند. اتصال‌هایی که خود Kova برای <strong>ترافیک کجا می‌رود؟</strong> باز می‌کند نیز شمرده می‌شوند.</p>
 <ul>
 <li><strong>ChatGPT، Claude، Gemini و سایر سرویس‌های هوش مصنوعی از طریق</strong> یک کشور: با یک کلیک یک قانون Geosite برای <code>category-ai-!cn</code> به سوی سریع‌ترین سرور کشور انتخابی اضافه می‌کند. تا وقتی آن قانون وجود ندارد نمایش داده می‌شود.</li>
@@ -1262,6 +1282,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>هر سه بتا و به‌طور پیش‌فرض خاموش‌اند. تنظیمات، شبکه و قوانین، مسیریابی هوشمند را در بالا ببینید.</p>
 <h2 id="fa-backup-and-restore">پشتیبان‌گیری و بازگردانی</h2>
 <p>تنظیمات، برنامه، <strong>نسخهٔ پشتیبان</strong>. <strong>ذخیره…</strong> یک فایل <code>.json</code> با همهٔ پروفایل‌ها و تنظیمات می‌نویسد. فایل اشتراک‌های شما را دارد: هر کسی که آن را داشته باشد می‌تواند از آن‌ها استفاده کند. یک رمز عبور اختیاری (دو بار پرسیده می‌شود) آن را رمزگذاری می‌کند. <strong>بازگردانی…</strong> فایل را باز می‌کند، در صورت نیاز رمز می‌پرسد، پروفایل‌های داخل آن و نسخه‌ای از Kova را که آن را ساخته نشان می‌دهد و <strong>تنظیمات را هم بازگردانی کن: پوسته، قوانین، DNS و بقیه</strong> را پیشنهاد می‌دهد. پروفایل‌هایی که از قبل وجود دارند رد می‌شوند. پشتیبانی که با نسخهٔ جدیدتری از Kova ساخته شده باشد پذیرفته نمی‌شود.</p>
+<p>اگر پروفایل‌های محلیِ نسخهٔ پشتیبان مرجع صدور گواهی اضافه کنند، Kova تعدادشان را نشان می‌دهد و دوباره اجازه می‌خواهد. برای کنار گذاشتنشان <strong>بازیابی بدون مراجع گواهی</strong> و برای استفاده از آن‌ها <strong>اعتماد و بازیابی</strong> را بزنید.</p>
 <h2 id="fa-languages-themes-pictures">زبان‌ها، پوسته‌ها، تصاویر</h2>
 <p>چهار زبان: انگلیسی، روسی، فارسی (راست به چپ) و چینی. دوازده پوسته به‌علاوهٔ <strong>مطابق سیستم</strong>. تصاویر و رنگ‌ها در تنظیمات، ظاهر هستند. یک فایل پوسته می‌تواند همهٔ آن‌ها را داشته باشد.</p>
 <h2 id="fa-what-kova-connects-to-1">نشانی‌هایی که Kova به آن‌ها وصل می‌شود</h2>
@@ -1363,6 +1384,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>再次检查</strong> 重新执行检查。</li>
 <li>使用 <code>ya.ru</code> 检查网络本身是否正常。</li>
 </ul>
+<p>在 Windows 上，只有 TUN 和 Fake-IP 均已启用、qBittorrent 保存的设置明确绑定了物理网卡或其某个 IP 地址，并且当前的 UDP 套接字证实了该绑定，Kova 才会发出警告。警告会显示网卡名称，并说明如何让 qBittorrent 使用隧道。</p>
 <h3 id="zh-connect-and-status">连接和状态</h3>
 <ul>
 <li>大电源按钮用于连接和断开。在有配置之前它是禁用的。</li>
@@ -1469,6 +1491,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 </ul>
 <p>它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard <code>.conf</code>、base64 订阅，以及 <code>vless</code>、<code>vmess</code>、<code>trojan</code>、<code>ss</code>、<code>hysteria2</code>（<code>hy2</code>）、<code>tuic</code>、<code>wireguard</code>、<code>anytls</code>、<code>socks</code> 和 <code>naive+https</code> 分享链接。Kova 还能打开 <code>kova://</code> 链接，它会填好这个对话框；仍需你按 <strong>导入</strong>。</p>
 <p>订阅最大 20 MB。当它来自链接时，如果服务商给出了名称和更新间隔，Kova 会采用（默认 12 小时）。</p>
+<p>如果本地配置添加了证书颁发机构，Kova 会显示其数量，并询问是否在代理内核建立连接时信任它们。选择 <strong>不信任并导入</strong> 可略过这些机构，选择 <strong>信任并导入</strong> 可使用它们。Kova 会略过远程订阅提供的额外证书颁发机构。 如果现有 Xray 配置依赖额外证书，请重新导入该配置，选择 <strong>信任并导入</strong> 以批准受支持的内嵌证书，然后选用新配置。导入本地配置时，Kova 会报告不受支持的 Xray 证书设置。已有的本地 Clash 配置在使用 Mihomo 时仍可使用配置中保留的证书颁发机构。</p>
 <h3 id="zh-profile-list">配置列表</h3>
 <ul>
 <li><strong>全部更新</strong>（有订阅时显示）：更新所有订阅。</li>
@@ -1531,7 +1554,11 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>标注为 <strong>优先于预设</strong>。用 <strong>匹配类型</strong>、<strong>值</strong> 和 <strong>发送到</strong> 添加规则，然后按 <strong>添加规则</strong>。新规则排在最上面。</p>
 <p>匹配类型：<strong>域名及子域名</strong>（<code>example.org</code>）、<strong>精确域名</strong>、<strong>域名包含</strong>、<strong>Geosite 列表</strong>（列表名，例如 <code>youtube</code>）、<strong>国家（GeoIP）</strong>（代码，例如 <code>DE</code>）、<strong>IP 段</strong>（CIDR，例如 <code>203.0.113.0/24</code>）和 <strong>应用（进程名）</strong>（<code>steam.exe</code>）。</p>
 <p>目标：<strong>代理（主组）</strong>、<strong>DIRECT</strong>、<strong>REJECT</strong>（拦截）、<strong>{country} 最快</strong>（你的服务器所在的每个国家各有一项），以及配置中的任意分组。</p>
+<p>在 <strong>发送到</strong> 的 <strong>指定服务器</strong> 下，选择当前配置中定义的服务器。对于 Clash 仅通过 <code>proxy-providers</code> 提供的服务器，请选择其代理组。如果所选服务器消失，例如在订阅更新后，规则会改用 <strong>Proxy</strong>，并在该规则所在行显示缺失的服务器名称。</p>
 <p>拖动手柄或用方向键调整顺序；靠上的规则优先。叉号删除规则。</p>
+<p><strong>搜索规则</strong> 也会搜索已折叠的分组。使用 <strong>编辑备注和分组</strong> 为规则添加本地备注或指定分组名称。点击分组名称可折叠或展开分组。清空搜索并展开所有分组后即可调整顺序。</p>
+<p><strong>导出规则…</strong> 将完整列表按原顺序保存为 Kova 的 <code>.json</code> 文件，其中包括目标、开关状态、备注和分组。<strong>导入规则…</strong> 会准备好用文件中的列表替换当前列表。点 <strong>应用</strong> 确认替换。</p>
+<p>如果 Kova 能确定前面某条已启用的域名或 IP 段规则完全覆盖后面的规则，就会显示警告，并指出前面那条规则的编号。</p>
 <p><strong>开关与命中（0.6.0 新增）。</strong> 每条规则都有一个开关。关闭的规则仍留在列表和备份中，但不会写入 Mihomo 或 Xray 的配置，流量会落到下一条规则；重新连接和重启 Kova 后它仍是关闭的，关闭期间也不需要路由数据（重新开启时会再次检查）。与本页的其他修改一样，开关要点 <strong>应用</strong> 后才生效，并且无需重新连接即可载入。<strong>为应用设置路由</strong> 的每一行也有同样的开关。当 Kova 以规则模式通过 Mihomo 连接时，<strong>命中</strong> 一列显示你的每条规则自连接或当前运行配置上次更改以来处理的连接数（新规则、订阅更新等无需重新连接即可载入的更改会让计数重新开始），或显示 <strong>尚无命中</strong>。Kova 约每 5 秒向 Mihomo 询问一次，且仅在本页打开时。使用 Xray、全局或直连模式、未连接时，或你的规则没有一条在当前运行的配置中时（Clash 配置只有开启 <strong>应用于导入的 Clash 配置</strong> 时才会使用它们），都不显示计数，开关仍然有效。Kova 为 <strong>流量会走哪里？</strong> 自己打开的连接也会被计入。</p>
 <ul>
 <li><strong>ChatGPT、Claude、Gemini 和其他 AI 服务经由</strong> 某个国家：一次点击即添加一条针对 <code>category-ai-!cn</code> 的 Geosite 规则，指向所选国家中最快的服务器。该规则不存在时才显示。</li>
@@ -1657,6 +1684,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>三项都是测试版，默认关闭。见上文“设置”→“网络”以及“规则”→“智能路由”。</p>
 <h2 id="zh-backup-and-restore">备份和恢复</h2>
 <p>“设置”→“应用”→ <strong>备份</strong>。<strong>保存…</strong> 写出一个包含所有配置和设置的 <code>.json</code> 文件。该文件包含你的订阅：任何拿到它的人都能使用它们。可选密码（需输入两次）会加密它。<strong>恢复…</strong> 打开文件，需要时询问密码，显示其中的配置和创建它的 Kova 版本，并提供 <strong>同时恢复设置：主题、规则、DNS 等</strong>。已存在的配置会跳过。来自更新版本 Kova 的备份会被拒绝。</p>
+<p>如果备份中的本地配置添加了证书颁发机构，Kova 会显示其数量并再次征求同意。选择 <strong>不信任并恢复</strong> 可略过这些机构，选择 <strong>信任并恢复</strong> 可使用它们。</p>
 <h2 id="zh-languages-themes-pictures">语言、主题、图片</h2>
 <p>四种语言：英语、俄语、波斯语（从右到左）和中文。十二个主题外加 <strong>跟随系统</strong>。图片和颜色在“设置”→“外观”中。主题文件可以包含它们全部。</p>
 <h2 id="zh-what-kova-connects-to-1">Kova 会连接哪些地方</h2>

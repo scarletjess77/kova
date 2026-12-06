@@ -24,6 +24,11 @@ export function describe(c: Check): { title: string; text: string } {
       return { title: t('Through Kova'), text: ok ? t('Sites open through Kova.') : t('Sites don’t open through Kova: {why}', { why: d }) };
     case 'capture':
       return { title: t('Your apps'), text: ok ? t('Apps are sent through Kova.') : t('Apps aren’t sent through Kova. Turn on System proxy or TUN mode.') };
+    case 'qbittorrent-adapter':
+      return {
+        title: 'qBittorrent',
+        text: t('qBittorrent is bound to {adapter}. Its traffic may bypass Kova’s tunnel or stall. To use Kova’s tunnel, open Options → Advanced in qBittorrent. Set “Network interface” to “Any interface” and “Optional IP address to bind to” to “All addresses”.', { adapter: d }),
+      };
     case 'exit':
       if (c.state === 'warn' && !app.status.running) return { title: t('Your address'), text: t('Not connected: sites see your own address {ip}.', { ip: d }) };
       if (c.state === 'warn') return { title: t('Your address'), text: t('Sites see the same address {ip} with Kova and without it. Traffic isn’t going through a server.', { ip: d }) };

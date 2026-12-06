@@ -90,6 +90,99 @@ pub fn looks_like(doc: &Value) -> bool {
         .is_some_and(|o| o.iter().any(|o| o.as_object().is_some_and(|m| m.keys().any(|k| crate::fold_key(k) == "protocol"))))
 }
 
+/// Keep Xray's verification roots out of an incoming config on decline. Download
+/// transports can have their own TLS settings inside the outbound's stream settings.
+pub(crate) fn without_certificate_authorities(body: &str) -> Option<(usize, String)> {
+    let mut doc = serde_json::from_str::<Value>(body).ok()?;
+    let count = remove_certificate_authorities(&mut doc);
+    (count != 0).then(|| (count, doc.to_string()))
+}
+
+fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value.as_object()?.iter().rev().find(|(key, _)| crate::fold_key(key) == name).map(|(_, value)| value)
+}
+
+pub(crate) fn file_backed_certificate(cert: &Value) -> bool {
+    cert.as_object().is_some_and(|cert| cert.keys().any(|key| matches!(crate::fold_key(key).as_str(), "certificatefile" | "keyfile")))
+}
+
+fn inline_certificate_count(cert: &Value) -> usize {
+    if file_backed_certificate(cert) {
+        return 0;
+    }
+    cert.as_object().into_iter().flatten()
+        .filter(|(key, _)| crate::fold_key(key) == "certificate")
+        .filter_map(|(_, lines)| lines.as_array())
+        .map(|lines| {
+            let pem = lines.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+            crate::pem_authority_count(&pem)
+        }).sum()
+}
+
+fn tls_certificate_count(tls: &serde_json::Map<String, Value>) -> usize {
+    tls.iter().filter(|(key, _)| crate::fold_key(key) == "certificates")
+        .filter_map(|(_, value)| value.as_array()).flatten().map(inline_certificate_count).sum()
+}
+
+/// Remove inline certificates from every Xray TLS config. Windows can add them to
+/// its trust pool regardless of their usage label. File-backed entries are confined
+/// separately by the outbound generator and do not count as added trust.
+pub(crate) fn remove_certificate_authorities(value: &mut Value) -> usize {
+
+    match value {
+        Value::Object(object) => object.iter_mut().map(|(key, value)| match crate::fold_key(key).as_str() {
+            "headers" => 0,
+            "tlssettings" | "tlsconfig" => value.as_object_mut().map_or(0, |tls| {
+                let count = tls_certificate_count(tls);
+                if count != 0 {
+                    tls.retain(|key, _| !matches!(crate::fold_key(key).as_str(), "certificates" | "disablesystemroot"));
+                }
+                count
+            }),
+            _ => remove_certificate_authorities(value),
+        }).sum(),
+        Value::Array(values) => values.iter_mut().map(remove_certificate_authorities).sum(),
+        _ => 0,
+    }
+}
+
+/// Count the certificates that the generated outbound can actually use. The broader
+/// sanitizer above also removes certificates from unsupported or unused sections.
+pub(crate) fn outgoing_certificate_authorities(outbound: &Value) -> usize {
+    fn count_tls(tls: Option<&Value>) -> usize {
+        tls.and_then(|tls| field(tls, "certificates")).and_then(Value::as_array).into_iter().flatten().map(inline_certificate_count).sum()
+    }
+
+    fn count_stream(stream: &Value) -> usize {
+        fn is(object: &Value, key: &str, expected: &str) -> bool {
+            field(object, key).and_then(Value::as_str).is_some_and(|value| value.eq_ignore_ascii_case(expected))
+        }
+        let mut count = if is(stream, "security", "tls") { count_tls(field(stream, "tlssettings")) } else { 0 };
+        if let Some(mask) = field(stream, "finalmask") {
+            for entry in field(mask, "udp").and_then(Value::as_array).into_iter().flatten() {
+                if is(entry, "type", "xdns")
+                    && let Some(settings) = field(entry, "settings")
+                {
+                    for resolver in field(settings, "resolvers").and_then(Value::as_array).into_iter().flatten() {
+                        count += count_tls(field(resolver, "tlsconfig"));
+                    }
+                }
+            }
+        }
+        let network = field(stream, "method").filter(|value| !value.is_null()).or_else(|| field(stream, "network"));
+        if network.and_then(Value::as_str).is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "xhttp" | "splithttp"))
+            && let Some(xhttp) = field(stream, "xhttpsettings").filter(|value| !value.is_null()).or_else(|| field(stream, "splithttpsettings"))
+            && !is(xhttp, "mode", "stream-one")
+            && let Some(download) = field(field(xhttp, "extra").unwrap_or(xhttp), "downloadsettings")
+        {
+            count += count_stream(download);
+        }
+        count
+    }
+
+    field(outbound, "streamsettings").map_or(0, count_stream)
+}
+
 /// Returns the nodes and a warning per outbound that could not be converted.
 pub fn parse(doc: &Value) -> (Vec<Node>, Vec<String>) {
     let configs: Vec<&Value> = match doc {
@@ -262,18 +355,18 @@ fn convert(o: &Value, name: String) -> Result<Node, String> {
     };
 
     let alpn = |t: &Value| t.get("alpn").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    let source_tls = field(&stream, "tlssettings").unwrap_or(&Value::Null);
     let tls = match s(&stream, "security").as_deref() {
         Some("tls") => {
-            let t = stream.get("tlsSettings").cloned().unwrap_or(Value::Null);
             Some(Tls {
-                sni: s(&t, "serverName"),
-                alpn: alpn(&t),
-                fingerprint: s(&t, "fingerprint"),
-                insecure: t.get("allowInsecure").and_then(Value::as_bool).unwrap_or(false),
+                sni: s(source_tls, "serverName"),
+                alpn: alpn(source_tls),
+                fingerprint: s(source_tls, "fingerprint"),
+                insecure: field(source_tls, "allowinsecure").and_then(Value::as_bool).unwrap_or(false),
                 reality: None,
                 // What Xray 26 has instead of `allowInsecure` for a server with its own certificate.
-                pin: s(&t, "pinnedPeerCertSha256").and_then(|p| crate::links::normalise_pin(&p)),
-                ech: s(&t, "echConfigList").and_then(|e| Ech::from_xray(&e)),
+                pin: s(source_tls, "pinnedPeerCertSha256").and_then(|p| crate::links::normalise_pin(&p)),
+                ech: s(source_tls, "echConfigList").and_then(|e| Ech::from_xray(&e)),
             })
         }
         Some("reality") => {
@@ -298,13 +391,74 @@ fn convert(o: &Value, name: String) -> Result<Node, String> {
         let n = |k: &str| m.get(k).and_then(Value::as_i64).and_then(|v| i32::try_from(v).ok());
         Mux::Xray { concurrency: n("concurrency"), xudp_concurrency: n("xudpConcurrency"), xudp_proxy_udp443: s(m, "xudpProxyUDP443") }
     });
-    Ok(Node { name, server, port, protocol, transport, tls, udp: true, mux })
+    let mut node = Node { name, server, port, protocol, transport, tls, udp: true, mux };
+    // Keep Kova's typed protocol, transport and TLS settings when building the outbound.
+    // Only the inline certificate set and its system-root policy need native Xray fields.
+    if node.tls.as_ref().is_some_and(|tls| !tls.insecure && tls.reality.is_none())
+        && let Some(certs) = field(source_tls, "certificates").and_then(Value::as_array)
+    {
+        let inline: Vec<Value> = certs.iter().filter(|cert| inline_certificate_count(cert) != 0).cloned().collect();
+        if !inline.is_empty()
+            && let Some(mut raw) = crate::gen_xray::outbound(&node)
+        {
+            let tls = &mut raw["streamSettings"]["tlsSettings"];
+            tls["certificates"] = inline.into();
+            if let Some(disable_system_root) = field(source_tls, "disablesystemroot").and_then(Value::as_bool) {
+                tls["disableSystemRoot"] = disable_system_root.into();
+            }
+            node.protocol = Protocol::XrayOutbound { kind, raw };
+        }
+    }
+    Ok(node)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn declining_inline_certificates_keeps_xray_servers_and_other_tls_settings() {
+        let doc = json!([{
+            "outbounds": [{
+                "tag": "Compatible",
+                "protocol": "trojan",
+                "settings": { "address": "example.com", "port": 443, "password": "test" },
+                "streamSettings": {
+                    "network": "xhttp",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "disableSystemRoot": true,
+                        "serverName": "example.com",
+                        "certificates": [
+                            {"usage": "verify", "certificate": ["root 1"]},
+                            {"certificate": ["client cert"], "key": ["client key"]}
+                        ]
+                    },
+                    "xhttpSettings": { "path": "/test", "extra": {
+                        "downloadSettings": { "security": "tls", "TlsSettings": {
+                            "Certificates": [{"Usage": "Verify", "Certificate": ["root 2"]}],
+                            "serverName": "download.example.com"
+                        } }
+                    }}
+                }
+            }]
+        }]);
+        let raw = doc.to_string();
+        let (count, stripped) = without_certificate_authorities(&raw).unwrap();
+        assert_eq!(count, 3);
+        assert!(without_certificate_authorities(&stripped).is_none());
+        let stripped: Value = serde_json::from_str(&stripped).unwrap();
+        let stream = &stripped[0]["outbounds"][0]["streamSettings"];
+        let tls = &stream["tlsSettings"];
+        assert!(tls.get("disableSystemRoot").is_none());
+        assert_eq!(tls["serverName"], "example.com");
+        assert!(tls.get("certificates").is_none());
+        assert_eq!(stream["xhttpSettings"]["extra"]["downloadSettings"]["TlsSettings"]["serverName"], "download.example.com");
+        let (nodes, warnings) = parse(&stripped);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(nodes[0].name, "Compatible");
+    }
 
     /// What a Remnawave panel sends for the xray-json format: one config per server.
     fn panel() -> Value {

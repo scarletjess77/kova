@@ -23,7 +23,7 @@ export interface GeoInfo { installed: GeoMarker | null; files: { name: string; s
 export type RuleKind = 'domain' | 'domain-suffix' | 'domain-keyword' | 'geosite' | 'geoip' | 'ip-cidr' | 'process-name' | 'match';
 
 /** `disabled`: switched off, kept but left out of every config; absent when on. */
-export interface Rule { kind: RuleKind; value: string; target: string; disabled?: boolean }
+export interface Rule { kind: RuleKind; value: string; target: string; server?: string; disabled?: boolean; note?: string; group?: string }
 /** How many connections each of the user's rules took, as the running Mihomo counts them;
  *  `hits` is null for a rule the running config leaves out. */
 export type RuleHits =
@@ -220,7 +220,9 @@ export interface ConnectionsSnapshot { upload_total: number; download_total: num
 
 export interface CoreStatus { core: CoreKind; installed: string | null; latest: string | null }
 export interface DeviceInfo { tv: boolean; camera: boolean; batteryFree?: boolean; maker?: string; fullScreen?: boolean }
-export interface BackupSummary { needs_password: boolean; kova: string | null; created: number | null; profiles: string[] }
+export interface AuthorityPreview { id: string; authorities: number; name: string }
+export type ProfileImport = { kind: 'added'; profile: Profile } | { kind: 'needs_consent'; preview: AuthorityPreview };
+export interface BackupSummary { needs_password: boolean; kova: string | null; created: number | null; profiles: string[]; id: string | null; authorities: number }
 
 export interface ExitInfo { ip: string; country: string; country_code: string; city: string; network: string }
 
@@ -245,7 +247,9 @@ export const api = {
   connect: () => invoke<void>('connect'),
   disconnect: () => invoke<void>('disconnect'),
   saveSettings: (settings: Settings) => invoke<Settings>('save_settings', { settings }),
-  addProfile: (input: string, name?: string) => invoke<Profile>('add_profile', { input, name }),
+  beginProfileImport: (input: string, name?: string) => invoke<ProfileImport>('begin_profile_import', { input, name }),
+  finishProfileImport: (id: string, allowAuthorities: boolean) => invoke<Profile>('finish_profile_import', { id, allowAuthorities }),
+  cancelProfileImport: (id: string) => invoke<void>('cancel_profile_import', { id }),
   updateProfile: (id: string) => invoke<Profile>('update_profile', { id }),
   updateAllProfiles: () => invoke<[string, string][]>('update_all_profiles'),
   removeProfile: (id: string) => invoke<void>('remove_profile', { id }),
@@ -256,6 +260,7 @@ export const api = {
   getProfileContent: (id: string) => invoke<string>('get_profile_content', { id }),
   saveProfileContent: (id: string, text: string) => invoke<void>('save_profile_content', { id, text }),
   profileNodes: (id: string) => invoke<NodeView[]>('profile_nodes', { id }),
+  ruleServers: () => invoke<Record<string, string>>('rule_servers'),
   nodeDetails: (id: string, name: string) => invoke<NodeDetails>('node_details', { id, name }),
   getProxies: () => invoke<ProxySnapshot>('get_proxies'),
   selectProxy: (group: string, name: string) => invoke<void>('select_proxy', { group, name }),
@@ -300,14 +305,16 @@ export const api = {
   crashNotice: () => invoke<boolean>('crash_notice'),
   backupSave: (password: string | null, path: string | null, name: string) => invoke<boolean>('backup_save', { password, path, name }),
   backupOpen: (text: string, password: string | null) => invoke<BackupSummary>('backup_open', { text, password }),
-  backupRestore: (withSettings: boolean) => invoke<{ added: number; skipped: number }>('backup_restore', { withSettings }),
+  backupRestore: (id: string, withSettings: boolean, allowAuthorities: boolean) => invoke<{ added: number; skipped: number }>('backup_restore', { id, withSettings, allowAuthorities }),
+  backupCancel: (id: string) => invoke<void>('backup_cancel', { id }),
   pickTextFile: () => invoke<string | null>('pick_text_file'),
   diagnose: () => invoke<Check[]>('diagnose'),
   privacyCheck: () => invoke<Check[]>('privacy_check'),
   speedTest: () => invoke<{ through_kova: number | null; direct: number | null }>('speed_test'),
   lanAddress: () => invoke<string | null>('lan_address'),
-  receiveStart: () => invoke<{ url: string }>('receive_start'),
-  receiveStop: () => invoke<void>('receive_stop'),
+  receiveStart: () => invoke<{ url: string; id: string }>('receive_start'),
+  receiveStop: (id: string) => invoke<void>('receive_stop', { id }),
+  receiveFinish: (session: string, id: string, allowAuthorities: boolean) => invoke<Profile>('receive_finish', { session, id, allowAuthorities }),
   vpnApps: () => invoke<{ apps: VpnApp[] }>('vpn_apps'),
   openVpnSettings: () => invoke<void>('open_vpn_settings'),
   learnedSites: () => invoke<Learned[]>('learned_sites'),

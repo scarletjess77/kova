@@ -9,11 +9,14 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
+use kova_engine::engine::{ProfileConsent, ProfileImport};
 use kova_engine::{Engine, Error};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+use crate::import::{Pending, Preview};
 
 /// The address other devices on the network reach this one at: the one the system would
 /// use to go out. Connecting a UDP socket sends nothing.
@@ -27,6 +30,13 @@ pub fn lan_ip() -> Option<IpAddr> {
 #[derive(Serialize, Clone)]
 pub struct Receiving {
     pub url: String,
+    pub id: String,
+}
+
+#[derive(Clone, Serialize)]
+struct ReceivedConsent<'a> {
+    session: &'a str,
+    preview: Preview,
 }
 
 /// The most a request body may be: a large list of share links pasted as text is far less,
@@ -81,28 +91,51 @@ impl Drop for Slot {
     }
 }
 
-/// The running form, if any, so a second start or a stop finds it.
-static CURRENT: std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = std::sync::Mutex::new(None);
+/// One form and its pending preview, valid until the receiving dialog closes.
+struct Session {
+    id: String,
+    task: tauri::async_runtime::JoinHandle<()>,
+    pending: Arc<Pending<ProfileConsent>>,
+}
 
-pub fn stop() {
-    if let Some(h) = CURRENT.lock().unwrap().take() {
-        h.abort();
+static CURRENT: std::sync::Mutex<Option<Session>> = std::sync::Mutex::new(None);
+
+pub fn stop(id: Option<&str>) {
+    let mut current = CURRENT.lock().unwrap();
+    if current.as_ref().is_some_and(|session| id.is_none_or(|id| id == session.id)) {
+        current.take().unwrap().task.abort();
     }
 }
 
+pub fn take_consent(session: &str, id: &str) -> Result<ProfileConsent, Error> {
+    let current = CURRENT.lock().unwrap();
+    let current = current.as_ref().filter(|current| current.id == session).ok_or_else(|| Error::Other("The receiving dialog is closed".into()))?;
+    current.pending.take(id)
+}
+
 pub async fn start(app: AppHandle, engine: Arc<Engine>, ru: bool) -> Result<Receiving, Error> {
-    stop();
     let ip = lan_ip().ok_or_else(|| Error::Other("This device is not on a local network".into()))?;
     let listener = TcpListener::bind(SocketAddr::new(ip, 0)).await?;
-    let token = uuid::Uuid::new_v4().simple().to_string();
-    let url = format!("http://{}/{token}", listener.local_addr()?);
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let url = format!("http://{}/{id}", listener.local_addr()?);
+    let pending = Arc::new(Pending::default());
+    let task_pending = pending.clone();
+    let token = Arc::new(id.clone());
     let task = tauri::async_runtime::spawn(async move {
         let notify = app.clone();
-        let added: Added = Arc::new(move |name: &str| {
-            let _ = notify.emit("engine", &kova_engine::Event::Profiles);
-            let _ = notify.emit("toast", format!("{} {name}", if ru { "Добавлено с другого устройства:" } else { "Added from another device:" }));
+        let session = token.clone();
+        let report: Report = Arc::new(move |result| match result {
+            ProfileImport::Added(profile) => {
+                let _ = notify.emit("engine", &kova_engine::Event::Profiles);
+                let _ = notify.emit("toast", format!("{} {}", if ru { "Добавлено с другого устройства:" } else { "Added from another device:" }, profile.name));
+                let _ = notify.emit("receive-added", session.as_str());
+            }
+            ProfileImport::NeedsConsent(import) => {
+                let preview = task_pending.preview(import);
+                let _ = notify.emit("receive-consent", ReceivedConsent { session: session.as_str(), preview });
+            }
         });
-        let (token, taken) = (Arc::new(token), Arc::new(tokio::sync::Mutex::new(false)));
+        let taken = Arc::new(tokio::sync::Mutex::new(false));
         let done = Arc::new(tokio::sync::Notify::new());
         let slots = Slots::new();
         // Each request on its own: a device that connects and says nothing must not
@@ -113,10 +146,10 @@ pub async fn start(app: AppHandle, engine: Arc<Engine>, ru: bool) -> Result<Rece
                     accepted = listener.accept() => {
                         let Ok((sock, peer)) = accepted else { continue };
                         let Some(slot) = slots.admit(peer.ip()) else { continue };
-                        let (token, engine, added, taken, done) = (token.clone(), engine.clone(), added.clone(), taken.clone(), done.clone());
+                        let (token, engine, report, taken, done) = (token.clone(), engine.clone(), report.clone(), taken.clone(), done.clone());
                         tokio::spawn(async move {
                             let _slot = slot;
-                            if handle(sock, &token, &engine, &*added, &taken, ru).await {
+                            if handle(sock, &token, &engine, &*report, &taken, ru).await {
                                 done.notify_one();
                             }
                         });
@@ -128,11 +161,14 @@ pub async fn start(app: AppHandle, engine: Arc<Engine>, ru: bool) -> Result<Rece
         let _ = tokio::time::timeout(Duration::from_secs(600), serve).await;
         let _ = app.emit("receive-ended", ());
     });
-    *CURRENT.lock().unwrap() = Some(task);
-    Ok(Receiving { url })
+    let old = CURRENT.lock().unwrap().replace(Session { id: id.clone(), task, pending });
+    if let Some(old) = old {
+        old.task.abort();
+    }
+    Ok(Receiving { url, id })
 }
 
-type Added = Arc<dyn Fn(&str) + Send + Sync>;
+type Report = Arc<dyn Fn(ProfileImport) + Send + Sync>;
 
 /// How a request came in: whole, too large, or not whole before the time ran out or the
 /// sender hung up.
@@ -180,8 +216,8 @@ async fn receive(sock: &mut (impl AsyncReadExt + Unpin)) -> Received {
     if matches!(rest, Ok(Some(()))) { Received::Whole(buf, end) } else { Received::Incomplete }
 }
 
-/// Serve one request. True once a profile was added; `taken` lets only one be.
-async fn handle(mut sock: tokio::net::TcpStream, token: &str, engine: &Arc<Engine>, added: &(dyn Fn(&str) + Sync), taken: &tokio::sync::Mutex<bool>, ru: bool) -> bool {
+/// Serve one request. Only one submission is accepted, even when it needs consent.
+async fn handle(mut sock: tokio::net::TcpStream, token: &str, engine: &Engine, report: &(dyn Fn(ProfileImport) + Sync), taken: &tokio::sync::Mutex<bool>, ru: bool) -> bool {
     let (buf, end) = match receive(&mut sock).await {
         Received::Whole(buf, end) => (buf, end),
         Received::TooLarge => {
@@ -209,17 +245,28 @@ async fn handle(mut sock: tokio::net::TcpStream, token: &str, engine: &Arc<Engin
     let path = format!("/{token}");
     let t = |en: &'static str, rus: &'static str| if ru { rus } else { en };
 
-    let (status, body, added) = if first.starts_with(&format!("GET {path} ")) {
+    let (status, body, accepted) = if first.starts_with(&format!("GET {path} ")) {
         ("200 OK", page(t("Add a profile to Kova", "Добавить профиль в Kova"), &form(&path, ru)), false)
     } else if first.starts_with(&format!("POST {path} ")) {
         let text = form_field(&String::from_utf8_lossy(&buf[end + 4..]), "text");
         let mut taken = taken.lock().await;
-        let result = if *taken { Err(Error::Other(t("A profile was already added from this page", "С этой страницы профиль уже добавлен").into())) } else { engine.add_profile(text.trim(), None).await };
+        let result = if *taken {
+            Err(Error::Other(t("A profile was already submitted from this page", "С этой страницы профиль уже отправлен").into()))
+        } else {
+            engine.begin_profile_import(&text, None).await
+        };
         match result {
-            Ok(p) => {
+            Ok(result) => {
                 *taken = true;
-                added(&p.name);
-                ("200 OK", page(t("Added", "Добавлено"), &format!("<p>{} <b>{}</b>.</p>", t("Kova added", "Kova добавила"), esc(&p.name))), true)
+                let response = match &result {
+                    ProfileImport::Added(p) => page(t("Added", "Добавлено"), &format!("<p>{} <b>{}</b>.</p>", t("Kova added", "Kova добавила"), esc(&p.name))),
+                    ProfileImport::NeedsConsent(_) => page(t("Sent to Kova", "Отправлено в Kova"), t(
+                        "Review the certificate authorities in Kova on the receiving device to finish importing.",
+                        "Чтобы завершить импорт, проверьте центры сертификации в Kova на принимающем устройстве.",
+                    )),
+                };
+                report(result);
+                ("200 OK", response, true)
             }
             Err(e) => ("200 OK", page(t("Not added", "Не добавлено"), &format!("<p>{}</p>{}", esc(&e.to_string()), form(&path, ru))), false),
         }
@@ -229,7 +276,7 @@ async fn handle(mut sock: tokio::net::TcpStream, token: &str, engine: &Arc<Engin
     let reply = format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
     let _ = sock.write_all(reply.as_bytes()).await;
     let _ = sock.shutdown().await;
-    added
+    accepted
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -294,13 +341,16 @@ mod tests {
 
     /// A phone opens the page, then posts a share link; a wrong address gets nothing.
     #[tokio::test]
-    async fn adds_what_another_device_posts() {
+    async fn adds_authority_free_profiles_posted_by_another_device() {
         let root = tempfile::tempdir().unwrap();
         let engine = Engine::new(root.path()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = std::sync::Mutex::new(Vec::<String>::new());
-        let added = |n: &str| seen.lock().unwrap().push(n.to_string());
+        let added = |result| {
+            let ProfileImport::Added(profile) = result else { panic!("share links need no authority decision") };
+            seen.lock().unwrap().push(profile.name);
+        };
         let taken = tokio::sync::Mutex::new(false);
         async fn send(addr: SocketAddr, req: String) -> String {
             let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -327,7 +377,7 @@ mod tests {
             (http("GET /wrong", &[], ""), "404", false),
             (http("GET /tok", &[], ""), "<form", false),
             (http("POST /tok", &[&format!("Content-Length: {}", body.len())], &body), "Phone node", true),
-            (http("POST /tok", &[&format!("Content-Length: {}", body.len())], &body), "already added", false),
+            (http("POST /tok", &[&format!("Content-Length: {}", body.len())], &body), "already submitted", false),
         ];
         for (req, expect, done) in requests {
             let reply = tokio::spawn(send(addr, req));
@@ -338,6 +388,37 @@ mod tests {
         }
         assert_eq!(*seen.lock().unwrap(), ["Phone node"]);
         assert_eq!(engine.profiles().len(), 1);
+
+        let pending = Pending::default();
+        let preview = std::sync::Mutex::new(None);
+        let report = |result| {
+            let ProfileImport::NeedsConsent(import) = result else { panic!("the authority needs consent on the receiving device") };
+            *preview.lock().unwrap() = Some(pending.preview(import));
+        };
+        let taken = tokio::sync::Mutex::new(false);
+        let body = "text=tls%3A+%7Bcustom-certifactes%3A+%5Broot.pem%5D%7D%0Aproxies%3A%0A++-+%7Bname%3A+Phone+config%2C+type%3A+socks5%2C+server%3A+example.com%2C+port%3A+1080%7D";
+        let req = http("POST /tok", &[&format!("Content-Length: {}", body.len())], body);
+        let reply = tokio::spawn(send(addr, req));
+        let (sock, _) = listener.accept().await.unwrap();
+        assert!(handle(sock, "tok", &engine, &report, &taken, false).await);
+        assert!(reply.await.unwrap().contains("Review the certificate authorities"));
+        assert_eq!(engine.profiles().len(), 1);
+        let preview = preview.into_inner().unwrap().unwrap();
+        let ProfileImport::NeedsConsent(manual) = engine.begin_profile_import(
+            "tls: {custom-certifactes: [manual.pem]}\nproxies:\n  - {name: Manual config, type: socks5, server: example.com, port: 1080}", None,
+        ).await.unwrap() else { panic!("the manual import needs its own decision") };
+        let manual_pending = Pending::default();
+        let manual_preview = manual_pending.preview(manual);
+        assert!(manual_pending.take(preview.id()).is_err());
+        assert!(pending.take(manual_preview.id()).is_err());
+        let manual = engine.finish_profile_import(manual_pending.take(manual_preview.id()).unwrap(), true).await.unwrap();
+        assert!(engine.profile_content(&manual.id).unwrap().contains("manual.pem"));
+
+        let imported = pending.take(preview.id()).unwrap();
+        assert_eq!(imported.authorities(), 1);
+        let profile = engine.finish_profile_import(imported, false).await.unwrap();
+        assert_eq!(profile.name, "Phone config");
+        assert!(!engine.profile_content(&profile.id).unwrap().contains("root.pem"));
     }
 
     #[test]
@@ -388,7 +469,7 @@ mod tests {
         });
         let (sock, _) = listener.accept().await.unwrap();
         let taken = tokio::sync::Mutex::new(false);
-        assert!(!handle(sock, "tok", &engine, &|_: &str| {}, &taken, false).await);
+        assert!(!handle(sock, "tok", &engine, &|_| {}, &taken, false).await);
         let reply = client.await.unwrap();
         assert!(reply.starts_with("HTTP/1.1 413"), "{reply:?}");
         assert_eq!(engine.profiles().len(), 0);

@@ -45,7 +45,11 @@ export async function buildReport(checks?: Check[] | null): Promise<string> {
   if (p) lines.push(`Profile: ${p.format}, ${p.node_count} nodes, core ${p.core}, ${p.source.kind}${p.warnings.length ? `, ${p.warnings.length} entries skipped` : ''}`);
   if (checks?.length) {
     lines.push('', 'Checks:');
-    for (const c of checks) lines.push(`  ${c.state.padEnd(7)} ${c.id}${c.detail ? `: ${c.detail}` : ''}`);
+    for (const c of checks) {
+      // The adapter alias can contain a name chosen by the user.
+      const detail = c.id === 'qbittorrent-adapter' ? null : c.detail;
+      lines.push(`  ${c.state.padEnd(7)} ${c.id}${detail ? `: ${detail}` : ''}`);
+    }
   }
   const crash = await api.lastCrash().catch(() => null);
   if (crash) {

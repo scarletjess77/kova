@@ -35,6 +35,8 @@ Button at the top right (an icon on a phone). It checks the connection step by s
 - **Check again** repeats the checks.
 - Uses `ya.ru` to see whether the network itself works.
 
+On Windows, with both TUN and Fake-IP active, Kova warns about qBittorrent only when its saved settings explicitly bind to a physical adapter or one of its IP addresses and live UDP sockets confirm the binding. The warning names the adapter and explains how to let qBittorrent use the tunnel.
+
 ### Connect and status
 
 - The big power button connects and disconnects. It is disabled until a profile exists.
@@ -152,6 +154,8 @@ It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, b
 
 A subscription must be at most 20 MB. When it comes from a link, Kova takes the name and update interval from the provider if given (default 12 hours).
 
+If a local config adds certificate authorities, Kova shows how many and asks whether to trust them for connections made by the proxy core. Choose **Import without authorities** to leave them out or **Trust and import** to use them. Kova leaves out extra authorities from remote subscriptions. If an existing Xray profile relies on extra certificates, reimport the config, choose **Trust and import** to approve its supported inline certificates, then select the new profile. Kova reports unsupported Xray certificate settings during local import. Existing local Clash profiles running on Mihomo can still use the authorities already in their configs.
+
 ### Profile list
 
 - **Update all** (shown when a subscription exists): updates every subscription.
@@ -229,7 +233,15 @@ Match types: **Domain and subdomains** (`example.org`), **Exact domain**, **Doma
 
 Targets: **Proxy (main group)**, **DIRECT**, **REJECT** (block), **Fastest in {country}** (one entry per country your servers are in) and any group of the profile.
 
+Under **This server** in **Send to**, choose a server defined in the active profile. For servers supplied only through Clash `proxy-providers`, choose their group. If the selected server disappears, such as after a subscription update, the rule uses **Proxy** and its row names the missing server.
+
 Reorder by dragging the grip or with the arrow keys; rules higher up win. The x deletes a rule.
+
+**Search rules** also finds rules in folded groups. Use **Edit note and group** on a rule to add a local note or assign it to a named group. Click a group name to fold or expand it. Clear the search and expand all groups to reorder.
+
+**Export rules…** saves the full ordered list as a Kova `.json` file, including targets, switches, notes and groups. **Import rules…** prepares the file’s list to replace yours. Press **Apply** to confirm the replacement.
+
+Kova warns when it can determine that an earlier enabled domain or IP-range rule fully covers a later rule. The warning gives the earlier rule’s number.
 
 **Switch and matches (new in 0.6.0).** Every rule has a switch. A rule that is switched off stays in the list and in backups, but is left out of the config for Mihomo and for Xray alike, so its traffic falls to the next rule; it stays off after a reconnect and after Kova restarts, and needs no routing data while it is off (it is checked again when switched on). Like other edits on this page the switch waits for **Apply**, then loads without a reconnect. The same switch is on each row of **Route an app**. While Kova is connected with Mihomo in front in **Rule** mode, the **Matches** column shows how many connections each of your rules took since you connected or the running configuration last changed (new rules, a subscription update or other changes loaded without a reconnect start the count again), or **no matches yet**. Kova asks Mihomo about every 5 seconds, and only while this page is open. The counts are not shown with Xray in front, in **Global** or **Direct** mode, or without a connection, nor when none of your rules is in the running configuration (a Clash profile gets them only with **Apply to imported Clash profiles** on); the switch works all the same. The connections Kova opens itself for **Where does this go?** are counted too.
 
@@ -377,6 +389,8 @@ All three are beta and off by default. See Settings, Network, and Rules, Smart r
 ## Backup and restore
 
 Settings, App, **Backup**. **Save...** writes one `.json` file with every profile and the settings. The file holds your subscriptions: anyone who has it can use them. An optional password (asked twice) encrypts it. **Restore...** opens a file, asks for the password if needed, shows the profiles inside and the Kova version that made it, and offers **Also restore the settings: theme, rules, DNS and the rest**. Profiles that are already present are skipped. A backup from a newer Kova is refused.
+
+If local profiles in the backup add certificate authorities, Kova shows the count and asks for consent again. Choose **Restore without authorities** to leave them out or **Trust and restore** to use them.
 
 ## Languages, themes, pictures
 

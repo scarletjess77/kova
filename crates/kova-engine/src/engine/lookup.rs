@@ -805,7 +805,7 @@ mod tests {
     #[tokio::test]
     async fn the_hits_of_the_users_rules_are_read_from_their_places() {
         let f = fake(opened, false).await;
-        let rule = |kind, value: &str, disabled| Rule { kind, value: value.into(), target: "DIRECT".into(), disabled };
+        let rule = |kind, value: &str, disabled| Rule { kind, value: value.into(), target: "DIRECT".into(), disabled, server: None, note: None, group: None };
         let hits = |answer: RuleHits| match answer {
             RuleHits::Counts { rules } => rules.into_iter().map(|r| r.hits).collect::<Vec<_>>(),
             other => panic!("{other:?}"),
@@ -873,7 +873,7 @@ mod tests {
             }
         });
         let mut opts = RuntimeOptions { presets: Vec::new(), ..Default::default() };
-        opts.custom_rules = vec![Rule { kind: RuleKind::Domain, value: "a.example".into(), target: "DIRECT".into(), disabled: false }];
+        opts.custom_rules = vec![Rule::new(RuleKind::Domain, "a.example", "DIRECT")];
         {
             let mut run = f.engine.run.lock().await;
             let r = run.as_mut().unwrap();
@@ -896,7 +896,7 @@ mod tests {
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
         opts.custom_rules[0].disabled = true;
-        opts.custom_rules.push(Rule { kind: RuleKind::Domain, value: "b.example".into(), target: "DIRECT".into(), disabled: false });
+        opts.custom_rules.push(Rule::new(RuleKind::Domain, "b.example", "DIRECT"));
         f.engine.run.lock().await.as_mut().unwrap().known.change(Known::of(&opts, None));
         assert!(asking.await.unwrap().is_err());
         f.end().await;

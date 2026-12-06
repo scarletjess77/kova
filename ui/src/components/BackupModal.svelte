@@ -1,11 +1,13 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
+  import { onDestroy } from 'svelte';
   import { open, save } from '@tauri-apps/plugin-dialog';
   import { api, type BackupSummary } from '../lib/api';
   import { i18n, t, tn } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
+  import AuthorityWarning from './AuthorityWarning.svelte';
 
   // Saving or restoring a backup: every profile with its content, and the settings.
   // On the desktop the system's file dialog picks the file; on Android its file picker.
@@ -17,6 +19,11 @@
   let text = $state<string | null>(null);
   let summary = $state<BackupSummary | null>(null);
   let withSettings = $state(true);
+  let closed = false;
+  onDestroy(() => {
+    closed = true;
+    if (summary?.id) void api.backupCancel(summary.id);
+  });
 
   const fileName = () => `kova-backup-${new Date().toISOString().slice(0, 10)}.json`;
   let mismatch = $derived(password !== again);
@@ -52,18 +59,30 @@
   }
 
   async function openBackup() {
-    if (!text) return;
+    if (!text || busy) return;
+    const body = text;
     busy = true;
-    summary = (await app.run(() => api.backupOpen(text!, password || null))) ?? null;
+    const opened = await app.run(() => api.backupOpen(body, password || null));
     busy = false;
+    if (closed) {
+      if (opened?.id) void api.backupCancel(opened.id);
+      return;
+    }
+    summary = opened ?? null;
   }
 
-  async function restore() {
+  async function restore(allowAuthorities: boolean) {
+    const id = summary?.id;
+    if (!id || busy) return;
     busy = true;
     const shown = app.toast;
-    const r = await app.run(() => api.backupRestore(withSettings));
+    const r = await app.run(() => api.backupRestore(id, withSettings, allowAuthorities));
     busy = false;
-    if (!r) return;
+    if (!r) {
+      text = null;
+      summary = null;
+      return;
+    }
     const st = await api.getState().catch(() => null);
     if (st) {
       app.profiles = st.profiles;
@@ -125,13 +144,19 @@
         <ul class="names">{#each summary.profiles as name, i (i)}<li class="selectable">{name}</li>{/each}</ul>
       </div>
       <label class="chk"><input type="checkbox" bind:checked={withSettings} />{t('Also restore the settings: theme, rules, DNS and the rest')}</label>
+      {#if summary.authorities}
+        <AuthorityWarning count={summary.authorities} />
+      {/if}
     {/if}
     {#snippet footer()}
       <button class="btn ghost" onclick={onclose}>{t('Cancel')}</button>
       {#if summary?.needs_password}
         <button class="btn primary" class:busy onclick={openBackup} disabled={busy || !password}>{#if busy}<Icon name="refresh" />{t('Working…')}{:else}{t('Open')}{/if}</button>
+      {:else if summary?.authorities}
+        <button class="btn primary" onclick={() => restore(false)} disabled={busy}>{t('Restore without authorities')}</button>
+        <button class="btn" onclick={() => restore(true)} disabled={busy}>{t('Trust and restore')}</button>
       {:else if summary}
-        <button class="btn primary" class:busy onclick={restore} disabled={busy}>{#if busy}<Icon name="refresh" />{t('Working…')}{:else}{t('Restore')}{/if}</button>
+        <button class="btn primary" class:busy onclick={() => restore(false)} disabled={busy}>{#if busy}<Icon name="refresh" />{t('Working…')}{:else}{t('Restore')}{/if}</button>
       {/if}
     {/snippet}
   </Modal>

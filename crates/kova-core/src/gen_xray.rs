@@ -81,7 +81,7 @@ fn stream(n: &Node) -> Value {
                         tls["echConfigList"] = ech.to_xray().into();
                     }
                     // Certificate checks off: Xray no longer has "allowInsecure"; the
-                    // certificate is pinned instead (see `with_pin`).
+                    // certificate is pinned instead (see `runtime_outbound`).
                     s.insert("tlsSettings".into(), tls);
                 }
             }
@@ -105,7 +105,7 @@ fn confine_stream(v: &mut Value) {
                     "headers" => continue,
                     "certificates" => {
                         if let Value::Array(certs) = v {
-                            certs.retain(|c| !c.as_object().is_some_and(|c| c.keys().any(|k| ["certificatefile", "keyfile"].contains(&crate::fold_key(k).as_str()))));
+                            certs.retain(|cert| !crate::xray_json::file_backed_certificate(cert));
                         }
                     }
                     _ => {}
@@ -236,11 +236,13 @@ fn sniffing(opts: &RuntimeOptions) -> Value {
     json!({ "enabled": opts.sniff, "destOverride": ["http", "tls", "quic"], "routeOnly": true })
 }
 
-/// `outbound(n)`, with the certificate pinned when the link turns certificate checks
-/// off (Xray 26.10 refuses "allowInsecure"; a pin trusts exactly that server's
-/// certificate instead of any).
-fn with_pin(n: &Node, opts: &RuntimeOptions) -> Option<Value> {
+/// Apply the profile's trust policy to the outbound both Xray launch modes use.
+fn runtime_outbound(n: &Node, opts: &RuntimeOptions) -> Option<Value> {
     let mut o = outbound(n)?;
+    if !opts.approved_xray_authorities {
+        crate::xray_json::remove_certificate_authorities(&mut o);
+    }
+    // Xray 26.10 replaced allowInsecure with a pin to the server's certificate.
     if n.tls.as_ref().is_some_and(|t| t.insecure && t.reality.is_none() && t.pin.is_none())
         && let Some(pin) = opts.cert_pins.get(&n.name)
         && let Some(tls) = o.get_mut("streamSettings").and_then(|s| s.get_mut("tlsSettings")).and_then(Value::as_object_mut) {
@@ -309,7 +311,7 @@ pub fn sidecar(bridged: &[(&Node, u16)], opts: &RuntimeOptions) -> String {
         json!({ "udp": true, "auth": "password", "accounts": [{ "user": crate::options::LOCAL_USER, "pass": opts.local_password }] })
     };
     for (i, (n, port)) in bridged.iter().enumerate() {
-        let Some(mut o) = with_pin(n, opts) else { continue };
+        let Some(mut o) = runtime_outbound(n, opts) else { continue };
         if opts.anti_dpi_port.is_some() {
             chain_through_anti_dpi(&mut o);
         }
@@ -366,12 +368,22 @@ pub fn lan_ports(opts: &RuntimeOptions) -> Option<(u16, u16)> {
     Some((opts.mixed_port.checked_add(2)?, opts.mixed_port.checked_add(3)?))
 }
 
+/// Servers with a usable Xray outbound and an unambiguous tag.
+pub fn node_server_targets(nodes: &[Node], profile: &str) -> crate::rule_target::ServerTargets {
+    let supported: std::collections::HashSet<&str> = nodes.iter()
+        .filter(|n| crate::compat::supports(crate::CoreKind::Xray, n))
+        .map(|n| n.name.as_str()).collect();
+    let mut targets = crate::rule_target::node_server_targets(profile, nodes.iter().filter(|n| outbound(n).is_some()));
+    targets.retain(|_, name| supported.contains(name.as_str()));
+    targets
+}
+
 /// Full Xray config when Xray is the front core.
 pub fn full(nodes: &[Node], selection: &Selection, opts: &RuntimeOptions) -> String {
     let mut outbounds_nodes: Vec<Value> = nodes
         .iter()
         .filter_map(|n| {
-            let mut o = with_pin(n, opts)?;
+            let mut o = runtime_outbound(n, opts)?;
             o["tag"] = node_tag(&n.name).into();
             Some(o)
         })
@@ -398,8 +410,13 @@ pub fn full(nodes: &[Node], selection: &Selection, opts: &RuntimeOptions) -> Str
     let mut rules: Vec<Value> = Vec::new();
     let all: Vec<Rule> = match opts.mode {
         Mode::Rule => opts.rules().into_iter().chain(opts.tail_rules()).collect(),
-        Mode::Global => vec![Rule { kind: RuleKind::Match, value: String::new(), target: PROXY.into(), disabled: false }],
-        Mode::Direct => vec![Rule { kind: RuleKind::Match, value: String::new(), target: "DIRECT".into(), disabled: false }],
+        Mode::Global => vec![Rule::new(RuleKind::Match, String::new(), PROXY)],
+        Mode::Direct => vec![Rule::new(RuleKind::Match, String::new(), "DIRECT")],
+    };
+    let servers = if all.iter().any(|r| r.server.is_some()) {
+        node_server_targets(nodes, &opts.rule_profile)
+    } else {
+        Default::default()
     };
     for r in all {
         let mut x = match r.kind {
@@ -412,12 +429,20 @@ pub fn full(nodes: &[Node], selection: &Selection, opts: &RuntimeOptions) -> Str
             RuleKind::ProcessName => json!({ "process": [r.value] }),
             RuleKind::Match => json!({ "network": "tcp,udp" }),
         };
-        match r.target.as_str() {
-            "DIRECT" => x["outboundTag"] = "direct".into(),
-            "REJECT" => x["outboundTag"] = "block".into(),
-            t if t == PROXY || t == AUTO || t == FALLBACK => proxy_target(&mut x),
-            t if tags.contains(&node_tag(t)) => x["outboundTag"] = node_tag(t).into(),
-            _ => proxy_target(&mut x),
+        if let Some(server) = &r.server {
+            if let Some(name) = crate::rule_target::resolve_server(server, &servers) {
+                x["outboundTag"] = node_tag(name).into();
+            } else {
+                proxy_target(&mut x);
+            }
+        } else {
+            match r.target.as_str() {
+                "DIRECT" => x["outboundTag"] = "direct".into(),
+                "REJECT" => x["outboundTag"] = "block".into(),
+                t if t == PROXY || t == AUTO || t == FALLBACK => proxy_target(&mut x),
+                t if tags.contains(&node_tag(t)) => x["outboundTag"] = node_tag(t).into(),
+                _ => proxy_target(&mut x),
+            }
         }
         rules.push(x);
     }
@@ -479,6 +504,43 @@ mod tests {
     }
 
     #[test]
+    fn both_xray_launch_modes_require_a_local_profile_to_keep_inline_tls_certificates() {
+        let tls = json!({"disableSystemRoot": true, "serverName": "download.example", "certificates": [
+            {"usage": "verify", "certificate": ["local root"]},
+            {"usage": "encipherment", "certificate": ["client cert"], "key": ["client key"]}
+        ]});
+        let extra = json!({"downloadSettings": {"security": "tls", "TlsSettings": tls, "finalmask": {"udp": [{
+            "type": "xdns", "settings": {"resolvers": [{"tlsConfig": tls}]}
+        }]}}});
+        let mut link = parse_link("trojan://pw@example.com:443?type=xhttp#Link").unwrap();
+        let Transport::Xhttp { extra: link_extra, .. } = &mut link.transport else { unreachable!() };
+        *link_extra = Some(extra.clone());
+        let raw = crate::xray_json::parse(&json!({"outbounds": [{
+            "tag": "Raw", "protocol": "masque", "streamSettings": {"network": "xhttp", "xhttpSettings": {"extra": extra}}
+        }]})).0.remove(0);
+        let nodes = [link, raw];
+
+        for approved_xray_authorities in [false, true] {
+            let opts = RuntimeOptions { own_profile: true, approved_xray_authorities, ..Default::default() };
+            for config in [full(&nodes, &Selection::Auto, &opts), sidecar(&[(&nodes[0], 1234), (&nodes[1], 1235)], &opts)] {
+                let config: Value = serde_json::from_str(&config).unwrap();
+                for outbound in &config["outbounds"].as_array().unwrap()[..2] {
+                    let download = &outbound["streamSettings"]["xhttpSettings"]["extra"]["downloadSettings"];
+                    for effective in [&download["TlsSettings"], &download["finalmask"]["udp"][0]["settings"]["resolvers"][0]["tlsConfig"]] {
+                        if approved_xray_authorities {
+                            assert_eq!(effective, &tls);
+                        } else {
+                            assert_eq!(effective["serverName"], tls["serverName"]);
+                            assert!(effective.get("certificates").is_none());
+                            assert!(effective.get("disableSystemRoot").is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn torrent_clients_get_their_own_routing_rules() {
         let n = crate::links::parse_link("trojan://pw@203.0.113.1:443#A").unwrap();
         let process_rules = |route: Option<crate::options::TorrentRoute>| -> Vec<Value> {
@@ -504,7 +566,7 @@ mod tests {
     fn a_rule_switched_off_is_not_routed_by_xray() {
         use crate::options::Rule;
         let n = crate::links::parse_link("trojan://pw@203.0.113.1:443#A").unwrap();
-        let rule = |value: &str, disabled| Rule { kind: RuleKind::DomainSuffix, value: value.into(), target: "REJECT".into(), disabled };
+        let rule = |value: &str, disabled| Rule { kind: RuleKind::DomainSuffix, value: value.into(), target: "REJECT".into(), disabled, server: None, note: None, group: None };
         let mut o = RuntimeOptions { custom_rules: vec![rule("on.example", false), rule("off.example", true)], ..Default::default() };
         let domains = |o: &RuntimeOptions| -> Vec<String> {
             let doc: Value = serde_json::from_str(&full(std::slice::from_ref(&n), &Selection::Auto, o)).unwrap();

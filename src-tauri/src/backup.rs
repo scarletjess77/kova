@@ -4,17 +4,18 @@
 
 use std::sync::Arc;
 
-use kova_engine::backup::Backup;
+use kova_engine::backup::PreparedRestore;
 use kova_engine::{Engine, Error};
 use serde::Serialize;
 use tauri::{AppHandle, State};
+
+use crate::import::Pending;
 
 type R<T> = Result<T, Error>;
 
 /// The backup `backup_open` read, waiting for `backup_restore`, so an encrypted one is
 /// opened (slow on purpose) only once.
-#[derive(Default)]
-pub struct Opened(std::sync::Mutex<Option<Backup>>);
+pub type Opened = Pending<PreparedRestore>;
 
 #[derive(Serialize)]
 pub struct Summary {
@@ -22,6 +23,8 @@ pub struct Summary {
     kova: Option<String>,
     created: Option<i64>,
     profiles: Vec<String>,
+    id: Option<String>,
+    authorities: usize,
 }
 
 #[derive(Serialize)]
@@ -63,20 +66,30 @@ pub async fn backup_save(app: AppHandle, engine: State<'_, Arc<Engine>>, passwor
 #[tauri::command]
 pub async fn backup_open(opened: State<'_, Opened>, text: String, password: Option<String>) -> R<Summary> {
     if kova_engine::backup::needs_password(&text)? && password.as_deref().is_none_or(str::is_empty) {
-        return Ok(Summary { needs_password: true, kova: None, created: None, profiles: Vec::new() });
+        return Ok(Summary { needs_password: true, kova: None, created: None, profiles: Vec::new(), id: None, authorities: 0 });
     }
-    let b = tokio::task::spawn_blocking(move || kova_engine::backup::read(&text, password.as_deref())).await.map_err(blocking_error)??;
-    let summary = Summary { needs_password: false, kova: Some(b.kova.clone()), created: Some(b.created), profiles: b.profiles.iter().map(|p| p.profile.name.clone()).collect() };
-    *opened.0.lock().unwrap() = Some(b);
+    let (mut summary, backup) = tokio::task::spawn_blocking(move || {
+        let b = kova_engine::backup::read(&text, password.as_deref())?;
+        let mut summary = Summary { needs_password: false, kova: Some(b.kova.clone()), created: Some(b.created), profiles: b.profiles.iter().map(|p| p.profile.name.clone()).collect(), id: None, authorities: 0 };
+        let backup = b.prepare_restore()?;
+        summary.authorities = backup.authorities();
+        Ok::<_, Error>((summary, backup))
+    }).await.map_err(blocking_error)??;
+    summary.id = Some(opened.put(backup));
     Ok(summary)
 }
 
 /// Restore the opened backup's profiles, and its settings too with `with_settings`.
 #[tauri::command]
-pub async fn backup_restore(engine: State<'_, Arc<Engine>>, opened: State<'_, Opened>, with_settings: bool) -> R<Restored> {
-    let b = opened.0.lock().unwrap().take().ok_or_else(|| Error::Other("Open the backup first".into()))?;
-    let (added, skipped) = engine.import_backup(b, with_settings).await?;
+pub async fn backup_restore(engine: State<'_, Arc<Engine>>, opened: State<'_, Opened>, id: String, with_settings: bool, allow_authorities: bool) -> R<Restored> {
+    let backup = opened.take(&id)?;
+    let (added, skipped) = engine.restore_backup(backup, with_settings, allow_authorities).await?;
     Ok(Restored { added, skipped })
+}
+
+#[tauri::command]
+pub fn backup_cancel(opened: State<'_, Opened>, id: String) {
+    let _ = opened.take(&id);
 }
 
 /// Android: the text of a file the user picks (`None` if they cancel). The desktop

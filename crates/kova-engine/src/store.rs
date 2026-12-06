@@ -4,6 +4,7 @@
 //! <root>/settings.json
 //! <root>/profiles.json          index, in display order
 //! <root>/profiles/<id>.txt      raw subscription body or local config
+//! <root>/profiles/<id>.xray-approval  digest of the body approved on this device
 //! <root>/cores/                 mihomo, xray, geodata
 //! <root>/runtime/               generated configs, Mihomo home (cache.db, geodata)
 //! ```
@@ -53,6 +54,26 @@ impl Paths {
     pub fn remove_body(&self, id: &str) {
         if let Ok(path) = self.checked_body(id) {
             let _ = std::fs::remove_file(path);
+        }
+        let _ = self.clear_xray_approval(id);
+    }
+
+    pub(crate) fn approve_xray_body(&self, id: &str, body: &str) -> std::io::Result<()> {
+        let digest = ring::digest::digest(&ring::digest::SHA256, body.as_bytes());
+        write_atomic(&self.checked_body(id)?.with_extension("xray-approval"), digest.as_ref())
+    }
+
+    pub(crate) fn has_xray_approval(&self, id: &str, body: &str) -> bool {
+        self.checked_body(id).and_then(|path| std::fs::read(path.with_extension("xray-approval"))).is_ok_and(|stored| {
+            let digest = ring::digest::digest(&ring::digest::SHA256, body.as_bytes());
+            stored == digest.as_ref()
+        })
+    }
+
+    pub(crate) fn clear_xray_approval(&self, id: &str) -> std::io::Result<()> {
+        match std::fs::remove_file(self.checked_body(id)?.with_extension("xray-approval")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
         }
     }
 

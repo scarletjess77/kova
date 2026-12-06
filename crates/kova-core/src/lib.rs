@@ -14,6 +14,7 @@ pub mod links;
 pub mod lookup;
 pub mod model;
 pub mod options;
+pub mod rule_target;
 pub mod singbox;
 pub mod xray_json;
 pub mod smart;
@@ -23,6 +24,11 @@ mod yaml;
 pub use compat::{CoreKind, CorePreference, Plan};
 pub use model::Node;
 pub use options::RuntimeOptions;
+
+/// Count PEM certificates in one configured authority, or one for a file reference.
+fn pem_authority_count(value: &str) -> usize {
+    if value.trim().is_empty() { 0 } else { value.matches("-----BEGIN CERTIFICATE-----").count().max(1) }
+}
 
 /// Fold the characters core decoders equate with ASCII letters in config keys.
 fn fold_key(key: &str) -> String {
