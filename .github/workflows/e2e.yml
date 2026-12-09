@@ -18,6 +18,7 @@ on:
       - 'crates/kova-engine/src/engine/lookup.rs'
       - 'crates/kova-engine/src/mihomo_api.rs'
       - 'crates/kova-engine/src/engine/udp.rs'
+      - 'crates/kova-engine/src/process.rs'
       - 'crates/kova-engine/src/udp_probe.rs'
       - 'crates/kova-engine/tests/e2e.rs'
   pull_request:
@@ -29,6 +30,7 @@ on:
       - 'crates/kova-engine/src/engine/lookup.rs'
       - 'crates/kova-engine/src/mihomo_api.rs'
       - 'crates/kova-engine/src/engine/udp.rs'
+      - 'crates/kova-engine/src/process.rs'
       - 'crates/kova-engine/src/udp_probe.rs'
       - 'crates/kova-engine/tests/e2e.rs'
   workflow_dispatch:

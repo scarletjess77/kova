@@ -49,7 +49,11 @@ jobs:
             throw 'The source branch must be release/X.Y.Z or release/X.Y.Z-beta.N.'
           }
           $version = $Matches.version
-          node scripts/bump-version.mjs $version
+          if ($version -clike '*-beta.*') {
+            node scripts/check-version.mjs $version --check-files
+          } else {
+            node scripts/bump-version.mjs $version
+          }
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "KOVA_CANDIDATE_VERSION=$version" -Encoding utf8
           npm ci
 
