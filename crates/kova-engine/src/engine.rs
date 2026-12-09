@@ -25,8 +25,12 @@ use crate::store::{Paths, Profile, ProfileIndex, Settings, Source, now};
 use crate::{Error, Result, fetch, sysproxy};
 
 mod drain;
+mod history;
 pub mod lookup;
 mod ready;
+mod udp;
+
+pub use history::{TrafficExhaustionEstimate, TrafficHistoryDay, TrafficHistoryProgram, TrafficHistoryReport};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -55,6 +59,8 @@ pub struct Status {
     pub sidecar: bool,
     /// Unix seconds the connection started.
     pub since: Option<i64>,
+    /// Identity of the Mihomo run that can serve live connection snapshots.
+    pub connection_run_id: Option<u64>,
     pub error: Option<String>,
     pub mixed_port: u16,
     pub bridged: Vec<String>,
@@ -68,6 +74,15 @@ pub struct Status {
     /// Disconnected (`running` is false), but the core stays for this many connections
     /// that go direct; see [`Engine::disconnect`].
     pub draining: Option<usize>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct LiveConnectionsSnapshot {
+    pub run_id: Option<u64>,
+    /// Process names with a built-in Direct rule ahead of the user’s rules.
+    pub protected_programs: Vec<String>,
+    #[serde(flatten)]
+    pub snapshot: ConnectionsSnapshot,
 }
 
 /// A node as the UI lists it, available without a running core.
@@ -176,12 +191,11 @@ impl Drop for RemoveOnDrop {
     }
 }
 
-/// Remove the folders a comparison of provider lists left behind when Kova was killed:
-/// they hold the servers' keys.
-fn remove_stale_scratch(runtime: &Path) {
+/// Remove scratch folders left behind when Kova was killed. They hold server keys.
+fn remove_stale_scratch(runtime: &Path, prefix: &str) {
     for e in std::fs::read_dir(runtime).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with(".update.") && name.ends_with(".tmp") && e.file_type().is_ok_and(|t| t.is_dir()) {
+        if name.starts_with(prefix) && name.ends_with(".tmp") && e.file_type().is_ok_and(|t| t.is_dir()) {
             drop(RemoveOnDrop(e.path()));
         }
     }
@@ -387,10 +401,19 @@ fn missing_lists(missing: &[String]) -> String {
     format!("The routing data has no {}. {hint}", missing.join(", "))
 }
 
-/// Whether Mihomo is given the profile's own config, not one made from its servers. On
-/// Android a profile set to Xray runs as Automatic (see `launch`).
+/// Android needs Mihomo for its VPN interface. Xray-only profiles run as Automatic,
+/// with Xray available to bridge individual servers.
+fn effective_core(preference: CorePreference) -> CorePreference {
+    if cfg!(target_os = "android") && preference == CorePreference::Xray {
+        CorePreference::Auto
+    } else {
+        preference
+    }
+}
+
+/// Whether Mihomo is given the profile's own config, not one made from its servers.
 fn runs_clash_config(profile: &Profile) -> bool {
-    profile.format == Format::Clash && (cfg!(target_os = "android") || profile.core != CorePreference::Xray)
+    profile.format == Format::Clash && effective_core(profile.core) != CorePreference::Xray
 }
 
 /// Seconds the background updater waits after `failures` failed updates in a row: 15
@@ -408,6 +431,8 @@ struct Running {
     sidecar: Option<CoreProcess>,
     /// Shoes, for the servers only it runs (NaiveProxy).
     shoes: Option<CoreProcess>,
+    /// The process bypasses written to this run’s Mihomo config.
+    protected_programs: Vec<String>,
     tasks: Vec<JoinHandle<()>>,
     api: Option<Mihomo>,
     nodes: Vec<Node>,
@@ -484,7 +509,7 @@ const GEODATA_TRIES: u8 = 3;
 /// none; also how long until it looks again when it can't try yet.
 const GEODATA_SETTLE: Duration = Duration::from_secs(10);
 
-/// While it lives, connecting does nothing (see [`Engine::keep_disconnected`]).
+/// While it lives, connections and UDP tests cannot start (see [`Engine::keep_disconnected`]).
 #[must_use]
 pub struct KeptDisconnected<'a>(&'a std::sync::atomic::AtomicUsize);
 
@@ -498,6 +523,7 @@ pub struct Engine {
     pub paths: Paths,
     settings: RwLock<Settings>,
     profiles: RwLock<ProfileIndex>,
+    history: Arc<history::History>,
     run: Mutex<Option<Running>>,
     /// The core a disconnect left for the direct connections; `run` is empty meanwhile.
     draining: std::sync::Mutex<Option<drain::Draining>>,
@@ -535,6 +561,8 @@ pub struct Engine {
     update_failures: std::sync::Mutex<HashMap<String, (u32, i64)>>,
     /// Numbers latency tests, so a newer one replaces an older one still running.
     delay_run: std::sync::atomic::AtomicU64,
+    udp_test: Arc<Mutex<()>>,
+    udp_interrupt: watch::Sender<udp::Interruption>,
     /// Android: the DNS servers of the network the phone is on (see `set_network_dns`).
     network_dns: std::sync::RwLock<Vec<String>>,
     /// The kill switch is holding: the connection dropped and the system proxy stays on
@@ -858,33 +886,38 @@ fn same_v6(words: &[u32], b: std::net::Ipv6Addr) -> bool {
     (0..4).all(|i| words[i] == u32::from_ne_bytes([o[4 * i], o[4 * i + 1], o[4 * i + 2], o[4 * i + 3]]))
 }
 
+#[cfg(windows)]
+fn socket_owner_table(mut query: impl FnMut(*mut std::ffi::c_void, &mut u32) -> u32) -> Option<Vec<u32>> {
+    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
+
+    // Aligned DWORDs hold the row count followed by the table rows.
+    let mut buf = Vec::<u32>::new();
+    let mut size = 0u32;
+    // The first call asks for the size. The table can grow before the next call.
+    for _ in 0..8 {
+        let ptr = if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr().cast() };
+        match query(ptr, &mut size) {
+            0 => return (!buf.is_empty()).then_some(buf),
+            ERROR_INSUFFICIENT_BUFFER => buf.resize((size as usize).div_ceil(size_of::<u32>()), 0),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// The process whose TCP listener conflicts with binding `bind:port`. None for the System
 /// process (0, 4), when nothing conflicts, and when the table can't be read.
 #[cfg(windows)]
 fn listener_pid(bind: std::net::IpAddr, port: u16) -> Option<u32> {
     use std::net::IpAddr;
-    use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_LISTENER};
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
     // (family, words per row, word index of the local port, word index of the owning pid)
     for (family, row, port_at, pid_at) in [(AF_INET as u32, 6usize, 2usize, 5usize), (AF_INET6 as u32, 14, 5, 13)] {
-        // u32 words keep the buffer aligned; the table is read word by word.
-        let mut buf: Vec<u32> = Vec::new();
-        let mut size = 0u32;
-        let mut rc = ERROR_INSUFFICIENT_BUFFER;
-        // The first call only asks for the size; the table can grow before the next one.
-        for _ in 0..8 {
-            let ptr = if buf.is_empty() { std::ptr::null_mut() } else { buf.as_mut_ptr().cast() };
-            // SAFETY: `ptr` is null (size query) or points to at least `size` writable bytes.
-            rc = unsafe { GetExtendedTcpTable(ptr, &mut size, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0) };
-            if rc != ERROR_INSUFFICIENT_BUFFER {
-                break;
-            }
-            buf = vec![0u32; (size as usize).div_ceil(4)];
-        }
-        if rc != 0 || buf.is_empty() {
-            continue;
-        }
+        let Some(buf) = socket_owner_table(|ptr, size| {
+            // SAFETY: ptr is null for a size query or points to size writable bytes.
+            unsafe { GetExtendedTcpTable(ptr, size, 0, family, TCP_TABLE_OWNER_PID_LISTENER, 0) }
+        }) else { continue };
         let rows = (buf[0] as usize).min((buf.len() - 1) / row);
         for r in buf[1..].chunks_exact(row).take(rows) {
             // The port is in network byte order in the low 16 bits.
@@ -940,6 +973,12 @@ fn parse_log(core: &str, line: &str) -> (String, String) {
 
 impl Engine {
     pub fn new(root: impl Into<PathBuf>) -> Result<Arc<Self>> {
+        let root = root.into();
+        Self::new_with_local_data(root.clone(), Some(root))
+    }
+
+    /// Use a separate device-local directory for traffic history when one is available.
+    pub fn new_with_local_data(root: impl Into<PathBuf>, history_root: Option<PathBuf>) -> Result<Arc<Self>> {
         let paths = Paths::new(root)?;
         crate::process::end_leftovers(&paths.runtime_dir(), &core_bins(&paths));
         // After that: a core left running must not pass for another app's proxy.
@@ -948,17 +987,20 @@ impl Engine {
             Ok(false) => {}
             Err(e) => tracing::warn!("could not restore the system proxy: {e}"),
         }
-        remove_stale_scratch(&paths.runtime_dir());
+        remove_stale_scratch(&paths.runtime_dir(), ".update.");
+        remove_stale_scratch(&paths.runtime_dir(), ".udp-test.");
         let settings = Settings::load(&paths);
         let profiles = ProfileIndex::load(&paths);
         let (events, _) = broadcast::channel(2048);
         let smart = crate::smart::Smart::load(paths.learned());
+        let history = history::History::open(history_root, &paths.root);
         Ok(Arc::new_cyclic(|me| Self {
             status: RwLock::new(Status { mixed_port: settings.core.mixed_port, ..Default::default() }),
             draining: Default::default(),
             paths,
             settings: RwLock::new(settings),
             profiles: RwLock::new(profiles),
+            history,
             run: Mutex::new(None),
             delays: RwLock::new(HashMap::new()),
             tun_error: RwLock::new(None),
@@ -975,6 +1017,8 @@ impl Engine {
             geodata_settle_ms: std::sync::atomic::AtomicU64::new(GEODATA_SETTLE.as_millis() as u64),
             update_failures: Default::default(),
             delay_run: Default::default(),
+            udp_test: Arc::new(Mutex::new(())),
+            udp_interrupt: watch::channel(udp::Interruption::Stopped).0,
             network_dns: Default::default(),
             holding: Default::default(),
             held_tun: Default::default(),
@@ -1016,6 +1060,7 @@ impl Engine {
         let mut s = self.status.write().unwrap();
         f(&mut s);
         if !s.running {
+            s.connection_run_id = None;
             s.system_proxy_active = false;
         }
         self.emit(Event::Status(s.clone()));
@@ -1041,13 +1086,16 @@ impl Engine {
         let mut new = s.clone();
         change(&mut new)?;
         new.save(&self.paths)?;
+        if new.kill_switch && !s.kill_switch {
+            self.udp_interrupt.send_replace(udp::Interruption::KillSwitch);
+        }
         Ok(std::mem::replace(&mut *s, new))
     }
 
     pub async fn update_settings(&self, new: Settings) -> Result<()> {
         let before = self.settings();
         let (geodata, download_failed) = self.check_new_lists(&new.core).await?;
-        let old = self.store_settings(&before, new)?;
+        let old = self.store_settings(&before, new, Rule::problem)?;
         // Noted under the lock, so a connection that comes up now knows of it.
         if download_failed.is_some() {
             self.note_geodata(self.settings().core.geodata, false, true);
@@ -1058,8 +1106,8 @@ impl Engine {
 
     /// Store `new`, a whole settings save prepared from `before`; returns the settings as
     /// they were. Nothing is set off: see `apply_change_from`.
-    fn store_settings(&self, before: &Settings, new: Settings) -> Result<Settings> {
-        self.change_checked(move |s| {
+    fn store_settings(&self, before: &Settings, new: Settings, rule_problem: fn(&Rule) -> Option<&'static str>) -> Result<Settings> {
+        self.change_checked_with_rules(rule_problem, move |s| {
             // Preparing it can take a download: what changed meanwhile stays. Merged here,
             // under the write lock, so nothing can change in between.
             let mut new = if *s == *before { new } else { rebased(before, new, s.clone()) };
@@ -1080,6 +1128,10 @@ impl Engine {
 
     /// `change_settings` for what the user can type, which is checked first.
     fn change_checked(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings> {
+        self.change_checked_with_rules(Rule::problem, change)
+    }
+
+    fn change_checked_with_rules(&self, rule_problem: fn(&Rule) -> Option<&'static str>, change: impl FnOnce(&mut Settings)) -> Result<Settings> {
         self.change_settings(|s| {
             // What is new only: a rule or address saved earlier must not block every
             // other change.
@@ -1088,7 +1140,7 @@ impl Engine {
             // One switched off is left out of every config, so it can do no harm; it is
             // checked when it is switched on.
             if let Some((r, why)) = s.core.custom_rules.iter().filter(|r| !r.disabled).find_map(|r| {
-                r.problem().filter(|_| !rules.iter().any(|old| r.same_route(old))).map(|why| (r, why))
+                rule_problem(r).filter(|_| !rules.iter().any(|old| r.same_route(old))).map(|why| (r, why))
             }) {
                 return Err(Error::Other(format!("The rule \"{}\" can't be used: {why}", r.value.trim())));
             }
@@ -1105,10 +1157,123 @@ impl Engine {
         self.apply_change_from(old, None).await
     }
 
+    /// The observed connection, or no observation while its lifecycle lock is busy.
+    #[cfg(windows)]
+    pub fn try_network_run_id(&self) -> Option<Option<u64>> {
+        self.run.try_lock().ok().map(|run| run.as_ref().map(|r| r.id))
+    }
+
+    /// Capture the connection while dispatch is ready to act, outside the sampling loop.
+    #[cfg(windows)]
+    pub async fn network_rule_target(&self) -> (u64, Option<u64>) {
+        let run = self.run.lock().await;
+        (self.stop_epoch(), run.as_ref().map(|r| r.id))
+    }
+
+    /// Start a network rule only if it is still current when it gets the run lock.
+    /// Returns the identity of this start so a later network entry can target it.
+    #[cfg(windows)]
+    pub async fn start_for_network(&self, epoch: u64, claim: impl FnOnce() -> bool) -> Result<Option<u64>> {
+        self.start_when(epoch, claim, |opts| self.launch(Purpose::Main, opts)).await
+    }
+
+    /// Apply a Windows network's disconnect rule to the observed lifecycle only.
+    #[cfg(windows)]
+    pub async fn stop_for_network(&self, epoch: u64, run_id: Option<u64>, claim: impl FnOnce() -> bool) -> Result<()> {
+        let run = self.run.lock().await;
+        if run.as_ref().map(|r| r.id) != run_id || !self.stops.send_if_modified(|current| {
+            if *current != epoch || self.is_kept_disconnected() || !claim() {
+                return false;
+            }
+            *current = current.wrapping_add(1);
+            true
+        }) {
+            return Ok(());
+        }
+        self.udp_interrupt.send_replace(udp::Interruption::Stopped);
+        self.stop_locked(run).await
+    }
+
+    /// Save a Windows network's routing mode and apply it to the observed run if present.
+    #[cfg(windows)]
+    pub async fn set_network_routing_mode(&self, epoch: u64, run_id: Option<u64>, mode: Mode, claim: impl FnOnce() -> bool) -> Result<()> {
+        let run = self.run.lock().await;
+        if run.as_ref().map(|r| r.id) != run_id || self.stop_epoch() != epoch
+            || self.is_kept_disconnected() || !claim() || self.settings().core.mode == mode
+        {
+            return Ok(());
+        }
+        self.change_checked(|settings| settings.core.mode = mode)?;
+        self.apply_current_mode(run, epoch, mode).await.map(|_| ())
+    }
+
+    /// Apply a saved mode to the current run. The same lock serializes manual and
+    /// automatic patches and keeps the controller, bookkeeping and snapshot on one run.
+    /// The result says whether the caller can still apply proxy settings to that run.
+    async fn apply_current_mode(&self, mut run: tokio::sync::MutexGuard<'_, Option<Running>>, epoch: u64, mode: Mode) -> Result<bool> {
+        if self.stop_epoch() != epoch || self.is_kept_disconnected() {
+            return Ok(false);
+        }
+        let Some(r) = run.as_mut() else { return Ok(false) };
+        if self.settings().core.mode != mode {
+            return Ok(true);
+        }
+        let mut cancel = self.stops.subscribe();
+        let patch = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|current| *current != epoch) => return Ok(false),
+            result = async {
+                let api = r.api.clone()?;
+                api.set_mode(mode).await.ok()?;
+                Self::record_live_mode(r, mode);
+                // Probes in flight may have used the old mode, even if the
+                // connection snapshot is empty or temporarily unavailable.
+                api.note_interruption();
+                // Capture connections while the observed run still owns the API port.
+                // The client bounds this request, and a stop can cancel it above.
+                let snapshot = api.connections().await.ok();
+                Some((api, snapshot))
+            } => result,
+        };
+        let Some((api, snapshot)) = patch else {
+            // Mode is outside the changes a live config reload can take. Restart
+            // this same run if the rejected mode is still the desired setting.
+            if self.settings().core.mode == mode {
+                self.restart_locked_at(run, epoch).await?;
+                return Ok(false);
+            }
+            return Ok(true);
+        };
+        drop(run);
+        if let Some(snapshot) = snapshot {
+            // A replacement core may reuse the API port. Send only specific IDs
+            // captured from the observed run, and quit sending when its epoch ends.
+            let ids = snapshot.connections.into_iter()
+                .filter(|c| mode != Mode::Direct || crate::mihomo_api::Closing::NotDirect.applies_to(&c.chains))
+                .map(|c| c.id).collect();
+            tokio::select! {
+                biased;
+                _ = cancel.wait_for(|current| *current != epoch) => {}
+                () = api.close_each(ids) => {}
+            }
+        }
+        Ok(true)
+    }
+
+    /// Record the mode after the running core accepts it.
+    fn record_live_mode(r: &mut Running, mode: Mode) {
+        r.known.mode = mode;
+        if let Some(live) = r.live.as_mut() {
+            live.settings.mode = mode;
+            live.opts.mode = mode;
+        }
+    }
+
     /// Do what the settings now in use need, compared with `old`. They are stored
     /// already: an error here is about putting them into effect. `download_failed`: the
     /// new routing data source was tried just now (see `check_new_lists`).
     async fn apply_change_from(&self, mut old: Settings, download_failed: Option<Error>) -> Result<()> {
+        let mode_epoch = self.stop_epoch();
         let mut new = self.settings();
         old.core = old.core.without_rule_metadata();
         new.core = new.core.without_rule_metadata();
@@ -1158,34 +1323,15 @@ impl Engine {
             wanted.geodata = old.core.geodata.clone();
         }
         let combined_changed = new.active_profile.as_deref() == Some(COMBINED) && old.combined_skip != new.combined_skip;
-        let mut core_changed = old.core != wanted || combined_changed;
-        if core_changed && !combined_changed && (RuntimeOptions { mode: new.core.mode, ..old.core.clone() }) == wanted {
-            // Only the routing mode changed: Mihomo can switch live.
-            let api = self.run.lock().await.as_ref().and_then(|r| r.api.clone());
-            // The Android build of Mihomo refuses config changes over its API; then the
-            // core restarts with the new mode like for any other change.
-            if let Some(api) = api {
-                core_changed = api.set_mode(new.core.mode).await.is_err();
-                // Connections opened in the old mode keep their route; start them over. Into
-                // Direct mode only those that go through a server (or are rejected) have to
-                // move: connections that already go direct, like a game's with a Direct rule,
-                // are not affected and stay. Rule and Global mode may send a Direct
-                // connection to the proxy, so every connection starts over there.
-                if !core_changed {
-                    if let Some(r) = self.run.lock().await.as_mut() {
-                        r.known.mode = new.core.mode;
-                        if let Some(live) = r.live.as_mut() {
-                            live.settings.mode = new.core.mode;
-                            live.opts.mode = new.core.mode;
-                        }
-                    }
-                    let _ = if new.core.mode == Mode::Direct { api.close_not_direct().await } else { api.close_all().await };
-                }
-            }
-        }
-        let epoch = self.stop_epoch();
+        let core_changed = old.core != wanted || combined_changed;
+        let mode_only = core_changed && !combined_changed
+            && (RuntimeOptions { mode: new.core.mode, ..old.core.clone() }) == wanted;
+        let epoch = if mode_only { mode_epoch } else { self.stop_epoch() };
         let mut loaded = false;
-        if core_changed {
+        if mode_only {
+            let run = self.run.lock().await;
+            loaded = self.apply_current_mode(run, epoch, new.core.mode).await?;
+        } else if core_changed {
             // Rules and groups alone are loaded into the running core, so open
             // connections stay; anything else starts it over.
             loaded = !combined_changed && self.reload_live(epoch, Update::Settings).await;
@@ -1374,6 +1520,7 @@ impl Engine {
         let is_url = (input.starts_with("http://") || input.starts_with("https://")) && !input.contains(char::is_whitespace);
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         if is_url {
+            let history_generation = self.history.generation();
             let sub = self.fetch_subscription(input, None, &[], true).await?;
             let parsed = subscription::parse(&sub.body)?;
             let body = subscription::without_xray_certificate_authorities(&sub.body, parsed.format).map_or(sub.body, |(_, stripped)| stripped);
@@ -1390,7 +1537,7 @@ impl Engine {
                 support_url: sub.support_url,
                 announce: sub.announce,
             };
-            return self.store_imported_profile(&body, profile, false).await.map(ProfileImport::Added);
+            return self.store_imported_profile(&body, profile, false, sub.complete_usage.then_some(history_generation)).await.map(ProfileImport::Added);
         }
         let parsed = subscription::parse(input)?;
         let authorities = subscription::without_certificate_authorities(input, &parsed)?;
@@ -1411,23 +1558,29 @@ impl Engine {
         if let Some((authorities, stripped)) = authorities {
             return Ok(ProfileImport::NeedsConsent(ProfileConsent { profile, body: input.to_string(), stripped, authorities }));
         }
-        self.store_imported_profile(input, profile, false).await.map(ProfileImport::Added)
+        self.store_imported_profile(input, profile, false, None).await.map(ProfileImport::Added)
     }
 
     pub async fn finish_profile_import(&self, import: ProfileConsent, allow_authorities: bool) -> Result<Profile> {
         let ProfileConsent { profile, body, stripped, .. } = import;
         let approve_xray = allow_authorities && xray_authority_format(profile.format);
         let body = if allow_authorities { body } else { stripped };
-        self.store_imported_profile(&body, profile, approve_xray).await
+        self.store_imported_profile(&body, profile, approve_xray, None).await
     }
 
-    async fn store_imported_profile(&self, body: &str, profile: Profile, approve_xray: bool) -> Result<Profile> {
+    async fn store_imported_profile(&self, body: &str, profile: Profile, approve_xray: bool, history_generation: Option<u64>) -> Result<Profile> {
         let id = &profile.id;
         self.paths.write_body(id, body)?;
         if approve_xray {
             self.paths.approve_xray_body(id, body)?;
         }
-        self.profiles.write().unwrap().profiles.push(profile.clone());
+        {
+            let mut profiles = self.profiles.write().unwrap();
+            profiles.profiles.push(profile.clone());
+            if let Some(generation) = history_generation {
+                self.history.record_usage(generation, id, profile.updated_at, profile.usage.as_ref());
+            }
+        }
         let first = self.settings().active_profile.is_none();
         self.save_profiles()?;
         if first {
@@ -1462,6 +1615,7 @@ impl Engine {
         let Source::Remote { url, user_agent, via_proxy, headers, .. } = &p.source else {
             return Ok(p.clone());
         };
+        let history_generation = self.history.generation();
         let sub = self.fetch_subscription(url, user_agent.as_deref(), headers, *via_proxy).await?;
         let parsed = subscription::parse(&sub.body)?;
         let body = subscription::without_xray_certificate_authorities(&sub.body, parsed.format).map_or(sub.body, |(_, stripped)| stripped);
@@ -1472,8 +1626,12 @@ impl Engine {
             self.paths.write_body(id, &body)?;
             e.format = parsed.format;
             e.node_count = parsed.nodes.len();
-            e.usage = sub.usage.or(e.usage.take());
             e.updated_at = now();
+            if e.source == p.source {
+                let usage = sub.usage.as_ref().filter(|_| sub.complete_usage);
+                self.history.record_usage(history_generation, id, e.updated_at, usage);
+            }
+            e.usage = sub.usage.or(e.usage.take());
             e.warnings = parsed.warnings;
             e.support_url = sub.support_url.or(e.support_url.take());
             // The provider withdraws a message by no longer sending it.
@@ -1499,6 +1657,8 @@ impl Engine {
     /// Remote profiles whose auto-update interval has elapsed. One whose update failed
     /// waits longer after each failure (see `update_retry_delay`).
     pub fn profiles_due(&self) -> Vec<String> {
+        // The background maintenance loop also runs while disconnected.
+        self.history.prune();
         self.profiles_due_at(now())
     }
 
@@ -1522,6 +1682,7 @@ impl Engine {
         {
             let mut idx = self.profiles.write().unwrap();
             idx.profiles.retain(|p| p.id != id);
+            self.history.forget_provider(id);
         }
         self.paths.remove_body(id);
         // Favorites are keyed "<profile id>/<server>"; the profile's are of no use now. They
@@ -1575,6 +1736,7 @@ impl Engine {
             if let Some(c) = patch.core {
                 p.core = c;
             }
+            let old_source = p.source.clone();
             if let Source::Remote { url, user_agent, update_hours, via_proxy, headers } = &mut p.source {
                 if let Some(h) = patch.headers {
                     *headers = h.into_iter().map(|h| crate::store::Header { name: h.name.trim().into(), value: h.value.trim().into() }).collect();
@@ -1591,6 +1753,9 @@ impl Engine {
                 if let Some(v) = patch.via_proxy {
                     *via_proxy = v;
                 }
+            }
+            if p.source != old_source {
+                self.history.forget_provider(id);
             }
             p.clone()
         };
@@ -1742,7 +1907,8 @@ impl Engine {
             let xray_selection = s.xray_selection.take();
             // A settings save keeps the choices of profile, servers and favorites; they
             // follow here.
-            let old = self.store_settings(&here, s)?;
+            // A backup may contain enabled rules saved before current rule-entry validation.
+            let old = self.store_settings(&here, s, Rule::saved_problem)?;
             let mut failed = self.apply_change_from(old, None).await.err();
             if let Some(id) = active
                 && let Err(e) = self.set_active_profile(&id).await
@@ -2249,10 +2415,10 @@ impl Engine {
         opts.own_profile = is_own(&profile);
         let mut targets = if runs_clash_config(&profile) {
             gen_mihomo::clash_server_targets(&body, &opts).map_err(|e| Error::Config(e.to_string()))?
-        } else if profile.core == CorePreference::Xray && !cfg!(target_os = "android") {
+        } else if effective_core(profile.core) == CorePreference::Xray {
             gen_xray::node_server_targets(&nodes, &profile.id)
         } else {
-            let plan = compat::plan(&nodes, if cfg!(target_os = "android") && profile.core == CorePreference::Xray { CorePreference::Auto } else { profile.core });
+            let plan = compat::plan(&nodes, effective_core(profile.core));
             gen_mihomo::node_server_targets(&nodes, &plan, &profile.id)
         };
         let status = self.status();
@@ -2388,13 +2554,21 @@ impl Engine {
         F: FnOnce(RuntimeOptions) -> Fut,
         Fut: std::future::Future<Output = Result<(Running, Plan)>>,
     {
+        self.start_when(epoch, || true, launch).await.map(|_| ())
+    }
+
+    async fn start_when<F, Fut>(&self, epoch: u64, claim: impl FnOnce() -> bool, launch: F) -> Result<Option<u64>>
+    where
+        F: FnOnce(RuntimeOptions) -> Fut,
+        Fut: std::future::Future<Output = Result<(Running, Plan)>>,
+    {
         if self.is_kept_disconnected() {
-            return Ok(());
+            return Ok(None);
         }
         let mut run = self.run.lock().await;
         let mut cancel = self.stops.subscribe();
-        if run.is_some() || *cancel.borrow_and_update() != epoch || self.is_kept_disconnected() {
-            return Ok(());
+        if run.is_some() || *cancel.borrow_and_update() != epoch || self.is_kept_disconnected() || !claim() {
+            return Ok(None);
         }
         self.set_status(|s| {
             s.busy = true;
@@ -2403,10 +2577,21 @@ impl Engine {
         // A core left for direct connections holds the ports and TUN: it goes first.
         self.stop_draining(&mut run).await;
         self.service_started.store(false, std::sync::atomic::Ordering::Relaxed);
-        let opts = self.settings().core;
+        let settings = self.settings();
+        let opts = settings.core;
+        // Hold the test lock until the outcome (including TUN state) is published.
+        // An existing test is told to finish before the new core starts.
+        let udp_pause = if !cfg!(target_os = "android") && opts.tun.enabled {
+            Some(self.pause_udp(udp::Interruption::DesktopTun).await)
+        } else if settings.kill_switch {
+            Some(self.pause_udp(udp::Interruption::KillSwitch).await)
+        } else {
+            None
+        };
         let launched = tokio::select! {
-            r = launch(opts.clone()) => Some(r),
+            biased;
             _ = async { let _ = cancel.wait_for(|e| *e != epoch).await; } => None,
+            r = launch(opts.clone()) => Some(r),
         };
         let Some(mut launched) = launched else {
             if self.service_started.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -2437,7 +2622,7 @@ impl Engine {
                 s.tun_active = false;
                 s.error = None;
             });
-            return Ok(());
+            return Ok(None);
         };
         // Mihomo goes on without a TUN that failed to start: while the kill switch holds
         // for a connection that had TUN, that is no connection.
@@ -2476,6 +2661,7 @@ impl Engine {
                     s.core = Some(kind);
                     s.sidecar = sidecar;
                     s.since = Some(now());
+                    s.connection_run_id = api.as_ref().map(|_| run_id);
                     s.mixed_port = opts.mixed_port;
                     s.bridged = plan.bridged.clone();
                     s.dropped = plan.dropped.clone();
@@ -2494,6 +2680,7 @@ impl Engine {
                 {
                     self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("could not set the system proxy: {e}") });
                 }
+                drop(udp_pause);
                 drop(run);
                 // A disconnect from here on has taken the connection down (or will): leave
                 // it alone, and don't set the system proxy for it.
@@ -2513,7 +2700,7 @@ impl Engine {
                     // The lock again: a disconnect that comes after this check waits for the
                     // proxy to be set, then releases it.
                     let mut run = self.run.lock().await;
-                    let Some(r) = run.as_mut().filter(|r| r.id == run_id && self.stop_epoch() == epoch) else { return Ok(()) };
+                    let Some(r) = run.as_mut().filter(|r| r.id == run_id && self.stop_epoch() == epoch) else { return Ok(Some(run_id)) };
                     if let Err(e) = self.apply_system_proxy() {
                         self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: format!("could not set the system proxy: {e}") });
                     }
@@ -2523,7 +2710,7 @@ impl Engine {
                         self.fetch_geodata_through_proxy(epoch, run_id);
                     }
                 }
-                Ok(())
+                Ok(Some(run_id))
             }
             Err(e) => {
                 // A failed restart must not leave the OS proxy pointing at a dead port,
@@ -2560,17 +2747,19 @@ impl Engine {
         made
     }
 
-    /// Let nothing connect for as long as what this returns lives: a connect meanwhile does
-    /// nothing, which is not an error. Take it, then [`Engine::stop`]. For an update's
+    /// Keep connections and UDP tests from starting for as long as the guard lives, and
+    /// tell any active UDP test to stop. Take it, then [`Engine::stop`]. For an update's
     /// installer, which on Windows ends the process without any shutdown, after a prompt
     /// that can take minutes: a connect made then would leave the system proxy on a dead
     /// port.
     pub fn keep_disconnected(&self) -> KeptDisconnected<'_> {
         self.kept_down.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.udp_interrupt.send_replace(udp::Interruption::Stopped);
         KeptDisconnected(&self.kept_down)
     }
 
-    fn is_kept_disconnected(&self) -> bool {
+    /// Whether a quit or update is keeping this engine disconnected.
+    pub fn is_kept_disconnected(&self) -> bool {
         self.kept_down.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
@@ -2605,7 +2794,7 @@ impl Engine {
         }
         self.remove_run_configs();
         // The provider lists of an update being compared hold the servers' keys too.
-        remove_stale_scratch(&self.paths.runtime_dir());
+        remove_stale_scratch(&self.paths.runtime_dir(), ".update.");
         proxy
     }
 
@@ -2615,6 +2804,7 @@ impl Engine {
         self.lift_hold();
         // Before waiting for the lock: a connect that holds it gives up on seeing this.
         self.cancel_start();
+        self.udp_interrupt.send_replace(udp::Interruption::Stopped);
         // The lock stays held through the shutdown, so a connect can't overlap it.
         let run = self.run.lock().await;
         self.stop_locked(run).await
@@ -2625,6 +2815,7 @@ impl Engine {
         self.lift_hold();
         let taken = run.take();
         self.set_status(|s| s.busy = true);
+        let _udp = self.pause_udp(udp::Interruption::Stopped).await;
         let proxy = self.release_proxy();
         if let Some(r) = taken {
             r.shutdown().await;
@@ -2668,11 +2859,21 @@ impl Engine {
     /// `restart`, unless `stop` ran since `epoch` was read: a disconnect during the gap
     /// between the shutdown and the new start is not undone.
     async fn restart_at(&self, epoch: u64) -> Result<()> {
-        let taken = self.run.lock().await.take();
+        let run = self.run.lock().await;
+        self.restart_locked_at(run, epoch).await
+    }
+
+    /// Restart the run already locked by the caller, including a network rule that
+    /// has just checked the run's identity and attempted a live mode change.
+    async fn restart_locked_at(&self, mut run: tokio::sync::MutexGuard<'_, Option<Running>>, epoch: u64) -> Result<()> {
+        if self.stop_epoch() != epoch || self.is_kept_disconnected() {
+            return Ok(());
+        }
         // Nothing was running (a disconnect got there first): nothing to start over.
-        let Some(r) = taken else { return Ok(()) };
+        let Some(r) = run.take() else { return Ok(()) };
         r.shutdown().await;
         self.set_status(|s| s.running = false);
+        drop(run);
         self.start_at(epoch).await
     }
 
@@ -3014,9 +3215,7 @@ impl Engine {
             }
         }
 
-        // On Android the VPN is Mihomo's TUN, which Xray can't provide: a profile set to
-        // Xray only runs as Automatic there (Mihomo, with Xray bridging what needs it).
-        let core = if cfg!(target_os = "android") && profile.core == CorePreference::Xray { CorePreference::Auto } else { profile.core };
+        let core = effective_core(profile.core);
         let mut plan = if profile.format == Format::Clash && core != CorePreference::Xray {
             Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }
         } else {
@@ -3081,6 +3280,7 @@ impl Engine {
                 front_kind: CoreKind::Xray,
                 sidecar: None,
                 shoes: None,
+                protected_programs: Vec::new(),
                 tasks: Vec::new(),
                 api: None,
                 nodes,
@@ -3437,6 +3637,7 @@ impl Engine {
             front_kind: CoreKind::Mihomo,
             sidecar,
             shoes,
+            protected_programs: opts.bypass_processes,
             tasks: Vec::new(),
             api: Some(api.clone()),
             nodes,
@@ -3460,6 +3661,9 @@ impl Engine {
                     live.learner = Some(task.abort_handle());
                 }
                 r.tasks.push(task);
+            }
+            if !ended {
+                r.tasks.extend(self.spawn_history(r.id, api.clone()));
             }
             r.tasks.push(self.spawn_mihomo_streams(api));
             r.tasks.push(self.spawn_watchdog());
@@ -3741,6 +3945,10 @@ impl Engine {
         };
         self.held_tun.store(kill_switch && had_tun, SeqCst);
         self.holding.store(kill_switch, Relaxed);
+        if kill_switch {
+            // End an isolated probe before tearing down the core and its TUN routes.
+            drop(self.pause_udp(udp::Interruption::KillSwitch).await);
+        }
         let seq = self.drops.fetch_add(1, SeqCst) + 1;
         let hold_requested = kill_switch && settings.system_proxy;
         let port = self.status().mixed_port;
@@ -4269,10 +4477,22 @@ impl Engine {
     }
 
     pub async fn connections(&self) -> Result<ConnectionsSnapshot> {
-        match self.api().await {
-            Some(a) => a.connections().await,
-            None => Ok(ConnectionsSnapshot::default()),
+        Ok(self.live_connections().await?.snapshot)
+    }
+
+    pub async fn live_connections(&self) -> Result<LiveConnectionsSnapshot> {
+        let source = self.run.lock().await.as_ref().and_then(|r| r.api.clone().map(|api| (r.id, api)));
+        let Some((id, api)) = source else { return Ok(LiveConnectionsSnapshot::default()) };
+        let mut live = LiveConnectionsSnapshot { snapshot: api.connections().await?, ..Default::default() };
+        // Keep the controller's snapshot if the run changed or is busy. Programs
+        // can only use the routing metadata when the sampled run is still current.
+        if let Ok(run) = self.run.try_lock()
+            && let Some(r) = run.as_ref().filter(|r| r.id == id)
+        {
+            live.run_id = Some(id);
+            live.protected_programs = r.protected_programs.clone();
         }
+        Ok(live)
     }
 
     pub async fn close_connection(&self, id: &str) -> Result<()> {
@@ -5107,11 +5327,158 @@ mod update_tests {
             #[cfg(not(windows))]
             let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
             let core = CoreProcess::spawn("mihomo", &bin, args, &e.paths.runtime_dir(), &[], Arc::new(|_, _| {}))?;
-            let mut run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
+            let mut run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
             with(&mut run);
             Ok((run, kova_core::compat::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }))
         };
         e.start_with(e.stop_epoch(), |_| launch).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stale_network_rules_leave_a_newer_run_and_its_mode_alone() {
+        use kova_core::options::Mode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        e.settings.write().unwrap().kill_switch = false;
+        let (epoch, before_connect) = e.network_rule_target().await;
+        fake_start(&e, false, false, None).await.unwrap();
+        let (running_epoch, running) = e.network_rule_target().await;
+        assert_eq!(running_epoch, epoch);
+        assert!(running.is_some());
+        let mode = e.settings().core.mode;
+
+        // A newly started run must be protected even when the stop epoch is unchanged.
+        e.stop_for_network(epoch, before_connect, || true).await.unwrap();
+        e.set_network_routing_mode(epoch, before_connect, Mode::Direct, || true).await.unwrap();
+        assert_eq!(e.network_rule_target().await, (epoch, running));
+        assert!(e.status().running);
+        assert_eq!(e.settings().core.mode, mode);
+
+        // A stopped epoch must also be rejected when it names the current run.
+        e.cancel_start();
+        let next_epoch = e.stop_epoch();
+        e.stop_for_network(epoch, running, || true).await.unwrap();
+        e.set_network_routing_mode(epoch, running, Mode::Direct, || true).await.unwrap();
+        assert_eq!(e.network_rule_target().await, (next_epoch, running));
+        assert!(e.status().running);
+        assert_eq!(e.settings().core.mode, mode);
+        e.stop().await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn current_network_rules_respect_the_keep_disconnected_guard() {
+        use kova_core::options::Mode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        quiet_settings(&e);
+        let (epoch, run_id) = e.network_rule_target().await;
+        let mode = e.settings().core.mode;
+        let kept = e.keep_disconnected();
+        e.stop_for_network(epoch, run_id, || true).await.unwrap();
+        e.set_network_routing_mode(epoch, run_id, Mode::Direct, || true).await.unwrap();
+        assert_eq!(e.stop_epoch(), epoch);
+        assert_eq!(e.settings().core.mode, mode);
+
+        drop(kept);
+        e.set_network_routing_mode(epoch, run_id, Mode::Direct, || true).await.unwrap();
+        assert_eq!(e.settings().core.mode, Mode::Direct);
+        assert!(!e.status().running);
+        e.stop_for_network(epoch, run_id, || true).await.unwrap();
+        assert_eq!(e.stop_epoch(), epoch.wrapping_add(1));
+        e.stop_for_network(epoch, run_id, || true).await.unwrap();
+        assert_eq!(e.stop_epoch(), epoch.wrapping_add(1));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn network_mode_closes_only_captured_ids_without_holding_run_lock() {
+        use std::time::Duration;
+
+        use kova_core::options::Mode;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        e.settings.write().unwrap().kill_switch = false;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let (closing, started) = tokio::sync::oneshot::channel();
+        let responder = tokio::spawn(async move {
+            for (method, body) in [
+                ("PUT /proxies/GLOBAL", "{}"),
+                ("PATCH /configs", "{}"),
+                ("GET /connections", r#"{"connections":[{"id":"proxied","chains":["Proxy"]},{"id":"kept","chains":["DIRECT"]}]}"#),
+            ] {
+                let (stream, _) = server.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line.trim_end(), format!("{method} HTTP/1.1"));
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') && name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                stream.read_exact(&mut vec![0; length]).await.unwrap();
+                let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+            let (stream, _) = server.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            closing.send(line).unwrap();
+            std::future::pending::<()>().await;
+        });
+        // Let startup select GLOBAL on the same mock and finish before changing mode.
+        fake_start_with(&e, false, false, None, |r| r.api = Some(crate::mihomo_api::Mihomo::new(port, "test"))).await.unwrap();
+        let (epoch, run_id) = e.network_rule_target().await;
+        let transition = tokio::spawn({
+            let e = e.clone();
+            async move { e.set_network_routing_mode(epoch, run_id, Mode::Direct, || true).await }
+        });
+        let timeout = Duration::from_secs(5);
+        let request = tokio::time::timeout(timeout, started).await.unwrap().unwrap();
+        assert_eq!(request.trim_end(), "DELETE /connections/proxied HTTP/1.1");
+        assert_eq!(tokio::time::timeout(timeout, e.network_rule_target()).await.unwrap(), (epoch, run_id));
+        e.cancel_start();
+        tokio::time::timeout(timeout, transition).await.unwrap().unwrap().unwrap();
+        responder.abort();
+        assert_eq!(e.settings().core.mode, Mode::Direct);
+        assert!(e.status().running);
+        e.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_delayed_mode_patch_cannot_overwrite_the_new_desired_mode() {
+        use kova_core::options::Mode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        quiet_settings(&e);
+        fake_start(&e, false, false, None).await.unwrap();
+        let epoch = e.stop_epoch();
+
+        // A later mode selection is already saved by the time the earlier caller
+        // acquires the shared lock. Fake running cores have no API and would have
+        // to restart if the stale change tried to patch one.
+        e.change_checked(|settings| settings.core.mode = Mode::Global).unwrap();
+        let run = e.run.lock().await;
+        let id = run.as_ref().unwrap().id;
+        assert!(e.apply_current_mode(run, epoch, Mode::Direct).await.unwrap());
+        assert_eq!(e.run_id().await, Some(id));
+        assert_eq!(e.settings().core.mode, Mode::Global);
+        e.stop().await.unwrap();
     }
 
     /// An engine with the kill switch on, for tests that drop connections.
@@ -5237,7 +5604,7 @@ mod update_tests {
         let core = CoreProcess::spawn("mihomo", &bin, args, &dir, &[], Arc::new(|_, _| {})).unwrap();
         let id = next_run_id();
         let geodata = crate::geodata::installed(&e.paths.cores_dir());
-        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: None, nodes, clash, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, probe: None, geodata, ended: false, unheard: false });
+        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api: None, nodes, clash, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, probe: None, geodata, ended: false, unheard: false });
         id
     }
 

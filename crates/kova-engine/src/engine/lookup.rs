@@ -553,8 +553,8 @@ impl Engine {
         let rules = custom
             .into_iter()
             .map(|(rule, place)| {
-                // The kind is a check that the place is still this rule's.
-                let hits = place.and_then(|p| running.get(p)).filter(|line| line.kind == rule.kind.mihomo_name()).and_then(|line| line.hits);
+                // Check the running rule's kind, including the payload for an IDNA OR.
+                let hits = place.and_then(|p| running.get(p)).filter(|line| rule.matches_mihomo_rule(&line.kind, &line.payload)).and_then(|line| line.hits);
                 CountedRule { rule, hits }
             })
             .collect();
@@ -763,7 +763,7 @@ mod tests {
             }
         }
         assert_eq!(core.exited().is_some(), core_ends);
-        let run = Running { id: super::super::next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, tasks: Vec::new(), api: Some(Mihomo::new(api, "secret")), nodes: Vec::new(), clash: None, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
+        let run = Running { id: super::super::next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api: Some(Mihomo::new(api, "secret")), nodes: Vec::new(), clash: None, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
         *engine.run.lock().await = Some(run);
         engine.set_status(|s| {
             s.running = true;

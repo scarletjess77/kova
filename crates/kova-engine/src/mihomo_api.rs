@@ -98,6 +98,19 @@ pub struct ConnectionsSnapshot {
     pub connections: Vec<Connection>,
 }
 
+pub(crate) struct HistorySnapshot {
+    pub(crate) upload_total: u64,
+    pub(crate) download_total: u64,
+    pub(crate) connections: Option<HashMap<String, HistoryConnection>>,
+}
+
+pub(crate) struct HistoryConnection {
+    pub(crate) start: String,
+    pub(crate) process: String,
+    pub(crate) upload: u64,
+    pub(crate) download: u64,
+}
+
 /// Which open connections a change makes stale. Decided from `Connection::chains`: a plain
 /// Direct rule gives just `DIRECT`; a proxied connection lists the server and every group on
 /// the way (`PROXY`, `Auto`, `GLOBAL`, ...).
@@ -256,8 +269,8 @@ impl Rerouted<'_> {
         let unknown_ip = || if host.is_empty() || self.changes.no_resolve.contains(&value) { Some(false) } else { None };
         match r.kind.as_str() {
             "Match" => Some(true),
-            "Domain" => Some(host == value),
-            "DomainSuffix" => Some(host == value || host.strip_suffix(&value).is_some_and(|h| h.ends_with('.'))),
+            "Domain" | "DomainSuffix" => matches_domain(&r.kind, &host, &value),
+            "OR" => matches_domain_alias(&r.payload, &host),
             "DomainKeyword" => Some(!host.is_empty() && host.contains(&value)),
             "GeoSite" if host.is_empty() => Some(false),
             "ProcessName" => Some(c.process.to_lowercase() == value),
@@ -277,6 +290,28 @@ impl Rerouted<'_> {
             _ => None,
         }
     }
+}
+
+fn matches_domain(kind: &str, host: &str, value: &str) -> Option<bool> {
+    match kind {
+        "Domain" => Some(host == value),
+        "DomainSuffix" => Some(host == value || host.strip_suffix(value).is_some_and(|h| h.ends_with('.'))),
+        _ => None,
+    }
+}
+
+/// Read the controller's two same-kind domain operands that Kova emits for IDNA.
+/// Other logic remains indeterminate during a reload.
+fn matches_domain_alias(payload: &str, host: &str) -> Option<bool> {
+    let (left, right) = payload.strip_prefix("((")?.strip_suffix("))")?.split_once(") || (")?;
+    let (kind, literal) = left.split_once(',')?;
+    let (other_kind, ascii) = right.split_once(',')?;
+    if kind != other_kind || !ascii.is_ascii() || [literal, ascii].into_iter().any(|value| {
+        value.is_empty() || value.contains(['(', ')', ',']) || value.contains(char::is_whitespace)
+    }) {
+        return None;
+    }
+    Some(matches_domain(kind, host, literal)? || matches_domain(kind, host, ascii)?)
 }
 
 /// Mihomo's port list: `80`, `80/443`, `1000-2000`.
@@ -483,13 +518,68 @@ impl Mihomo {
     }
 
     pub async fn connections(&self) -> Result<ConnectionsSnapshot, Error> {
-        let v = self.json("/connections").await?;
-        let conns = v["connections"].as_array().cloned().unwrap_or_default();
-        Ok(ConnectionsSnapshot {
+        Ok(Self::connection_snapshot(&self.json("/connections").await?))
+    }
+
+    /// Aggregate counters remain usable when socket attribution is incomplete.
+    pub(crate) async fn history_connections(&self) -> Result<HistorySnapshot, Error> {
+        Self::history_snapshot(&self.json("/connections").await?)
+    }
+
+    pub(super) fn history_snapshot(v: &Value) -> Result<HistorySnapshot, Error> {
+        let (Some(upload_total), Some(download_total)) =
+            (v["uploadTotal"].as_u64(), v["downloadTotal"].as_u64())
+        else {
+            return Err(Error::Core("incomplete traffic history snapshot".into()));
+        };
+        Ok(HistorySnapshot {
+            upload_total,
+            download_total,
+            connections: v.get("connections").and_then(Self::history_socket_list),
+        })
+    }
+
+    fn history_socket_list(connections: &Value) -> Option<HashMap<String, HistoryConnection>> {
+        const MAX_CONNECTIONS: usize = 8_192;
+        const MAX_KEY_BYTES: usize = 128;
+        if connections.is_null() {
+            return Some(HashMap::new());
+        }
+        let open = connections.as_array()?;
+        if open.len() > MAX_CONNECTIONS {
+            return None;
+        }
+
+        let mut sockets = HashMap::with_capacity(open.len());
+        for c in open {
+            let id = c["id"].as_str().filter(|id| !id.is_empty() && id.len() <= MAX_KEY_BYTES)?;
+            let start = match c.get("start") {
+                None | Some(Value::Null) => "",
+                Some(start) => start.as_str().filter(|start| start.len() <= MAX_KEY_BYTES)?,
+            };
+            let upload = c["upload"].as_u64()?;
+            let download = c["download"].as_u64()?;
+            let std::collections::hash_map::Entry::Vacant(entry) = sockets.entry(id.to_owned()) else {
+                return None;
+            };
+            entry.insert(HistoryConnection {
+                start: start.to_owned(),
+                process: c["metadata"]["process"].as_str().unwrap_or_default().to_owned(),
+                upload,
+                download,
+            });
+        }
+        Some(sockets)
+    }
+
+    fn connection_snapshot(v: &Value) -> ConnectionsSnapshot {
+        ConnectionsSnapshot {
             upload_total: v["uploadTotal"].as_u64().unwrap_or(0),
             download_total: v["downloadTotal"].as_u64().unwrap_or(0),
-            connections: conns
-                .iter()
+            connections: v["connections"]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .map(|c| {
                     let m = &c["metadata"];
                     let st = |k: &str| m[k].as_str().unwrap_or_default().to_string();
@@ -514,7 +604,7 @@ impl Mihomo {
                     }
                 })
                 .collect(),
-        })
+        }
     }
 
     pub async fn close_connection(&self, id: &str) -> Result<(), Error> {
@@ -525,8 +615,14 @@ impl Mihomo {
     /// Close a connection Kova made itself to ask about a route: nothing else breaks off
     /// with it, so it is not counted (see `interruptions`).
     pub(crate) async fn close_own(&self, id: &str) -> Result<(), Error> {
-        self.req(&self.http, reqwest::Method::DELETE, &format!("/connections/{}", seg(id))).send().await?;
-        Ok(())
+        let response = self.req(&self.http, reqwest::Method::DELETE, &format!("/connections/{}", seg(id))).send().await?;
+        let status = response.status();
+        // The socket may have closed on its own since it was listed.
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            Err(Error::Core(format!("Mihomo could not close the connection: {status}")))
+        }
     }
 
     /// The open connection made from port `source` of this computer: its id and chains
@@ -648,6 +744,97 @@ impl Mihomo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_snapshot_preserves_totals_with_incomplete_socket_lists() {
+        use serde_json::json;
+
+        let mut frame = json!({"uploadTotal": 17, "downloadTotal": 41});
+        assert!(Mihomo::history_snapshot(&frame).unwrap().connections.is_none());
+
+        let mut socket = json!({"id": "one", "upload": 2, "download": 3});
+        for sockets in [Value::Null, json!([])] {
+            frame["connections"] = sockets;
+            assert!(Mihomo::history_snapshot(&frame).unwrap().connections.unwrap().is_empty());
+        }
+        for start in [None, Some(Value::Null), Some(json!("started"))] {
+            let expected = start.as_ref().and_then(Value::as_str).unwrap_or_default();
+            if let Some(value) = &start {
+                socket["start"] = value.clone();
+            }
+            frame["connections"] = json!([socket.clone()]);
+            let sockets = Mihomo::history_snapshot(&frame).unwrap().connections.unwrap();
+            assert_eq!(sockets["one"].start.as_str(), expected);
+        }
+
+        let oversized = (0..8_193)
+            .map(|id| json!({"id": id.to_string(), "upload": 2, "download": 3}))
+            .collect::<Vec<_>>();
+        for sockets in [
+            json!({}),
+            json!([null]),
+            json!([socket.clone(), socket]),
+            json!([{"id": "", "upload": 2, "download": 3}]),
+            json!([{"id": "x".repeat(129), "upload": 2, "download": 3}]),
+            json!([{"id": "one", "upload": 2, "download": 3, "start": "x".repeat(129)}]),
+            json!([{"id": "one", "upload": 2, "download": 3, "start": 0}]),
+            json!([{"id": "one", "upload": "2", "download": 3}]),
+            json!([{"id": "one", "upload": 2}]),
+            Value::Array(oversized),
+        ] {
+            frame["connections"] = sockets;
+            let snapshot = Mihomo::history_snapshot(&frame).unwrap();
+            assert_eq!((snapshot.upload_total, snapshot.download_total), (17, 41));
+            assert!(snapshot.connections.is_none());
+        }
+    }
+
+    #[test]
+    fn history_snapshot_rejects_malformed_aggregate_counters() {
+        use serde_json::json;
+
+        for key in ["uploadTotal", "downloadTotal"] {
+            let mut frame = json!({"uploadTotal": 17, "downloadTotal": 41, "connections": null});
+            frame.as_object_mut().unwrap().remove(key);
+            assert!(Mihomo::history_snapshot(&frame).is_err());
+            for invalid in [Value::Null, json!("17"), json!(-1), json!(1.5)] {
+                frame[key] = invalid;
+                assert!(Mihomo::history_snapshot(&frame).is_err());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_connections_accepts_gone_sockets_and_reports_rejections() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = Mihomo::new(listener.local_addr().unwrap().port(), "test-secret");
+        let controller = tokio::spawn(async move {
+            for (id, status) in [("open", "204 No Content"), ("gone", "404 Not Found"), ("denied", "403 Forbidden"), ("failed", "500 Internal Server Error")] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, format!("DELETE /connections/{id} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                stream.get_mut().write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        api.close_connection("open").await.unwrap();
+        api.close_connection("gone").await.unwrap();
+        for (id, status) in [("denied", "403 Forbidden"), ("failed", "500 Internal Server Error")] {
+            assert!(matches!(api.close_connection(id).await, Err(Error::Core(message)) if message.ends_with(status)));
+        }
+        controller.await.unwrap();
+    }
 
     #[test]
     fn provider_servers_are_listed_with_their_provider() {
@@ -779,6 +966,14 @@ mod tests {
         // A rule ahead that surely matches decides before what stands behind it.
         assert!(!check(&["ProcessName game.exe DIRECT", "RuleSet list PROXY", old[2]], &game));
         assert!(!check(&["Network udp DIRECT", "RuleSet list PROXY", old[0], old[2]], &game));
+        let alias = "OR ((DomainSuffix,пример.test) || (DomainSuffix,xn--e1afmkfd.test)) REJECT";
+        let after = [alias, old[1], old[2]];
+        assert!(!check(&after, &work), "an unrelated alias keeps the connection");
+        for host in ["sub.пример.test", "sub.xn--e1afmkfd.test"] {
+            let other = Routed { host: host.into(), ..other.clone() };
+            assert!(check(&after, &other), "{host}");
+        }
+        assert_eq!(matches_domain_alias("((Domain,пример.test) || (ProcessName,test.exe))", "пример.test"), None);
         // A rule that was ahead before didn't match then, and doesn't count.
         let both = ["GeoSite ads REJECT", "DomainSuffix work.example PROXY", "Match DIRECT"];
         assert!(!stale(&both, &both[..2], &none, &work));

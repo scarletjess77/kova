@@ -1,5 +1,7 @@
 //! Settings that shape the generated core configs, and the routing building blocks.
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::lookup::Owner;
@@ -193,6 +195,24 @@ pub struct Rule {
     pub group: Option<String>,
 }
 
+pub(crate) fn ip_prefix(value: &str) -> Option<(IpAddr, u8)> {
+    let (ip, len) = value.trim().split_once('/')?;
+    Some((ip.parse().ok()?, len.parse().ok()?))
+}
+
+/// Both cores compare mapped destinations as IPv4. A prefix inside the mapped
+/// IPv6 range can be written as IPv4 with the same host bits and coverage.
+pub(crate) fn mapped_ipv4_cidr(value: &str) -> Option<String> {
+    let (IpAddr::V6(ip), len @ 96..=128) = ip_prefix(value)? else { return None };
+    let ip = ip.to_ipv4_mapped()?;
+    Some(format!("{ip}/{}", len - 96))
+}
+
+/// Letter by letter, as Go does. Whole-string folding could end a Greek word with ς.
+fn mihomo_lowercase(value: &str) -> String {
+    value.chars().filter_map(|c| c.to_lowercase().next()).collect()
+}
+
 /// Targets every config understands, whatever its groups.
 const BUILTIN_TARGETS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", PROXY];
 
@@ -217,9 +237,24 @@ impl Rule {
         }
     }
 
-/// What is wrong with a rule a user wrote, if anything. Mihomo refuses the whole
-    /// config for one rule it can't read, so a typo would stop Kova from connecting.
+    /// What to fix before enabling a new or edited rule.
     pub fn problem(&self) -> Option<&'static str> {
+        if let Some(why) = self.saved_problem() {
+            return Some(why);
+        }
+        match self.kind {
+            RuleKind::Domain | RuleKind::DomainSuffix if self.ascii_domain().is_none() => {
+                Some("enter a valid domain name or its ASCII punycode spelling")
+            }
+            RuleKind::IpCidr if matches!(ip_prefix(&self.value), Some((IpAddr::V6(ip), 0..=95)) if ip.to_ipv4_mapped().is_some()) => {
+                Some("use /96 through /128 for an IPv4-mapped range, or enter the IPv4 or IPv6 network address explicitly")
+            }
+            _ => None,
+        }
+    }
+
+    /// Syntax accepted by older Kova versions, also used to validate restored rules.
+    pub fn saved_problem(&self) -> Option<&'static str> {
         let v = self.value.trim();
         if self.kind == RuleKind::Match {
             return None;
@@ -232,9 +267,9 @@ impl Rule {
         }
         if self.kind == RuleKind::IpCidr {
             // Mihomo refuses a length with a leading zero or a sign (`/08`, `/+8`).
-            let ok = v.split_once('/').is_some_and(|(ip, len)| match (ip.parse::<std::net::IpAddr>(), len.parse::<u8>().ok().filter(|l| l.to_string() == len)) {
-                (Ok(std::net::IpAddr::V4(_)), Some(l)) => l <= 32,
-                (Ok(std::net::IpAddr::V6(_)), Some(l)) => l <= 128,
+            let ok = v.split_once('/').is_some_and(|(ip, len)| match (ip.parse::<IpAddr>(), len.parse::<u8>().ok().filter(|l| l.to_string() == len)) {
+                (Ok(IpAddr::V4(_)), Some(l)) => l <= 32,
+                (Ok(IpAddr::V6(_)), Some(l)) => l <= 128,
                 _ => false,
             });
             if !ok {
@@ -259,31 +294,97 @@ impl Rule {
         self.clone()
     }
 
+    fn ascii_domain(&self) -> Option<String> {
+        let value = self.value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let ascii = idna::domain_to_ascii(value).ok()?;
+        // Keep ASCII literals and the dots that constrain their match. For Unicode
+        // input, reject mappings to non-domain syntax, such as a fullwidth comma.
+        if value.is_ascii() {
+            return Some(ascii);
+        }
+        // The literal is also an operand of Mihomo's OR rule.
+        if value.contains(['(', ')', ',']) {
+            return None;
+        }
+        let name = ascii.strip_prefix('.').unwrap_or(&ascii);
+        let name = name.strip_suffix('.').unwrap_or(name);
+        crate::smart::is_dns_name(name).then_some(ascii)
+    }
+
+    /// Add the wire spelling of a Unicode rule alongside its literal spelling.
+    pub(crate) fn idna_alternative(&self) -> Option<String> {
+        let value = self.value.as_str();
+        let literal = value.trim();
+        if literal.is_ascii() {
+            return None;
+        }
+        let ascii = self.ascii_domain()?;
+        let start = value.len() - value.trim_start().len();
+        let end = start + literal.len();
+        // Xray treats surrounding whitespace as literal, while Mihomo trims it.
+        Some(format!("{}{ascii}{}", &value[..start], &value[end..]))
+    }
+
+    fn mihomo_domain_or_payload(&self) -> Option<String> {
+        if !matches!(self.kind, RuleKind::Domain | RuleKind::DomainSuffix) {
+            return None;
+        }
+        let alt = self.idna_alternative()?;
+        let kind = self.kind.mihomo_name();
+        let literal = mihomo_lowercase(self.value.trim());
+        Some(format!("(({kind},{literal}) || ({kind},{}))", alt.trim()))
+    }
+
+    /// Check the controller line at this rule's expected position.
+    pub fn matches_mihomo_rule(&self, kind: &str, payload: &str) -> bool {
+        match self.mihomo_domain_or_payload() {
+            Some(expected) => kind == "OR" && payload == expected,
+            None => kind == self.kind.mihomo_name(),
+        }
+    }
+
     pub fn to_clash(&self, proxy_group: &str) -> String {
         let country = self.target.strip_prefix(COUNTRY).map(country_group);
         let target = if self.target == PROXY { proxy_group } else { country.as_deref().unwrap_or(&self.target) };
         match self.kind {
             RuleKind::Match => format!("MATCH,{target}"),
-            RuleKind::IpCidr => format!("IP-CIDR,{},{target},no-resolve", self.value),
+            RuleKind::IpCidr => {
+                let mapped = mapped_ipv4_cidr(&self.value);
+                let value = mapped.as_deref().unwrap_or(&self.value);
+                format!("IP-CIDR,{value},{target},no-resolve")
+            }
+            k @ (RuleKind::Domain | RuleKind::DomainSuffix) => {
+                let kind = k.clash();
+                if let Some(alt) = self.idna_alternative() {
+                    let literal = self.value.trim();
+                    format!("OR,(({kind},{literal}),({kind},{})),{target}", alt.trim())
+                } else {
+                    format!("{kind},{},{target}", self.value)
+                }
+            }
             k => format!("{},{},{target}", k.clash(), self.value),
         }
     }
 
-    /// The [`rule_key`](crate::smart::rule_key) Mihomo logs this rule under, which is not
-    /// always how it is written: Mihomo trims the value, puts domain and GeoIP rules in
-    /// lower case (Cyrillic and other scripts stay as they are, not punycode) and writes an
-    /// IPv6 address its own way, keeping the bits past the prefix. GeoSite lists and
-    /// program names stay as written, though programs match in any case.
+    /// The [`rule_key`](crate::smart::rule_key) Mihomo logs this rule under. Mihomo
+    /// trims the value and lowercases domain and GeoIP literals. It formats IPv6
+    /// addresses while keeping bits past the prefix. GeoSite lists and program
+    /// names keep their case.
     pub fn log_key(&self) -> String {
         let v = self.value.trim();
+        if let Some(payload) = self.mihomo_domain_or_payload() {
+            return crate::smart::rule_key("OR", &payload);
+        }
         let payload = match self.kind {
             RuleKind::Match => String::new(),
-            // Letter by letter, as Mihomo does: `str::to_lowercase` would end a Greek word with ς.
-            RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword | RuleKind::Geoip => v.chars().filter_map(|c| c.to_lowercase().next()).collect(),
-            RuleKind::IpCidr => match v.split_once('/').map(|(ip, len)| (ip.parse::<std::net::IpAddr>(), len.parse::<u8>())) {
-                Some((Ok(ip), Ok(len))) => format!("{ip}/{len}"),
+            RuleKind::Domain | RuleKind::DomainSuffix | RuleKind::DomainKeyword | RuleKind::Geoip => mihomo_lowercase(v),
+            RuleKind::IpCidr => mapped_ipv4_cidr(v).unwrap_or_else(|| match ip_prefix(v) {
+                Some((ip, len)) => format!("{ip}/{len}"),
                 _ => v.into(),
-            },
+            }),
             RuleKind::Geosite | RuleKind::ProcessName => v.into(),
         };
         crate::smart::rule_key(self.kind.mihomo_name(), &payload)
@@ -665,7 +766,7 @@ impl RuntimeOptions {
     /// can't read, rather than keeping every connection from starting.
     fn used_custom_rules(&self) -> impl Iterator<Item = (usize, Rule)> + '_ {
         let plain = self.custom_rules.iter().enumerate().filter(|(_, r)| !r.disabled).map(|(i, r)| (i, r.with_plain_length()));
-        plain.filter(|(_, r)| r.problem().is_none() && self.can_use(r))
+        plain.filter(|(_, r)| r.saved_problem().is_none() && self.can_use(r))
     }
 
     /// Where each of the user's own rules, in the order of `custom_rules`, stands among
@@ -797,6 +898,37 @@ mod tests {
         assert_eq!(o.rules().iter().filter(|r| r.kind == RuleKind::IpCidr).count(), 0, "an old bad rule is left out");
     }
 
+    #[test]
+    fn domain_rule_validation_keeps_literal_boundaries_and_saved_text() {
+        let rule = |value: &str| Rule::new(RuleKind::DomainSuffix, value, "REJECT");
+        for (typed, alternative) in [
+            (" РФ ", Some(" xn--p1ai ")),
+            (".РФ.", Some(".xn--p1ai.")),
+            ("*.Example.COM.", None),
+            ("_Local", None),
+            ("router", None),
+        ] {
+            let rule = rule(typed);
+            assert_eq!(rule.problem(), None, "{typed}");
+            assert_eq!(rule.idna_alternative().as_deref(), alternative, "{typed}");
+            assert_eq!(rule.value, typed);
+        }
+        let dotted = rule(".РФ.");
+        assert_eq!(dotted.to_clash(PROXY), "OR,((DOMAIN-SUFFIX,.РФ.),(DOMAIN-SUFFIX,.xn--p1ai.)),REJECT");
+        assert!(dotted.matches_mihomo_rule("OR", "((DomainSuffix,.рф.) || (DomainSuffix,.xn--p1ai.))"));
+        assert!(!dotted.matches_mihomo_rule("OR", "((DomainSuffix,рф) || (DomainSuffix,xn--p1ai))"));
+        assert!(!dotted.matches_mihomo_rule("DomainSuffix", ".xn--p1ai."));
+
+        // IDNA can turn Unicode punctuation into a delimiter. An old rule with that
+        // character keeps its literal so it cannot change the structure of the config.
+        let old = rule("one，two.example");
+        assert_eq!(old.problem(), Some("enter a valid domain name or its ASCII punycode spelling"));
+        let opts = RuntimeOptions { custom_rules: vec![old.clone()], ..Default::default() };
+        assert_eq!(opts.custom_rule_places(), [Some(0)]);
+        assert_eq!(opts.rules()[0].to_clash(PROXY), "DOMAIN-SUFFIX,one，two.example,REJECT");
+        assert_eq!(old.log_key(), "DomainSuffix(one，two.example)");
+    }
+
     /// Mihomo refuses a whole config for a prefix length written `/032` or `/+8`: no new
     /// rule may have one, and one saved earlier goes into the config written plainly.
     #[test]
@@ -813,6 +945,32 @@ mod tests {
         let used: Vec<String> = o.rules().into_iter().map(|r| r.value).collect();
         assert_eq!(used, ["10.0.0.0/8", "2001:db8::/32"], "one too long stays out");
         assert_eq!(o.custom_rules[0].log_key(), "IPCIDR(10.0.0.0/8)");
+    }
+
+    #[test]
+    fn newly_written_mapped_ranges_need_a_prefix_that_fits_ipv4() {
+        let rule = |value: &str| Rule::new(RuleKind::IpCidr, value, "REJECT");
+        for valid in ["::ffff:10.0.0.0/96", "::FFFF:0A00:0/128", "::10.0.0.0/95", "::fffe:0:0/95"] {
+            assert_eq!(rule(valid).problem(), None, "{valid}");
+        }
+        for (input, ipv4) in [
+            ("::ffff:0.0.0.0/96", "0.0.0.0/0"),
+            ("::ffff:10.0.0.0/104", "10.0.0.0/8"),
+            ("::FFFF:C000:0207/128", "192.0.2.7/32"),
+        ] {
+            let mapped = rule(input);
+            assert_eq!(mapped.to_clash(PROXY), format!("IP-CIDR,{ipv4},REJECT,no-resolve"));
+            assert_eq!(mapped.log_key(), format!("IPCIDR({ipv4})"));
+            assert_eq!(mapped.value, input);
+        }
+        let saved = rule("::ffff:10.0.0.0/95");
+        assert!(saved.problem().is_some_and(|why| why.contains("/96 through /128")));
+        assert!(rule("::ffff:10.0.0.0/129").problem().is_some());
+        let opts = RuntimeOptions { custom_rules: vec![saved.clone()], ..Default::default() };
+        assert_eq!(opts.custom_rule_places(), [Some(0)]);
+        assert_eq!(opts.rules()[0], saved);
+        assert_eq!(saved.to_clash(PROXY), "IP-CIDR,::ffff:10.0.0.0/95,REJECT,no-resolve");
+        assert_eq!(saved.log_key(), "IPCIDR(::ffff:10.0.0.0/95)");
     }
 
     /// Torrent clients get one rule each, after the user's own rules and before presets.

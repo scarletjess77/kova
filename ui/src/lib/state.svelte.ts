@@ -3,7 +3,8 @@
 import { listen } from '@tauri-apps/api/event';
 import { friendly } from './errors';
 import { enableTvNavigation } from './tvnav';
-import { api, COMBINED, errText, type CoreStatus, type EngineEvent, type NodeView, type Profile, type ProxySnapshot, type RuleHits, type Settings, type Status, type UpdateInfo, type DeviceInfo } from './api';
+import { api, COMBINED, errText, type CoreStatus, type EngineEvent, type NodeView, type Profile, type ProxySnapshot, type Rule, type RuleHits, type Settings, type Status, type UpdateInfo, type DeviceInfo, type UdpTest } from './api';
+import { canRouteProgram, currentProgramProtection, programKey, routeProgram, rulesForProgram, type ProgramTarget } from './connection-programs';
 import { sameRules } from './rulelist';
 import { i18n, isRtl, resolveLang, t, tn } from './i18n.svelte';
 import { resolveTheme } from './themes';
@@ -19,6 +20,12 @@ const HISTORY = 60;
 const MAX_LOGS = 1500;
 
 type Core = Settings['core'];
+type ProgramRouteChoice = { rule: Rule; saved: Rule[] };
+type UdpTestState = { profileId: string; name: string; generation: number; detailsKey: string } & (
+  | { kind: 'pending' }
+  | { kind: 'result'; result: UdpTest }
+  | { kind: 'error'; error: unknown }
+);
 
 /** The fields of `core` that differ from `saved`, or null when none does. */
 function coreChanges(saved: Core, core: Core): Partial<Core> | null {
@@ -47,11 +54,31 @@ class AppState {
   /** One-shot: the group the Proxies page opens on, set by a window that sends the user there. */
   proxiesGroup = $state<string | null>(null);
   status = $state<Status>({ running: false, busy: false, core: null, sidecar: false, since: null, error: null, mixed_port: 7890, bridged: [], dropped: [], tun_active: false, warning: null, draining: null });
-  settings = $state<Settings | null>(null);
+  private settingsValue = $state<Settings | null>(null);
+  private programRouteChoices = new Map<string, ProgramRouteChoice>();
+  private savingProgramRoutes = new Set<ProgramRouteChoice>();
+
+  get settings(): Settings | null {
+    return this.settingsValue;
+  }
+
+  set settings(next: Settings | null) {
+    for (const [key, choice] of this.programRouteChoices) {
+      const rules = rulesForProgram(next?.core.custom_rules ?? [], key);
+      // A rules save shows its changes optimistically. Keep its markers until
+      // the save confirms them, including if it has to restore the previous settings.
+      if (next && (sameRules(rules, choice.saved)
+        || (this.savingProgramRoutes.has(choice) && sameRules(rules, [choice.rule])))) continue;
+      this.programRouteChoices.delete(key);
+    }
+    this.settingsValue = next;
+  }
+
   /** Edits made on the Rules tab that are not applied yet, as the `core` settings they
    *  change. Any change to the core restarts the connection, so these wait for Apply and
    *  are then saved together, with a single restart. */
   rulesDraft = $state<Partial<Core> | null>(null);
+  private rulesDiscardRevision = 0;
   /** Flag emoji instead of country codes: the choice on this device. Unset, flags show:
    *  the bundled font draws them on Windows too. */
   flagsChoice = $state<boolean | null>(readFlagsChoice());
@@ -85,6 +112,10 @@ class AppState {
   delays = $state<Record<string, number | null>>({});
   testing = $state<Set<string>>(new Set());
   private delayRun = 0;
+  /** Profile events carry no id, so any of them can change the server behind a name. */
+  profileConfigGeneration = $state(0);
+  /** One UDP test across dialog openings. Starting another replaces the previous result. */
+  udpTest = $state.raw<UdpTestState | null>(null);
 
   /** A newer Kova release, once found. */
   update = $state.raw<UpdateInfo | null>(null);
@@ -422,6 +453,7 @@ class AppState {
         if (this.logs.length > MAX_LOGS) this.logs.splice(0, this.logs.length - MAX_LOGS);
         break;
       case 'profiles':
+        this.invalidateProfileConfig();
         void api.getState().then((s) => { this.profiles = s.profiles; this.settings = s.settings; });
         void this.refreshProxies();
         break;
@@ -484,12 +516,16 @@ class AppState {
     if (!this.settings) return;
     const next: Settings = JSON.parse(JSON.stringify(this.settings));
     patch(next);
+    // Changing the combined list can replace a same-named server without a profiles event.
+    const combinedChanged = JSON.stringify(next.combined_skip) !== JSON.stringify(this.settings.combined_skip);
+    if (combinedChanged) this.invalidateProfileConfig();
     this.settings = next;
     this.applyTheme();
     const mine = ++this.saveSeq;
     const job = this.saveQueue.then(async () => {
       const toSend: Settings = JSON.parse(JSON.stringify(this.settings ?? next));
       const saved = await this.run(() => api.saveSettings(toSend), ok);
+      if (combinedChanged) this.invalidateProfileConfig();
       if (mine === this.saveSeq) {
         // On failure the engine may still have stored the change (it saves before
         // restarting the core), so show what it actually holds rather than guessing.
@@ -532,17 +568,42 @@ class AppState {
 
   /** Change settings from the Rules tab without saving: the change shows at once and
    *  waits for `applyRules`. Undoing every edit leaves nothing waiting. */
-  stageRules(patch: (x: Settings) => void) {
+  stageRules(patch: (x: Settings) => void, editedProgram?: string) {
     const saved = this.settings;
     const shown = this.ruleSettings;
     if (!saved || !shown) return;
     const next: Settings = JSON.parse(JSON.stringify(shown));
     patch(next);
+    // An explicit choice in Route an app takes ownership even if it matches the draft.
+    const key = editedProgram === undefined ? null : programKey(editedProgram);
+    if (key !== null) this.programRouteChoices.delete(key);
+    this.pruneProgramRoutes(next.core.custom_rules);
     this.rulesDraft = coreChanges(saved.core, next.core);
   }
 
+  stageProgramRoute(name: string, target: ProgramTarget) {
+    const key = programKey(name);
+    const settings = this.settings;
+    if (!settings || this.applyingRules || key === null || !canRouteProgram(name)) return;
+    this.stageRules((x) => { x.core.custom_rules = routeProgram(x.core.custom_rules, name, target); }, name);
+    if (target === 'DIRECT') return;
+    const [rule] = rulesForProgram(this.rulesDraft?.custom_rules ?? [], key);
+    const saved = rulesForProgram(settings.core.custom_rules, key);
+    if (rule && !sameRules(saved, [rule])) {
+      this.programRouteChoices.set(key, { rule: { ...rule }, saved: saved.map((r) => ({ ...r })) });
+    }
+  }
+
+  private pruneProgramRoutes(rules: readonly Rule[]) {
+    for (const [key, choice] of this.programRouteChoices) {
+      if (!sameRules(rulesForProgram(rules, key), [choice.rule])) this.programRouteChoices.delete(key);
+    }
+  }
+
   discardRules() {
+    this.rulesDiscardRevision++;
     this.rulesDraft = null;
+    this.programRouteChoices.clear();
   }
 
   /** Save the waiting Rules edits in one go. True once all edits are confirmed saved. */
@@ -555,12 +616,44 @@ class AppState {
   }
 
   private async saveRules(draft: Partial<Core>, notify: boolean): Promise<boolean> {
+    const { busy, running, core, connection_run_id: runId } = this.status;
+    if (this.programRouteChoices.size && (busy || (running && core === 'mihomo'))) {
+      const snapshot = busy || runId == null ? null : await api.getConnections().catch(() => null);
+      if (draft !== this.rulesDraft) return false;
+      // A settings update can retire a marker while the snapshot is in flight.
+      if (this.programRouteChoices.size) {
+        const status = this.status;
+        const protection = currentProgramProtection(status.connection_run_id, snapshot);
+        if (status.busy || !status.running || status.core !== 'mihomo' || status.connection_run_id !== runId || protection === null) {
+          this.notify(t('Waiting for current program routes.'));
+          return false;
+        }
+        for (const [key, choice] of this.programRouteChoices) {
+          if (!protection.has(key)) continue;
+          this.notify(t('Kova’s Direct rule takes priority for {name}.', { name: choice.rule.value }));
+          return false;
+        }
+      }
+    }
+
     const changes = JSON.parse(JSON.stringify(draft)) as Partial<Core>;
-    const saved = await this.saveSettings((x) => Object.assign(x.core, changes));
+    const discardRevision = this.rulesDiscardRevision;
+    const submitted = new Map(this.programRouteChoices);
+    this.savingProgramRoutes = new Set(submitted.values());
+    const saved = await this.saveSettings((x) => Object.assign(x.core, changes))
+      .finally(() => this.savingProgramRoutes.clear());
+    if (discardRevision !== this.rulesDiscardRevision) return false;
+    if (saved) {
+      for (const [key, choice] of submitted) {
+        if (this.programRouteChoices.get(key) === choice
+          && sameRules(rulesForProgram(saved.core.custom_rules, key), [choice.rule])) this.programRouteChoices.delete(key);
+      }
+    }
     const pending = { ...changes, ...this.rulesDraft };
     // A failed save can still change the engine's in-memory settings. Keep the
     // draft until a successful save confirms the values.
     this.rulesDraft = saved ? coreChanges(saved.core, { ...saved.core, ...pending }) : pending;
+    this.pruneProgramRoutes(this.rulesDraft?.custom_rules ?? []);
     if (!saved) return false;
     if (this.rulesDraft) {
       this.notify(t('Changes are not applied yet.'));
@@ -706,6 +799,26 @@ class AppState {
       const ok = Object.values(res).filter((v) => v != null) as number[];
       this.notify(ok.length ? tn(Object.keys(res).length, 'Tested {n} node · fastest {ms} ms', 'Tested {n} nodes · fastest {ms} ms', { ms: Math.min(...ok) }) : t('No node answered the latency test'));
     }
+  }
+
+  private invalidateProfileConfig() {
+    this.profileConfigGeneration++;
+    // The RPC still owns the test slot until it settles.
+    if (this.udpTest?.kind !== 'pending') this.udpTest = null;
+  }
+
+  async testNodeUdp(profileId: string, name: string, detailsKey: string) {
+    if (this.udpTest?.kind === 'pending') return;
+    const target = { profileId, name, generation: this.profileConfigGeneration, detailsKey };
+    this.udpTest = { ...target, kind: 'pending' };
+    let outcome: UdpTestState;
+    try {
+      const result = await api.testNodeUdp(profileId, name);
+      outcome = { ...target, kind: 'result', result };
+    } catch (error) {
+      outcome = { ...target, kind: 'error', error };
+    }
+    this.udpTest = target.generation === this.profileConfigGeneration ? outcome : null;
   }
 
   /** True when the core accepted the choice; a failure shows as a message. */

@@ -79,7 +79,7 @@
     const rule: Rule = { ...ruleFor(name), kind: 'process-name', value: name, target, server, disabled: undefined };
     app.stageRules((x) => {
       x.core.custom_rules = [rule, ...x.core.custom_rules.filter((r) => !(r.kind === 'process-name' && same(r.value, name)))];
-    });
+    }, name);
   }
 
   /** Switch the rule for `name` off, or on again; kept either way. The flag is only there when set.

@@ -140,6 +140,11 @@ impl CoreProcess {
         Ok(Self { name, child: Some(child), tail, pid_file })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.as_ref().and_then(Child::id)
+    }
+
     /// `Some(message)` if the process has already exited.
     pub fn exited(&mut self) -> Option<String> {
         match self.child.as_mut().map(Child::try_wait) {
@@ -160,6 +165,17 @@ impl CoreProcess {
             .or_else(|| t.last())
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// End a temporary helper and wait for it to be reaped.
+    pub(crate) async fn kill_and_reap(mut self) -> std::io::Result<()> {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+            child.wait().await?;
+            self.child = None;
+        }
+        let _ = std::fs::remove_file(&self.pid_file);
+        Ok(())
     }
 
     /// End the process. On Unix it is asked to quit first (SIGTERM) and given about three

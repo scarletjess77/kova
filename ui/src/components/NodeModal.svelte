@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, errText, type NodeDetails } from '../lib/api';
+  import { api, errText, UDP_TEST_ENDPOINT, type NodeDetails } from '../lib/api';
   import { t } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
   import Icon from './Icon.svelte';
@@ -7,18 +7,48 @@
 
   let { name, onclose }: { name: string; onclose: () => void } = $props();
 
-  let details = $state<NodeDetails | null>(null);
-  let error = $state<string | null>(null);
+  const target = (() => ({ profileId: app.settings?.active_profile ?? '', name }))();
+  let loaded = $state.raw<{ generation: number; details: NodeDetails | null; error: string | null } | null>(null);
+  let currentDetails = $derived(loaded?.generation === app.profileConfigGeneration ? loaded : null);
+  let details = $derived(currentDetails?.details ?? null);
+  let error = $derived(currentDetails?.error ?? null);
+  // Only compare fields the engine marks public. Never keep raw config in the test cache.
+  let detailsKey = $derived(details ? JSON.stringify(details.fields
+    .filter((field) => !field.secret && field.label !== 'Username')
+    .map(({ label, value }) => [label, value])) : null);
+  let sameUdpTarget = $derived(app.udpTest?.profileId === target.profileId && app.udpTest.name === target.name);
+  let udpTest = $derived.by(() => {
+    const test = app.udpTest;
+    if (!test || !sameUdpTarget || test.generation !== app.profileConfigGeneration) return null;
+    if (test.kind === 'pending' && detailsKey === null) return test;
+    return test.detailsKey === detailsKey ? test : null;
+  });
+  let udpBusy = $derived(app.udpTest?.kind === 'pending');
+  let udpBlocked = $derived(udpBusy && !udpTest);
+  let udpResult = $derived(udpTest?.kind === 'result' ? udpTest.result : null);
   // Rows whose secret is showing.
   let shown = $state<number[]>([]);
 
-  void (async () => {
-    try {
-      details = await api.nodeDetails(app.settings?.active_profile ?? '', name);
-    } catch (e) {
-      error = errText(e);
-    }
-  })();
+  $effect(() => {
+    const generation = app.profileConfigGeneration;
+    let current = true;
+    const isCurrent = () => current && generation === app.profileConfigGeneration;
+    loaded = null;
+    shown = [];
+    void api.nodeDetails(target.profileId, target.name).then(
+      (details) => {
+        if (isCurrent()) loaded = { generation, details, error: null };
+      },
+      (e) => {
+        if (isCurrent()) loaded = { generation, details: null, error: errText(e) };
+      },
+    );
+    return () => { current = false; };
+  });
+
+  function testUdp() {
+    if (detailsKey !== null) void app.testNodeUdp(target.profileId, target.name, detailsKey);
+  }
 
   // The engine sends English labels; they can't be extracted from data, so each is
   // spelled out here.
@@ -50,14 +80,59 @@
   const copy = (v: string) => app.run(() => navigator.clipboard.writeText(v), t('Copied'));
 </script>
 
-<Modal title={name} {onclose}>
+<Modal title={target.name} {onclose}>
+  {#if details || udpBusy}
+    <div class="udp" class:phone={app.mobile && !app.tv} class:tv={app.tv}>
+      <div class="udp-action">
+        <p id="node-udp-endpoint" class="udp-endpoint muted">{t('Test endpoint')} <bdi dir="ltr" class="mono">{udpResult?.endpoint ?? UDP_TEST_ENDPOINT}</bdi></p>
+        <button class="btn" class:busy={udpTest?.kind === 'pending'} aria-disabled={!details || udpBusy}
+          aria-describedby={udpBlocked ? 'node-udp-endpoint node-udp-blocked' : 'node-udp-endpoint'} onclick={testUdp}><Icon name="bolt" />{t('Test UDP')}</button>
+      </div>
+      <div role="status">
+        {#if udpTest?.kind === 'pending'}
+          <p class="udp-status muted">{t('Testing UDP…')}</p>
+        {:else if udpBlocked}
+          <p id="node-udp-blocked" class="udp-status muted">{t('A UDP test is already running')}</p>
+        {:else if udpTest?.kind === 'error'}
+          <p class="udp-status bad">{errText(udpTest.error, 'udp')}</p>
+        {:else if udpResult}
+          <p class="udp-status">
+            {#if udpResult.status === 'passed'}
+              <span class="ok">{t('UDP test passed')}</span>
+            {:else if udpResult.status === 'no_reply'}
+              <span class="warn">{t('No UDP reply')}</span>
+            {:else}
+              {t('UDP test unsupported')}
+            {/if}
+          </p>
+          {#if udpResult.status !== 'unsupported'}
+            <dl class="udp-metrics">
+              <div>
+                <dt>{t('Median latency')}</dt>
+                <dd>{udpResult.latency_ms === null ? t('Not available') : t('{n} ms', { n: udpResult.latency_ms })}</dd>
+              </div>
+              <div>
+                <dt>{t('Packet loss')}</dt>
+                <dd>{#if udpResult.sent > 0}<bdi dir="ltr">{Math.round(100 * (udpResult.sent - udpResult.received) / udpResult.sent)}%</bdi>{:else}{t('Not available')}{/if}</dd>
+              </div>
+              <div>
+                <dt>{t('Replies')}</dt>
+                <dd>{t('{n} of {total}', { n: udpResult.received, total: udpResult.sent })}</dd>
+              </div>
+            </dl>
+            <p class="udp-note muted">{t('The reply timeout is {timeout}. Packets without a reply in that time count as lost.', { timeout: t('{n} ms', { n: udpResult.timeout_ms }) })}</p>
+          {/if}
+        {/if}
+      </div>
+    </div>
+  {/if}
   {#if error}
     <p class="bad">{error}</p>
   {:else if !details}
     <p class="muted">{t('Loading…')}</p>
   {:else}
     <p class="hint">{t('Secrets are hidden until you press Show. Anyone who sees them can use this server.')}</p>
-    <dl>
+    <dl class="fields">
       {#each details.fields as f, i (i)}
         {@const hide = f.secret && !shown.includes(i)}
         <div class="row">
@@ -88,7 +163,21 @@
 <style>
   .hint { margin: 0; }
   .bad { color: var(--bad); margin: 0; }
-  dl { margin: 0; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--r); }
+  .ok { color: var(--ok); }
+  .warn { color: var(--warn); }
+  .udp, .fields { border: 1px solid var(--line); border-radius: var(--r); }
+  .udp { padding: 10px 12px; }
+  .udp-action, .udp-metrics { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+  .udp-action { align-items: center; }
+  .udp-endpoint { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+  .udp .btn { height: auto; min-height: 32px; }
+  .udp.phone .btn { min-height: 40px; }
+  .udp.tv .btn { min-height: 44px; }
+  .udp .btn[aria-disabled='true'] { opacity: .55; cursor: default; }
+  .udp-status { margin: 8px 0 0; overflow-wrap: anywhere; }
+  .udp-metrics { margin: 8px 0 0; }
+  .udp-note { margin: 8px 0 0; font-size: 12px; }
+  .fields { margin: 0; display: flex; flex-direction: column; }
   .row { display: grid; grid-template-columns: minmax(110px, 170px) minmax(0, 1fr) auto; gap: 4px 12px; align-items: center; padding: 6px 6px 6px 12px; }
   .row + .row { border-top: 1px solid var(--line); }
   dt { color: var(--muted); font-size: 12px; }

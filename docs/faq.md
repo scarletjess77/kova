@@ -35,6 +35,9 @@ Kova runs but neither the system proxy nor TUN is on, so apps are not sent throu
 ### Why does a server show no latency?
 It has not been tested yet (press **Test latency** in Proxies or on the Dashboard), the test is running, or it did not answer (shown with a "No answer" hint). Tests go through each server to the **Latency test address** in **Settings → Servers**; if that address is blocked, change it.
 
+### How do I test UDP through one server?
+Requires Kova 0.7.0 or later. In **Proxies**, open the eye (**Show configuration**) for the server you want and press **Test UDP**. Kova sends STUN requests through that server alone, even if a different server is in use. A reply confirms UDP reached the test endpoint and came back. A game or call can use a different destination, and **No UDP reply** can also mean the endpoint or network path was unavailable. See [test conditions and results](reference.md#test-udp).
+
 ### Why does "Fastest server" not switch at once?
 It switches only when another server is faster by more than a tolerance, 50 ms by default, to avoid constant moving. Change it with **Switch to a faster server** in **Settings → Network** (the options read **if faster by 10 ms** up to **if faster by 200 ms**, or **Never**; new in 0.3.0). Press **Test latency** to refresh the numbers it uses. A group of this type chooses by itself, so you cannot pin a server in it; use a select group for that.
 
@@ -52,6 +55,12 @@ Yes, if it goes **Direct**. Turn on **Settings > Network > Keep direct connectio
 
 ### Can I connect or open Kova with a keyboard shortcut?
 Yes, on a computer. In **Settings > App > Global shortcuts**, record one for **Connect or disconnect** and one for **Show or hide the window**. None is set until you do. If another program already has a combination, choose another.
+
+### Where can I see my traffic history?
+In Kova 0.7.0 or later, open **Connections → History**. It shows the last 30 days in UTC, with daily totals and usage by program. Use **Refresh** to reload, or **Delete history** to clear the data on this device. Kova samples traffic handled by Mihomo. Bytes it cannot attribute appear under **Unknown program**. Android VPN traffic also appears there because process lookup is off. See [traffic history](reference.md#traffic-history).
+
+### Can Kova do something automatically when I switch networks on Windows?
+In Kova 0.7.0 or later, open **Settings → Network → Network rules** and choose an action for the current Wi-Fi or Ethernet network. The rule runs the next time Kova confirms a switch to that network. **Connect on launch** still controls startup. Kova uses the first network it confirms as a starting point, and a manual disconnect stays in effect while you stay on the same network. See [network rules on Windows](reference.md#network-rules-on-windows).
 
 ## Subscriptions and profiles
 
@@ -83,6 +92,9 @@ Yes. VLESS over XHTTP is run through Xray, and Kova's server details show Realit
 
 ### How do I route only one app?
 **Rules → Your rules → Route an app...** (desktop), choose the program and press **Proxy**, **Direct** or **Block**, then **Apply**. With the system proxy only programs that use it are affected; **TUN mode** covers all programs. You can also add an **App (process name)** rule, such as `steam.exe`.
+
+### What can I do in the Programs view?
+In Kova 0.7.0 or later, open **Connections → Programs** while connected with Mihomo. Choose **Proxy**, **Direct** or **Block** to stage a rule for the process name, then press **Apply**. The rule affects that program’s traffic through Kova in **Rule** mode. For imported Clash profiles, turn on **Apply to imported Clash profiles**. The close button ends that program’s currently open connections, including those hidden by filters. **Proxy** and **Block** are disabled for programs covered by Kova’s own Direct rule. See [Programs](reference.md#programs).
 
 ### How do I block or route torrents?
 **Rules → Torrent clients** (desktop; new in 0.3.0): **Through the proxy**, **Direct** or **Block**. It matches known programs by name (qBittorrent, uTorrent, Transmission, Deluge and others) and only works for traffic that goes through Kova. Many providers forbid torrents; **Through the proxy** can get your account blocked.

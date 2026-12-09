@@ -173,6 +173,8 @@ where
 pub struct Subscription {
     pub body: String,
     pub usage: Option<UserInfo>,
+    /// The provider explicitly reported readable usage counters and a positive quota.
+    pub(crate) complete_usage: bool,
     pub title: Option<String>,
     pub update_hours: Option<u32>,
     pub support_url: Option<String>,
@@ -302,8 +304,10 @@ fn assemble(h: &reqwest::header::HeaderMap, body: String) -> Subscription {
     let title = header("profile-title").or_else(|| inline("profile-title")).map(|t| decode_title(&t).chars().take(300).collect::<String>()).or_else(|| {
         header("content-disposition").and_then(|d| d.split("filename=").nth(1).map(|f| f.trim_matches(['"', ';', ' ']).to_string()))
     });
+    let userinfo = header("subscription-userinfo").or_else(|| inline("subscription-userinfo"));
     Subscription {
-        usage: header("subscription-userinfo").or_else(|| inline("subscription-userinfo")).map(|u| parse_userinfo(&u)),
+        usage: userinfo.as_deref().map(parse_userinfo),
+        complete_usage: userinfo.as_deref().is_some_and(usage_fields_present),
         title: title.filter(|t| !t.is_empty()),
         update_hours: header("profile-update-interval").or_else(|| inline("profile-update-interval")).and_then(|v| v.trim().parse().ok()),
         // A web address only: the Provider button opens it.
@@ -311,6 +315,23 @@ fn assemble(h: &reqwest::header::HeaderMap, body: String) -> Subscription {
         announce: header("announce").or_else(|| inline("announce")).map(|a| decode_title(&a).trim().chars().take(300).collect::<String>()).filter(|a| !a.is_empty()),
         body,
     }
+}
+
+fn usage_fields_present(userinfo: &str) -> bool {
+    let (mut upload, mut download, mut quota) = (None, None, None);
+    for (field, value) in userinfo.split(';').filter_map(|part| part.split_once('=')) {
+        let counter = match field.trim() {
+            "upload" => &mut upload,
+            "download" => &mut download,
+            "total" => &mut quota,
+            _ => continue,
+        };
+        let value = value.trim();
+        *counter = value.parse::<u64>().ok().or_else(|| {
+            value.parse::<f64>().ok().filter(|n| (0.0..u64::MAX as f64).contains(n)).map(|n| n as u64)
+        });
+    }
+    upload.is_some() && download.is_some() && quota.is_some_and(|cap| cap > 0)
 }
 
 /// The details a provider may put in the first comment lines of the body, by lowercase name.
@@ -374,6 +395,29 @@ async fn read_capped(mut resp: reqwest::Response, limit: usize) -> Result<String
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn history_uses_only_complete_provider_usage_with_a_valid_quota() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+
+        let mut headers = HeaderMap::new();
+        for (fields, complete) in [
+            ("upload=0; download=1; total=1.073741824e10", true),
+            ("upload=0; download=1; total=18446744073709551615", true),
+            ("upload=0; download=1", false),
+            ("download=1; total=100", false),
+            ("upload=0; download=bad; total=100", false),
+            ("upload=0; download=1; total=0", false),
+            ("upload=0; download=1; total=0.1", false),
+            ("upload=0; download=1; total=-100", false),
+            ("upload=0; download=1; total=NaN", false),
+            ("upload=0; download=1; total=inf", false),
+            ("upload=0; download=1; total=18446744073709551616", false),
+        ] {
+            headers.insert("subscription-userinfo", HeaderValue::from_static(fields));
+            assert_eq!(super::assemble(&headers, String::new()).complete_usage, complete, "{fields}");
+        }
+    }
 
     /// A one-request server: returns what the client sent, and answers with `headers`.
     async fn serve_once(headers: &'static str) -> (String, tokio::task::JoinHandle<String>) {

@@ -335,6 +335,53 @@ pub fn sidecar(bridged: &[(&Node, u16)], opts: &RuntimeOptions) -> String {
     serde_json::to_string_pretty(&doc).expect("valid json")
 }
 
+/// Configure one SOCKS association for the UDP reachability test. Unmatched traffic
+/// goes to the first (blackhole) outbound.
+pub fn udp_test_config(node: &Node, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: std::net::SocketAddr, client: std::net::SocketAddrV4, opts: &RuntimeOptions) -> Option<String> {
+    if matches!(&node.protocol, Protocol::XrayOutbound { raw, .. } if udp_uses_local_files(raw))
+        || matches!(&node.transport, Transport::Xhttp { extra: Some(extra), .. } if udp_uses_local_files(extra))
+    {
+        return None;
+    }
+    let mut outbound = runtime_outbound(node, opts)?;
+    let protocol = outbound["protocol"].as_str()?.to_ascii_lowercase();
+    // Reject raw outbounds which need a tag outside this one-server configuration.
+    if !matches!(protocol.as_str(), "vless" | "vmess" | "trojan" | "shadowsocks" | "wireguard" | "socks" | "hysteria" | "masque")
+        || outbound["streamSettings"]["sockopt"].get("dialerProxy").is_some()
+    {
+        return None;
+    }
+    const SELECTED: &str = "udp-test-server";
+    outbound["tag"] = SELECTED.into();
+    Some(json!({
+        "log": { "loglevel": "warning" },
+        "inbounds": [{
+            "tag": "udp-test", "listen": proxy.ip().to_string(), "port": proxy.port(), "protocol": "socks",
+            "settings": { "udp": true, "ip": proxy.ip().to_string(), "auth": "password",
+                "accounts": [{ "user": user, "pass": password }] }
+        }],
+        "outbounds": [{ "tag": "reject", "protocol": "blackhole" }, outbound],
+        "routing": { "domainStrategy": "AsIs", "rules": [{
+            "inboundTag": ["udp-test"], "network": "udp", "ip": [target.ip().to_string()],
+            "port": target.port().to_string(), "sourceIP": [client.ip().to_string()],
+            "sourcePort": client.port().to_string(), "outboundTag": SELECTED
+        }] }
+    }).to_string())
+}
+
+/// Inline certificate and key arrays are handled by the normal trust policy. A test
+/// never reads certificates, keys or other auxiliary files from provider-supplied paths.
+fn udp_uses_local_files(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let key = crate::fold_key(key);
+            key.ends_with("file") || matches!(key.as_str(), "masterkeylog" | "xdrivesettings") || udp_uses_local_files(value)
+        }),
+        Value::Array(values) => values.iter().any(udp_uses_local_files),
+        _ => false,
+    }
+}
+
 /// What every server's outbound tag starts with when Xray is the front core. Xray picks
 /// the servers for Auto (`observatory`, `balancers`) by tag prefix: with the servers'
 /// own names a server called "d" would also take in "direct" and Auto could choose it.
@@ -376,6 +423,38 @@ pub fn node_server_targets(nodes: &[Node], profile: &str) -> crate::rule_target:
     let mut targets = crate::rule_target::node_server_targets(profile, nodes.iter().filter(|n| outbound(n).is_some()));
     targets.retain(|_, name| supported.contains(name.as_str()));
     targets
+}
+
+fn routing_cidr(value: &str) -> std::borrow::Cow<'_, str> {
+    use std::{borrow::Cow, net::{IpAddr, Ipv6Addr}};
+    if let Some(cidr) = mapped_ipv4_cidr(value) {
+        return Cow::Owned(cidr);
+    }
+    if let Some((IpAddr::V6(ip), len @ 0..=95)) = ip_prefix(value)
+        && let Some(v4) = ip.to_ipv4_mapped()
+    {
+        // Xray reads mapped literals as IPv4 before checking the prefix length.
+        let cidr = match len {
+            // These saved lengths already worked as IPv4 in Xray.
+            0..=32 => format!("{v4}/{len}"),
+            // Preserve the wider IPv6 range as written in older settings.
+            _ => {
+                let mask = u128::MAX << (128 - len);
+                let network = Ipv6Addr::from(u128::from(ip) & mask);
+                format!("{network}/{len}")
+            }
+        };
+        return Cow::Owned(cidr);
+    }
+    Cow::Borrowed(value)
+}
+
+fn routing_domains(rule: &Rule, prefix: &str) -> Vec<String> {
+    let mut domains = vec![format!("{prefix}{}", rule.value)];
+    if let Some(alternative) = rule.idna_alternative() {
+        domains.push(format!("{prefix}{alternative}"));
+    }
+    domains
 }
 
 /// Full Xray config when Xray is the front core.
@@ -420,12 +499,12 @@ pub fn full(nodes: &[Node], selection: &Selection, opts: &RuntimeOptions) -> Str
     };
     for r in all {
         let mut x = match r.kind {
-            RuleKind::Domain => json!({ "domain": [format!("full:{}", r.value)] }),
-            RuleKind::DomainSuffix => json!({ "domain": [format!("domain:{}", r.value)] }),
+            RuleKind::Domain => json!({ "domain": routing_domains(&r, "full:") }),
+            RuleKind::DomainSuffix => json!({ "domain": routing_domains(&r, "domain:") }),
             RuleKind::DomainKeyword => json!({ "domain": [format!("keyword:{}", r.value)] }),
             RuleKind::Geosite => json!({ "domain": [format!("geosite:{}", r.value)] }),
             RuleKind::Geoip => json!({ "ip": [format!("geoip:{}", r.value.to_lowercase())] }),
-            RuleKind::IpCidr => json!({ "ip": [r.value] }),
+            RuleKind::IpCidr => json!({ "ip": [routing_cidr(&r.value)] }),
             RuleKind::ProcessName => json!({ "process": [r.value] }),
             RuleKind::Match => json!({ "network": "tcp,udp" }),
         };
@@ -504,7 +583,7 @@ mod tests {
     }
 
     #[test]
-    fn both_xray_launch_modes_require_a_local_profile_to_keep_inline_tls_certificates() {
+    fn all_xray_launch_modes_require_a_local_profile_to_keep_inline_tls_certificates() {
         let tls = json!({"disableSystemRoot": true, "serverName": "download.example", "certificates": [
             {"usage": "verify", "certificate": ["local root"]},
             {"usage": "encipherment", "certificate": ["client cert"], "key": ["client key"]}
@@ -537,6 +616,72 @@ mod tests {
                     }
                 }
             }
+        }
+        let proxy = "127.0.0.1:12345".parse().unwrap();
+        let target = "127.0.0.1:3478".parse().unwrap();
+        let client = "127.0.0.1:12346".parse().unwrap();
+        for approved_xray_authorities in [false, true] {
+            let opts = RuntimeOptions { approved_xray_authorities, ..Default::default() };
+            for node in &nodes {
+                let config = udp_test_config(node, proxy, "kova", "fixture", target, client, &opts).unwrap();
+                let doc: Value = serde_json::from_str(&config).unwrap();
+                let effective = &doc["outbounds"][1]["streamSettings"]["xhttpSettings"]["extra"]["downloadSettings"]["TlsSettings"];
+                assert_eq!(effective.get("certificates").is_some(), approved_xray_authorities);
+                assert_eq!(effective["serverName"], tls["serverName"]);
+            }
+        }
+
+        let [mut node, _] = nodes;
+        let Transport::Xhttp { extra: Some(extra), .. } = &mut node.transport else { unreachable!() };
+        extra["downloadSettings"]["TlsSettings"]["certificates"][0]["CertificateFile"] = "unused.pem".into();
+        assert!(udp_test_config(&node, proxy, "kova", "fixture", target, client, &RuntimeOptions::default()).is_none());
+    }
+
+    #[test]
+    fn xray_routes_literal_and_idna_domains_in_one_rule() {
+        use RuleKind::*;
+        let cases: [(RuleKind, &str, &[&str]); 6] = [
+            (Domain, "Пример.РФ", &["full:Пример.РФ", "full:xn--e1afmkfd.xn--p1ai"]),
+            (DomainSuffix, "РФ.", &["domain:РФ.", "domain:xn--p1ai."]),
+            (DomainSuffix, " РФ ", &["domain: РФ ", "domain: xn--p1ai "]),
+            (DomainSuffix, ".Example.COM", &["domain:.Example.COM"]),
+            (DomainKeyword, "пример", &["keyword:пример"]),
+            (Domain, "one，two.example", &["full:one，two.example"]),
+        ];
+        let opts = RuntimeOptions {
+            custom_rules: cases.iter().map(|&(kind, value, _)| Rule::new(kind, value, "REJECT")).collect(),
+            ..Default::default()
+        };
+        let doc: Value = serde_json::from_str(&full(&[], &Selection::Auto, &opts)).unwrap();
+        for (rule, &(_, _, domain)) in doc["routing"]["rules"].as_array().unwrap().iter().zip(&cases) {
+            assert_eq!(rule["domain"], json!(domain));
+            assert_eq!(rule["outboundTag"], "block");
+        }
+    }
+
+    #[test]
+    fn xray_routes_mapped_cidrs_with_the_right_family_and_prefix() {
+        let cases = [
+            ("10.1.2.3/8", "10.1.2.3/8"),
+            ("2001:0DB8::1/32", "2001:0DB8::1/32"),
+            ("::1.2.3.4/128", "::1.2.3.4/128"),
+            ("::ffff:10.0.0.0/104", "10.0.0.0/8"),
+            ("::FFFF:C000:0207/128", "192.0.2.7/32"),
+            ("::ffff:0.0.0.0/96", "0.0.0.0/0"),
+            ("::ffff:192.0.2.7/+120", "192.0.2.7/24"),
+            ("::ffff:10.0.0.0/95", "::fffe:0:0/95"),
+            ("::ffff:10.0.0.0/33", "::/33"),
+            ("::ffff:10.0.0.0/32", "10.0.0.0/32"),
+            ("::ffff:10.0.0.0/0", "10.0.0.0/0"),
+        ];
+        let opts = RuntimeOptions {
+            custom_rules: cases.iter().map(|&(input, _)| Rule::new(RuleKind::IpCidr, input, "REJECT")).collect(),
+            ..Default::default()
+        };
+        let doc: Value = serde_json::from_str(&full(&[], &Selection::Auto, &opts)).unwrap();
+        for (rule, &(input, cidr)) in doc["routing"]["rules"].as_array().unwrap().iter().zip(&cases) {
+            assert_eq!(rule["ip"], json!([cidr]), "{input}");
+            assert_eq!(rule["outboundTag"], "block", "{input}");
         }
     }
 

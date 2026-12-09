@@ -695,6 +695,90 @@ pub(crate) fn without_certificate_authorities(raw: &str) -> Result<Option<(usize
     Ok(Some((count, body)))
 }
 
+/// Configure the UDP test from a node using Kova's normal Mihomo representation.
+pub fn udp_test_config(node: &Node, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: SocketAddr, client: std::net::SocketAddrV4) -> Option<String> {
+    use crate::model::Protocol;
+    if matches!(node.protocol, Protocol::Other { .. } | Protocol::Shadowsocks { plugin: Some(_), .. }) {
+        return None;
+    }
+    udp_proxy_config(serde_yaml_ng::to_value(to_clash(node)).ok()?, proxy, user, password, target, client)
+}
+
+/// Use the exact inline proxy entry. Some fields understood by Mihomo are lost when
+/// imported into Kova's common node representation.
+pub fn udp_test_clash(raw: &str, name: &str, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: SocketAddr, client: std::net::SocketAddrV4) -> Option<String> {
+    let doc = read_yaml(raw).ok()?;
+    let doc = doc.as_mapping()?;
+    // Config-wide settings which can change how the server's own address is resolved or
+    // trusted cannot be run with just its entry.
+    if doc.iter().any(|(key, value)| {
+        key.as_str().is_some_and(|key| match crate::fold_key(key).as_str() {
+            "hosts" => value.as_mapping().is_some_and(|hosts| !hosts.is_empty()),
+            "tls" => value.as_mapping().is_some_and(|tls| tls.keys().any(|k| {
+                k.as_str().is_some_and(|k| TRUST_KEYS.iter().any(|t| t.eq_ignore_ascii_case(k)))
+            })),
+            "dns" => value.as_mapping().is_some_and(|dns| dns.keys().any(|k| {
+                k.as_str().is_some_and(|k| matches!(crate::fold_key(k).as_str(), "proxy-server-nameserver" | "proxy-server-nameserver-policy" | "nameserver-policy"))
+            })),
+            _ => false,
+        })
+    }) {
+        return None;
+    }
+    let mut entries = doc.get("proxies")?.as_sequence()?.iter().filter(|entry| entry.get("name").and_then(Yaml::as_str) == Some(name));
+    let entry = entries.next()?.clone();
+    if entries.next().is_some() {
+        return None;
+    }
+    let mut isolated = Mapping::new();
+    isolated.insert("proxies".into(), Yaml::Sequence(vec![entry]));
+    reality_mlkem(&mut isolated);
+    let entry = isolated.remove("proxies")?.as_sequence_mut()?.pop()?;
+    // Only copy entries whose supplied options Kova recognizes as inline settings.
+    // Unknown options, including file-backed credentials and custom plugin options,
+    // belong to the full profile and never go to the test process.
+    let mut supplied: Value = serde_yaml_ng::from_value(entry.clone()).ok()?;
+    let fields = supplied.as_object_mut()?;
+    if let Some(alter_id) = fields.remove("alterid") {
+        fields.insert("alterId".into(), alter_id);
+    }
+    let node = crate::clash::from_clash(&supplied).ok()?;
+    use crate::model::Protocol;
+    if matches!(node.protocol, Protocol::Other { .. } | Protocol::Shadowsocks { plugin: Some(_), .. }) {
+        return None;
+    }
+    let modeled = to_clash(&node);
+    if !supplied.as_object()?.iter().all(|(key, value)| modeled.get(key) == Some(value)) {
+        return None;
+    }
+    udp_proxy_config(entry, proxy, user, password, target, client)
+}
+
+/// Allow only real outbound proxy types, including for raw Clash entries. Preserve
+/// their options, except the name, and refuse ones that need another outbound.
+fn udp_proxy_config(mut entry: Yaml, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: SocketAddr, client: std::net::SocketAddrV4) -> Option<String> {
+    let outbound = entry.as_mapping_mut()?;
+    let kind = outbound.get("type")?.as_str()?.to_ascii_lowercase();
+    if !matches!(kind.as_str(), "ss" | "vmess" | "vless" | "trojan" | "hysteria2" | "tuic" | "anytls" | "wireguard" | "socks5")
+        || ["dialer-proxy", "interface-name", "routing-mark"].into_iter().any(|key| outbound.contains_key(key))
+        || outbound.get("server")?.as_str()?.is_empty()
+    {
+        return None;
+    }
+    const SELECTED: &str = "udp-test-server";
+    outbound.insert("name".into(), SELECTED.into());
+    let cidr = if target.is_ipv4() { format!("IP-CIDR,{}/32", target.ip()) } else { format!("IP-CIDR6,{}/128", target.ip()) };
+    let mut doc = serde_yaml_ng::to_value(json!({
+        "socks-port": proxy.port(), "bind-address": proxy.ip().to_string(), "allow-lan": false,
+        "authentication": [format!("{user}:{password}")], "skip-auth-prefixes": [],
+        "mode": "rule", "log-level": "info", "ipv6": true, "geo-auto-update": false,
+        "rules": [format!("AND,((NETWORK,UDP),(SRC-IP-CIDR,{}/32),(SRC-PORT,{}),({cidr},no-resolve),(DST-PORT,{})),{SELECTED}",
+            client.ip(), client.port(), target.port()), "MATCH,REJECT"]
+    })).ok()?;
+    doc.as_mapping_mut()?.insert("proxies".into(), Yaml::Sequence(vec![entry]));
+    crate::yaml::to_string(&doc).ok()
+}
+
 /// Take an imported Clash config and apply app-controlled settings on top.
 pub fn merge_clash(raw: &str, opts: &RuntimeOptions) -> Result<String, GenError> {
     let Yaml::Mapping(mut doc) = read_yaml(raw)? else { return Err(GenError::Yaml("the profile is not a mapping".into())) };
@@ -2203,6 +2287,44 @@ rules:\n  - DOMAIN-SUFFIX,corp.example,Work\n  - RULE-SET,mine,Sel\n  - GEOSITE,
         doc["rules"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect()
     }
 
+    #[test]
+    fn mihomo_writes_idna_rules_at_their_hit_count_positions() {
+        use RuleKind::*;
+        let mut o = opts();
+        o.apply_rules_to_clash_profiles = true;
+        o.bypass_processes = vec!["xray.exe".into()];
+        o.custom_rules = vec![
+            Rule::new(Domain, "Пример.РФ", "REJECT"),
+            Rule::new(DomainSuffix, "рф", "DIRECT"),
+            Rule::new(DomainKeyword, "пример", "REJECT"),
+        ];
+        let raw = "proxies: []\nrules:\n  - DOMAIN-SUFFIX,рф,REJECT\n  - MATCH,DIRECT\n";
+        let imported = Imported::read(raw);
+        let nodes = vec![parse_link("trojan://pw@b.example:443#TR").unwrap()];
+        let p = plan(&nodes, CorePreference::Auto);
+        let config: Value = serde_yaml_ng::from_str(&from_nodes(&nodes, &p, &Bridges::new(), &o)).unwrap();
+        let generated: Vec<_> = config["rules"].as_array().unwrap().iter().map(|r| r.as_str().unwrap().to_string()).collect();
+        let merged = merged_rules(raw, &o);
+
+        let expected = [
+            "OR,((DOMAIN,Пример.РФ),(DOMAIN,xn--e1afmkfd.xn--p1ai)),REJECT",
+            "OR,((DOMAIN-SUFFIX,рф),(DOMAIN-SUFFIX,xn--p1ai)),DIRECT",
+            "DOMAIN-KEYWORD,пример,REJECT",
+        ];
+        for (profile, rules) in [(None, &generated), (Some(&imported), &merged)] {
+            let places = custom_rule_places(&o, profile);
+            assert_eq!(places, [Some(1), Some(2), Some(3)]);
+            for (at, expected) in places.into_iter().zip(expected) {
+                assert_eq!(rules[at.unwrap()], expected);
+            }
+        }
+        assert!(merged.iter().any(|r| r == "DOMAIN-SUFFIX,рф,REJECT"));
+        let scope = smart_scope(&o, false);
+        assert!(scope.user_rules.contains("OR(((Domain,пример.рф) || (Domain,xn--e1afmkfd.xn--p1ai)))"));
+        assert!(scope.user_rules.contains("OR(((DomainSuffix,рф) || (DomainSuffix,xn--p1ai)))"));
+        assert!(scope.user_rules.contains("DomainKeyword(пример)"));
+    }
+
     /// The profile's own rules keep deciding what they match; the preset only turns the
     /// profile's final catch-all into DIRECT.
     #[test]
@@ -2638,20 +2760,20 @@ rules:
         }
         assert!(!s.user_rules.contains("GeoSite(category-games)"));
 
-        // Rules written otherwise than Mihomo logs them, beside what Mihomo v1.19.34 logs.
+        // The payload Mihomo logs for each rule Kova writes.
         use RuleKind::*;
         let written = [
             (Domain, "Upper.Example.ORG", "Domain(upper.example.org)"),
-            (Domain, "\u{130}stanbul.example", "Domain(istanbul.example)"),
+            (Domain, "\u{130}stanbul.example", "OR(((Domain,istanbul.example) || (Domain,xn--istanbul-o0e.example)))"),
             (Domain, "XN--E1AYBC.XN--P1AI", "Domain(xn--e1aybc.xn--p1ai)"),
-            (DomainSuffix, " РФ ", "DomainSuffix(рф)"),
+            (DomainSuffix, " РФ ", "OR(((DomainSuffix,рф) || (DomainSuffix,xn--p1ai)))"),
             (DomainKeyword, "ΟΔΟΣ", "DomainKeyword(οδοσ)"),
             (Geosite, " Category-RU@ads ", "GeoSite(Category-RU@ads)"),
             (Geoip, "PRIVATE", "GeoIP(private)"),
             (Geoip, "!CN", "GeoIP(!cn)"),
             (IpCidr, "10.1.2.3/8", "IPCIDR(10.1.2.3/8)"),
             (IpCidr, "2001:0DB8:0:0::1/32", "IPCIDR(2001:db8::1/32)"),
-            (IpCidr, "::FFFF:102:304/120", "IPCIDR(::ffff:1.2.3.4/120)"),
+            (IpCidr, "::FFFF:102:304/120", "IPCIDR(1.2.3.4/24)"),
             (IpCidr, "::1.2.3.4/128", "IPCIDR(::102:304/128)"),
             (IpCidr, "2001:db8:0:0:1:0:0:1/64", "IPCIDR(2001:db8::1:0:0:1/64)"),
             (ProcessName, " My App.EXE ", "ProcessName(My App.EXE)"),

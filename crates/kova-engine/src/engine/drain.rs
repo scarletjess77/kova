@@ -472,7 +472,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let front = Front::Local(program(&dir, seconds));
         let live = Some(Box::new(live(e, &dir)));
-        *e.run.lock().await = Some(Running { id: next_run_id(), front, front_kind, sidecar: None, shoes: None, tasks: Vec::new(), api, nodes: Vec::new(), clash: None, live, known: Default::default(), metrics_port: 0, main_group: "PROXY".into(), tun_active: false, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false });
+        *e.run.lock().await = Some(Running { id: next_run_id(), front, front_kind, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api, nodes: Vec::new(), clash: None, live, known: Default::default(), metrics_port: 0, main_group: "PROXY".into(), tun_active: false, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false });
         e.set_status(|s| {
             s.running = true;
             s.core = Some(front_kind);

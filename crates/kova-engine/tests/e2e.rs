@@ -2703,7 +2703,7 @@ async fn the_route_look_up_answers_as_mihomo_routes() {
         rule(RuleKind::Domain, "exact.kova-lookup.test", "REJECT"),
         rule(RuleKind::DomainSuffix, "suffix.kova-lookup.test", PROXY),
         rule(RuleKind::DomainKeyword, "kovakeyword", "REJECT"),
-        rule(RuleKind::DomainSuffix, "xn--e1afmkfd.test", "REJECT"),
+        rule(RuleKind::DomainSuffix, "пример.test", "REJECT"),
         rule(RuleKind::IpCidr, "127.0.0.2/32", "REJECT"),
         rule(RuleKind::IpCidr, "127.0.0.3/32", PROXY),
         rule(RuleKind::IpCidr, "::1/128", "DIRECT"),
@@ -2742,7 +2742,7 @@ async fn the_route_look_up_answers_as_mihomo_routes() {
             case(format!("  EXACT.Kova-Lookup.TEST.:{echo} "), at("exact.kova-lookup.test"), "Domain(exact.kova-lookup.test)", User, Way::Reject),
             case(at("a.suffix.kova-lookup.test"), at("a.suffix.kova-lookup.test"), "DomainSuffix(suffix.kova-lookup.test)", User, Way::Proxy),
             case(at("my-kovakeyword.test"), at("my-kovakeyword.test"), "DomainKeyword(kovakeyword)", User, Way::Reject),
-            case(at("www.пример.test"), at("www.xn--e1afmkfd.test"), "DomainSuffix(xn--e1afmkfd.test)", User, Way::Reject),
+            case(at("www.пример.test"), at("www.xn--e1afmkfd.test"), "OR(((DomainSuffix,пример.test) || (DomainSuffix,xn--e1afmkfd.test)))", User, Way::Reject),
             case("127.0.0.2", "127.0.0.2:443", "IPCIDR(127.0.0.2/32)", User, Way::Reject),
             case(at("127.0.0.3"), at("127.0.0.3"), "IPCIDR(127.0.0.3/32)", User, Way::Proxy),
             case(closed("[::1]"), closed("[::1]"), "IPCIDR(::1/128)", User, Way::Direct).unreachable(),
@@ -2936,7 +2936,7 @@ async fn rule_hits_count_and_a_rule_switched_off_is_not_followed() {
     // `localhost` goes through the server (which is this computer), 127.0.0.1 is blocked,
     // and the last never takes anything. Without the second, 127.0.0.1 would go direct by
     // Kova's rule for the local network.
-    s.core.custom_rules = vec![rule(RuleKind::Domain, "localhost", PROXY), rule(RuleKind::IpCidr, "127.0.0.1/32", "REJECT"), rule(RuleKind::DomainSuffix, "kova-never.test", "DIRECT")];
+    s.core.custom_rules = vec![rule(RuleKind::Domain, "localhost", PROXY), rule(RuleKind::IpCidr, "::ffff:127.0.0.1/128", "REJECT"), rule(RuleKind::DomainSuffix, "kova-never.test", "DIRECT")];
     engine.update_settings(s.clone()).await.unwrap();
     assert_eq!(engine.rule_hits().await.unwrap(), RuleHits::NotConnected);
     engine.add_profile(&format!("socks://127.0.0.1:{socks}#Local\n"), Some("Hits".into())).await.unwrap();
@@ -2998,6 +2998,38 @@ async fn rule_hits_count_and_a_rule_switched_off_is_not_followed() {
     assert!(applied_live(&mut events), "the switch was not loaded live: {:?}", engine.status());
     assert!(!alive(&mut tunnel(port, "127.0.0.1", echo).await).await);
     hits_become(&engine, &[Some(0), Some(1), Some(0)]).await;
+
+    // Each spelling of an IDNA rule takes the same position, target and hit count.
+    // Send raw SOCKS domain bytes so a client library cannot convert the test inputs.
+    s.core.custom_rules.extend([
+        rule(RuleKind::Domain, "пример.рф", "REJECT"),
+        rule(RuleKind::DomainSuffix, "пример.test", "REJECT"),
+        rule(RuleKind::DomainSuffix, "test", "DIRECT"),
+    ]);
+    engine.update_settings(s.clone()).await.unwrap();
+    assert!(applied_live(&mut events));
+    for host in ["пример.рф", "xn--e1afmkfd.xn--p1ai", "sub.пример.test", "sub.xn--e1afmkfd.test"] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            socket.write_all(&[5, 1, 0]).await.unwrap();
+            let mut greeting = [0; 2];
+            socket.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 0]);
+
+            let mut request = vec![5, 1, 0, 3, u8::try_from(host.len()).unwrap()];
+            request.extend_from_slice(host.as_bytes());
+            request.extend_from_slice(&echo.to_be_bytes());
+            socket.write_all(&request).await.unwrap();
+            let mut reply = [0; 2];
+            let _ = socket.read_exact(&mut reply).await;
+        }).await.unwrap_or_else(|_| panic!("SOCKS request for {host} stalled"));
+    }
+    hits_become(&engine, &[Some(0), Some(0), Some(0), Some(2), Some(2), Some(0)]).await;
+    let host = format!("sub.пример.test:{echo}");
+    let answer = engine.route_of(&host).await.unwrap();
+    let expected_key = s.core.custom_rules[4].log_key();
+    assert!(matches!(&answer, RouteAnswer::Address { rule: Some(t), way: Way::Reject, .. }
+        if t.owner == Some(Owner::User) && t.rule == expected_key), "{answer:?}");
 
     // No rules are used in Global mode, and nothing is counted.
     s.core.mode = Mode::Global;

@@ -23,9 +23,10 @@ mod tls_probe;
 #[cfg(target_os = "linux")]
 pub mod tun_linux;
 pub mod tun_rights;
+pub mod udp_probe;
 
 pub use engine::lookup::{CountedRule, Naming, RouteAnswer, RuleHits, Taken, Way};
-pub use engine::{Engine, Event, NodeView, Status};
+pub use engine::{Engine, Event, NodeView, Status, TrafficExhaustionEstimate, TrafficHistoryDay, TrafficHistoryProgram, TrafficHistoryReport};
 pub use node_details::NodeDetails;
 
 #[derive(Debug, thiserror::Error)]

@@ -135,6 +135,14 @@ Lists the groups and servers of the active profile.
 - **Show configuration** opens a read-only view of the server: protocol, server, port, transport, TLS or Reality settings, flow, and so on, plus a **Raw configuration** section and **Copy share link** when a link exists. Secrets (passwords, UUIDs, keys) are hidden until you press the eye on that row. Anyone who sees them can use the server.
 - A server with no latency shows no number. See the FAQ.
 
+### Test UDP
+
+Requires Kova 0.7.0 or later. In **Proxies**, open **Show configuration** (the eye) for an individual server and press **Test UDP**.
+
+- Kova runs a temporary test through the server shown in the dialog. It leaves your current connection and server selection alone. The test never switches servers or uses a direct route.
+- The test sends up to 10 STUN requests to `stun.cloudflare.com:3478`. At least one valid reply means **UDP test passed**. The result shows **Replies**, **Median latency** for the replies and **Packet loss**. A request counts as lost after 2 seconds. **No UDP reply** can also mean the test endpoint or the path to it was unavailable. A pass measures only this endpoint at the time of the test. Games, calls and other UDP services may take different paths.
+- You can test on desktop and Android, including while disconnected. On desktop, the test is unavailable while TUN is starting or active, or while **Keep direct connections alive after disconnecting** is holding connections open. The test is unavailable while **Kill switch** protects a connection or while **Anti-DPI** is enabled. It needs a compatible installed Mihomo or Xray core and a server configuration that can run on its own. A server that cannot be tested, such as a provider-only Clash entry, shows **UDP test unsupported**.
+
 ## Profiles
 
 A profile is one source of servers: a subscription address or a local config.
@@ -183,18 +191,33 @@ Puts the servers of several profiles in one list with Kova's own groups and rule
 
 ## Connections
 
-Needs a running connection and Mihomo. With an Xray-only profile the page says live connections are not available.
+**Live**, **Programs** and **History** are available on desktop and Android. **Live** and **Programs** need a running Mihomo connection. **History** also opens while disconnected or while another core is running.
 
 - **Filter by host, app or rule** searches the table.
 - **Show**: **All**, **Proxied**, **Direct**.
 - **Pause** and **Resume** stop the refresh (every second).
 - **Close all** closes every open connection.
 - Columns: **Host**, **App**, **Rule**, **Route**, download, upload, **Total**, **Time**. The list is sorted by current speed.
-- Per row: a button to **Always send {host} direct** or **through the proxy**, which adds a rule at the top of your rules and closes the connection; and an x to close that connection.
+- In **Live**, **Always send {host} direct** or **through the proxy** adds a destination rule at the top of your rules. It applies to matching traffic that reaches Kova in **Rule** mode. For an imported Clash profile, turn on **Apply to imported Clash profiles**. If rule edits are already pending, it waits for **Apply**. Otherwise Kova applies the rule and closes that connection. The x closes just that connection.
+
+### Programs
+
+Requires Kova 0.7.0 or later. **Programs** groups the filtered live connections by process name and shows each program’s open connection count, download and upload speeds, and total bytes across the connections shown.
+
+- **Proxy**, **Direct** and **Block** stage a process-name rule at the top of **Your rules**, replacing existing process-name rules for that name. Press **Apply** to use it or **Discard** to drop the edit. The rule covers matching traffic that reaches Kova in **Rule** mode. With an imported Clash profile, turn on **Apply to imported Clash profiles**. Use **Live** to create a rule by destination.
+- The close button ends all open connections Mihomo reports for that program, even ones hidden by filters. It makes no routing rule. For programs covered by Kova’s own Direct rule, **Proxy** and **Block** are disabled because that rule takes priority. **Unknown program** rows have no program actions. Android VPN uses no process lookup, so its traffic appears under **Unknown program**.
+
+### Traffic history
+
+Requires Kova 0.7.0 or later. In **Connections → History**, Kova shows download and upload totals for the last 30 days, grouped by UTC date and stored on this device.
+
+- In **Daily usage**, choose a program to see its use by date. In **Programs**, choose a day to see its use by program. **Refresh** reloads the recorded totals. **Delete history** clears the local history after confirmation. Recording continues while Mihomo is running.
+- The totals cover direct and proxied traffic handled by Mihomo. Polling can miss bytes from short connections or leave them unattributed. Unattributed bytes appear under **Unknown program**. Android VPN traffic also appears there because process lookup is off.
+- When the active subscription reports a data limit and enough recent usage, Kova can estimate when the allowance will run out. The estimate uses the provider’s figures and is shown as a UTC date.
 
 ## Rules
 
-The first matching rule decides where traffic goes. The order is: your rules, torrent clients, presets, the local network (direct), then everything else uses the **Proxy** group (or **DIRECT** with the **Only blocked sites through the proxy** preset). **Global** and **Direct** modes skip rules.
+The first matching rule decides where traffic goes. The order is: your rules, torrent clients, presets, the local network (direct), then everything else uses the **Proxy** group (or **DIRECT** with the **Only blocked sites through the proxy** preset). With Mihomo, Kova checks any built-in Direct rules for protected programs before your rules. **Global** and **Direct** modes skip rules.
 
 **Apply bar.** Edits on this page and in **Route an app** wait. A bar appears with **Apply** and **Discard**. **Apply** applies everything at once. With Mihomo in front on a computer, the new rules are loaded into the running core without a restart, and new connections follow them. Open connections that the new rules would route otherwise are closed, direct ones too: those the final catch-all rule decided (whenever any rule changes), those whose rule was removed or now sends them elsewhere, and those that a rule now placed before theirs takes. Where Kova cannot tell whether such a rule covers a connection (a routing data list such as the ad block, a rule set), it closes the connection, unless that rule sends traffic the same way the connection already goes. The other open connections stay, for example a game that has its own app rule (connections through a proxy provider's servers are closed). On Android, with the Xray core, when smart routing turns on or off, or when the rules cannot be loaded this way, a running connection restarts once.
 
@@ -292,6 +315,14 @@ Changes apply right away. A running connection restarts when needed. Each card c
 - **Kill switch** (beta, desktop only, default off): if the connection drops on its own, apps that use the system proxy go offline instead of around Kova, and Kova reconnects. **Disconnect** lifts it. In TUN-only mode Kova just reconnects. It does not hold programs that ignore the system proxy.
 - **Keep direct connections alive after disconnecting** (desktop only, default off): when you disconnect, connections that go direct stay open until they end or the **Time limit** passes (**1 minute**, **10 minutes** (default) or **60 minutes**). Everything that goes through a server, or is blocked, closes at once, the core is left with no servers or groups, and the system proxy is released as usual. New connections go direct and don't extend the wait; with TUN on, the tunnel stays until the wait ends. Quitting Kova, the computer sleeping, changing any core setting other than the mode (TUN or LAN sharing, for one) or removing a profile ends the wait at once, and connecting stops it first. Works only with Mihomo as the core in front.
 - **Anti-DPI** (beta, default off): sends the start of each connection in small pieces so simpler blocking equipment can't recognise it. Needs the Xray core. Helps when servers stop connecting; does not help against whitelists. Reconnect. Every server connection is dialled through a local Xray while it is on.
+
+### Network rules on Windows
+
+Requires Kova 0.7.0 or later. At the bottom of **Settings → Network**, **Network rules** shows the current physical Wi-Fi or Ethernet network as identified by its Windows network profile. The rules are stored on this device and work with TUN enabled.
+
+- Choose **Connect**, **Disconnect**, **Rule mode**, **Global mode** or **Direct mode** for the current network. You can edit or remove saved rules. When a mode rule runs, Kova saves that routing mode and applies it to a running connection if there is one.
+- After launch, the first network Kova can confirm sets its starting point. **Connect on launch** still controls startup. Saving a rule for the current network does not run it immediately. Kova waits for a switch to a different network confirmed on two consecutive checks, about 2 seconds apart. Kova checks the network again before acting and can retry if it is temporarily unable to detect it. The action runs only if Kova confirms the same network and it has a rule.
+- A rule runs once per confirmed switch. A manual disconnect stays in effect on the same network. Kova skips outdated actions if you disconnect or start a new connection while it is checking. A later confirmed switch to a saved network can trigger that network’s rule.
 
 ### Routing data
 
@@ -409,6 +440,7 @@ Besides your servers:
 | `ya.ru` | **What's wrong?** |
 | `api.ipify.org` | **Privacy check** |
 | `speed.cloudflare.com` | **Speed test** |
+| `stun.cloudflare.com:3478` | **Test UDP**, through the server whose configuration you opened |
 | The sites in **Site check** | Only when you run it |
 
 No accounts, ads or telemetry.

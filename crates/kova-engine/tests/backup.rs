@@ -53,6 +53,33 @@ async fn backup_moves_profiles_and_settings() {
     assert_eq!(to.settings().favorites.len(), 2);
 }
 
+#[tokio::test]
+async fn fresh_restore_keeps_enabled_rules_that_passed_older_validation() {
+    use kova_engine::backup::Backup;
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::new(dir.path()).unwrap();
+    let mut settings = engine.settings();
+    settings.system_proxy = false;
+    settings.core.custom_rules = vec![
+        Rule::new(RuleKind::IpCidr, "::ffff:192.0.2.0/0", "REJECT"),
+        Rule::new(RuleKind::IpCidr, "::ffff:192.0.2.0/95", "REJECT"),
+        Rule::new(RuleKind::DomainSuffix, "one，two.test", "REJECT"),
+    ];
+    let rules = settings.core.custom_rules.clone();
+
+    let error = engine.update_settings(settings.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("/96 through /128"), "{error}");
+    assert!(engine.settings().core.custom_rules.is_empty());
+
+    let backup = Backup { kova: "0.6.1".into(), created: 1, settings, profiles: vec![] };
+    assert_eq!(engine.import_backup(backup, true).await.unwrap(), (0, 0));
+    assert_eq!(engine.settings().core.custom_rules, rules);
+    assert_eq!(engine.settings().core.custom_rule_places(), [Some(0), Some(1), Some(2)]);
+    let reopened = Engine::new(dir.path()).unwrap();
+    assert_eq!(reopened.settings().core.custom_rules, rules);
+}
+
 const MIHOMO: &str = "tls: {custom-certifactes: [first.pem, second.pem], ech-key: kept}\nproxies:\n  - {name: Test, type: socks5, server: example.com, port: 1080}\nrules: ['MATCH,DIRECT']";
 
 #[tokio::test]

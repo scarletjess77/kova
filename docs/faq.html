@@ -111,12 +111,15 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <a class="l3" href="#what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">What is the difference between System proxy, TUN and the kill switch?</a>
 <a class="l3" href="#the-dashboard-says-proxy-only-what-does-it-mean">The Dashboard says &quot;Proxy only&quot;. What does it mean?</a>
 <a class="l3" href="#why-does-a-server-show-no-latency">Why does a server show no latency?</a>
+<a class="l3" href="#how-do-i-test-udp-through-one-server">How do I test UDP through one server?</a>
 <a class="l3" href="#why-does-fastest-server-not-switch-at-once">Why does &quot;Fastest server&quot; not switch at once?</a>
 <a class="l3" href="#what-happens-if-my-server-stops-working">What happens if my server stops working?</a>
 <a class="l3" href="#how-do-i-choose-a-server">How do I choose a server?</a>
 <a class="l3" href="#does-switching-server-drop-connections-that-go-direct">Does switching server drop connections that go direct?</a>
 <a class="l3" href="#can-a-game-stay-connected-when-i-disconnect">Can a game stay connected when I disconnect?</a>
 <a class="l3" href="#can-i-connect-or-open-kova-with-a-keyboard-shortcut">Can I connect or open Kova with a keyboard shortcut?</a>
+<a class="l3" href="#where-can-i-see-my-traffic-history">Where can I see my traffic history?</a>
+<a class="l3" href="#can-kova-do-something-automatically-when-i-switch-networks-on-windows">Can Kova do something automatically when I switch networks on Windows?</a>
 <a class="l2" href="#subscriptions-and-profiles">Subscriptions and profiles</a>
 <a class="l3" href="#does-kova-allow-http-subscriptions">Does Kova allow http:// subscriptions?</a>
 <a class="l3" href="#why-is-my-subscription-refused-or-empty">Why is my subscription refused or empty?</a>
@@ -128,6 +131,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <a class="l3" href="#does-kova-support-xhttp-and-reality">Does Kova support XHTTP and Reality?</a>
 <a class="l2" href="#routing-and-rules">Routing and rules</a>
 <a class="l3" href="#how-do-i-route-only-one-app">How do I route only one app?</a>
+<a class="l3" href="#what-can-i-do-in-the-programs-view">What can I do in the Programs view?</a>
 <a class="l3" href="#how-do-i-block-or-route-torrents">How do I block or route torrents?</a>
 <a class="l3" href="#why-does-my-rule-not-work">Why does my rule not work?</a>
 <a class="l3" href="#how-do-i-send-ai-services-through-another-country">How do I send AI services through another country?</a>
@@ -185,6 +189,8 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>Kova runs but neither the system proxy nor TUN is on, so apps are not sent through it. Turn on <strong>System proxy</strong> or <strong>TUN mode</strong>, or point an app at the proxy port by hand.</p>
 <h3 id="why-does-a-server-show-no-latency">Why does a server show no latency?</h3>
 <p>It has not been tested yet (press <strong>Test latency</strong> in Proxies or on the Dashboard), the test is running, or it did not answer (shown with a &quot;No answer&quot; hint). Tests go through each server to the <strong>Latency test address</strong> in <strong>Settings → Servers</strong>; if that address is blocked, change it.</p>
+<h3 id="how-do-i-test-udp-through-one-server">How do I test UDP through one server?</h3>
+<p>Requires Kova 0.7.0 or later. In <strong>Proxies</strong>, open the eye (<strong>Show configuration</strong>) for the server you want and press <strong>Test UDP</strong>. Kova sends STUN requests through that server alone, even if a different server is in use. A reply confirms UDP reached the test endpoint and came back. A game or call can use a different destination, and <strong>No UDP reply</strong> can also mean the endpoint or network path was unavailable. See <a href="reference.html?lang=en#test-udp">test conditions and results</a>.</p>
 <h3 id="why-does-fastest-server-not-switch-at-once">Why does &quot;Fastest server&quot; not switch at once?</h3>
 <p>It switches only when another server is faster by more than a tolerance, 50 ms by default, to avoid constant moving. Change it with <strong>Switch to a faster server</strong> in <strong>Settings → Network</strong> (the options read <strong>if faster by 10 ms</strong> up to <strong>if faster by 200 ms</strong>, or <strong>Never</strong>; new in 0.3.0). Press <strong>Test latency</strong> to refresh the numbers it uses. A group of this type chooses by itself, so you cannot pin a server in it; use a select group for that.</p>
 <h3 id="what-happens-if-my-server-stops-working">What happens if my server stops working?</h3>
@@ -197,6 +203,10 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>Yes, if it goes <strong>Direct</strong>. Turn on <strong>Settings &gt; Network &gt; Keep direct connections alive after disconnecting</strong> and choose a <strong>Time limit</strong>. After you disconnect, connections through a server close at once, and Kova keeps its core only for the direct ones that were open, until they end or the time runs out. <strong>Disconnect now</strong> ends them sooner. It is off by default, needs Mihomo in front and is not on Android.</p>
 <h3 id="can-i-connect-or-open-kova-with-a-keyboard-shortcut">Can I connect or open Kova with a keyboard shortcut?</h3>
 <p>Yes, on a computer. In <strong>Settings &gt; App &gt; Global shortcuts</strong>, record one for <strong>Connect or disconnect</strong> and one for <strong>Show or hide the window</strong>. None is set until you do. If another program already has a combination, choose another.</p>
+<h3 id="where-can-i-see-my-traffic-history">Where can I see my traffic history?</h3>
+<p>In Kova 0.7.0 or later, open <strong>Connections → History</strong>. It shows the last 30 days in UTC, with daily totals and usage by program. Use <strong>Refresh</strong> to reload, or <strong>Delete history</strong> to clear the data on this device. Kova samples traffic handled by Mihomo. Bytes it cannot attribute appear under <strong>Unknown program</strong>. Android VPN traffic also appears there because process lookup is off. See <a href="reference.html?lang=en#traffic-history">traffic history</a>.</p>
+<h3 id="can-kova-do-something-automatically-when-i-switch-networks-on-windows">Can Kova do something automatically when I switch networks on Windows?</h3>
+<p>In Kova 0.7.0 or later, open <strong>Settings → Network → Network rules</strong> and choose an action for the current Wi-Fi or Ethernet network. The rule runs the next time Kova confirms a switch to that network. <strong>Connect on launch</strong> still controls startup. Kova uses the first network it confirms as a starting point, and a manual disconnect stays in effect while you stay on the same network. See <a href="reference.html?lang=en#network-rules-on-windows">network rules on Windows</a>.</p>
 <h2 id="subscriptions-and-profiles">Subscriptions and profiles</h2>
 <h3 id="does-kova-allow-http-subscriptions">Does Kova allow http:// subscriptions?</h3>
 <p>Yes, both <code>http://</code> and <code>https://</code> addresses are accepted for the subscription itself. Use https where you can, because an http link travels unencrypted. Separately, if a Clash profile points one of its server or rule providers at this computer (localhost, 127.0.0.1 and similar), Kova skips that provider, unless it is on the same host as the subscription.</p>
@@ -217,6 +227,8 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <h2 id="routing-and-rules">Routing and rules</h2>
 <h3 id="how-do-i-route-only-one-app">How do I route only one app?</h3>
 <p><strong>Rules → Your rules → Route an app...</strong> (desktop), choose the program and press <strong>Proxy</strong>, <strong>Direct</strong> or <strong>Block</strong>, then <strong>Apply</strong>. With the system proxy only programs that use it are affected; <strong>TUN mode</strong> covers all programs. You can also add an <strong>App (process name)</strong> rule, such as <code>steam.exe</code>.</p>
+<h3 id="what-can-i-do-in-the-programs-view">What can I do in the Programs view?</h3>
+<p>In Kova 0.7.0 or later, open <strong>Connections → Programs</strong> while connected with Mihomo. Choose <strong>Proxy</strong>, <strong>Direct</strong> or <strong>Block</strong> to stage a rule for the process name, then press <strong>Apply</strong>. The rule affects that program’s traffic through Kova in <strong>Rule</strong> mode. For imported Clash profiles, turn on <strong>Apply to imported Clash profiles</strong>. The close button ends that program’s currently open connections, including those hidden by filters. <strong>Proxy</strong> and <strong>Block</strong> are disabled for programs covered by Kova’s own Direct rule. See <a href="reference.html?lang=en#programs">Programs</a>.</p>
 <h3 id="how-do-i-block-or-route-torrents">How do I block or route torrents?</h3>
 <p><strong>Rules → Torrent clients</strong> (desktop; new in 0.3.0): <strong>Through the proxy</strong>, <strong>Direct</strong> or <strong>Block</strong>. It matches known programs by name (qBittorrent, uTorrent, Transmission, Deluge and others) and only works for traffic that goes through Kova. Many providers forbid torrents; <strong>Through the proxy</strong> can get your account blocked.</p>
 <h3 id="why-does-my-rule-not-work">Why does my rule not work?</h3>
@@ -286,12 +298,15 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <a class="l3" href="#what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">В чём разница между системным прокси, TUN и защитой от утечек?</a>
 <a class="l3" href="#the-dashboard-says-proxy-only-what-does-it-mean">На Главной написано «Только прокси». Что это значит?</a>
 <a class="l3" href="#why-does-a-server-show-no-latency">Почему у сервера не показана задержка?</a>
+<a class="l3" href="#how-do-i-test-udp-through-one-server">Как проверить UDP через один сервер?</a>
 <a class="l3" href="#why-does-fastest-server-not-switch-at-once">Почему «Самый быстрый сервер» не переключается сразу?</a>
 <a class="l3" href="#what-happens-if-my-server-stops-working">Что будет, если мой сервер перестанет работать?</a>
 <a class="l3" href="#how-do-i-choose-a-server">Как выбрать сервер?</a>
 <a class="l3" href="#does-switching-server-drop-connections-that-go-direct">Обрываются ли при смене сервера соединения, идущие напрямую?</a>
 <a class="l3" href="#can-a-game-stay-connected-when-i-disconnect">Может ли игра остаться на связи, когда я отключаюсь?</a>
 <a class="l3" href="#can-i-connect-or-open-kova-with-a-keyboard-shortcut">Можно ли подключаться или открывать Kova сочетанием клавиш?</a>
+<a class="l3" href="#where-can-i-see-my-traffic-history">Где посмотреть историю трафика?</a>
+<a class="l3" href="#can-kova-do-something-automatically-when-i-switch-networks-on-windows">Может ли Kova действовать автоматически при смене сети в Windows?</a>
 <a class="l2" href="#subscriptions-and-profiles">Подписки и профили</a>
 <a class="l3" href="#does-kova-allow-http-subscriptions">Принимает ли Kova подписки по http://?</a>
 <a class="l3" href="#why-is-my-subscription-refused-or-empty">Почему мою подписку не принимают или она пустая?</a>
@@ -303,6 +318,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <a class="l3" href="#does-kova-support-xhttp-and-reality">Поддерживает ли Kova XHTTP и Reality?</a>
 <a class="l2" href="#routing-and-rules">Маршрутизация и правила</a>
 <a class="l3" href="#how-do-i-route-only-one-app">Как направить отдельно только одну программу?</a>
+<a class="l3" href="#what-can-i-do-in-the-programs-view">Что можно сделать в списке программ?</a>
 <a class="l3" href="#how-do-i-block-or-route-torrents">Как заблокировать или направить торренты?</a>
 <a class="l3" href="#why-does-my-rule-not-work">Почему не работает моё правило?</a>
 <a class="l3" href="#how-do-i-send-ai-services-through-another-country">Как направить ИИ-сервисы через другую страну?</a>
@@ -360,6 +376,8 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>Kova работает, но не включены ни системный прокси, ни TUN, поэтому приложения не направляются через неё. Включите <strong>Системный прокси</strong> или <strong>Режим TUN</strong> либо вручную укажите в приложении порт прокси.</p>
 <h3 id="ru-why-does-a-server-show-no-latency">Почему у сервера не показана задержка?</h3>
 <p>Он ещё не проверялся (нажмите <strong>Проверить задержку</strong> в разделе «Прокси» или на Главной), проверка ещё идёт, или сервер не ответил (показывается подсказка «Нет ответа»). Проверка идёт через каждый сервер на адрес из поля <strong>Адрес для проверки задержки</strong> в разделе <strong>Настройки → Серверы</strong>; если этот адрес заблокирован, смените его.</p>
+<h3 id="ru-how-do-i-test-udp-through-one-server">Как проверить UDP через один сервер?</h3>
+<p>Нужна Kova версии 0.7.0 или новее. В разделе <strong>Прокси</strong> нажмите значок глаза (<strong>Показать конфигурацию</strong>) у нужного сервера, затем <strong>Проверить UDP</strong>. Kova отправит запросы STUN только через этот сервер, даже если сейчас подключена через другой. Ответ подтверждает, что UDP-пакет дошёл до тестового узла и вернулся. Игра или звонок могут использовать другой адрес. Результат <strong>Нет ответа по UDP</strong> также возможен, если тестовый узел или маршрут к нему недоступен. Подробнее об <a href="reference.html?lang=ru#test-udp">условиях и результатах проверки</a>.</p>
 <h3 id="ru-why-does-fastest-server-not-switch-at-once">Почему «Самый быстрый сервер» не переключается сразу?</h3>
 <p>Он переключается, только когда другой сервер быстрее более чем на заданный допуск (по умолчанию 50 мс), чтобы не прыгать постоянно. Допуск меняется параметром <strong>Переключаться на более быстрый сервер</strong> в <strong>Настройки → Сеть</strong> (варианты от <strong>если быстрее на 10 мс</strong> до <strong>если быстрее на 200 мс</strong> или <strong>Никогда</strong>; новое в 0.3.0). Нажмите <strong>Проверить задержку</strong>, чтобы обновить значения, по которым он выбирает. Группа этого типа выбирает сервер сама, поэтому закрепить в ней сервер нельзя; для этого используйте группу с ручным выбором.</p>
 <h3 id="ru-what-happens-if-my-server-stops-working">Что будет, если мой сервер перестанет работать?</h3>
@@ -372,6 +390,10 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>Да, если она идёт <strong>напрямую</strong>. Включите <strong>Настройки &gt; Сеть &gt; Не рвать прямые соединения при отключении</strong> и выберите <strong>Ограничение по времени</strong>. После отключения соединения через сервер закрываются сразу, а Kova оставляет ядро только для открытых в тот момент прямых соединений — пока они не завершатся или не выйдет срок. <strong>Отключить сейчас</strong> завершает их раньше. По умолчанию выключено, нужно ядро Mihomo впереди, на Android этого нет.</p>
 <h3 id="ru-can-i-connect-or-open-kova-with-a-keyboard-shortcut">Можно ли подключаться или открывать Kova сочетанием клавиш?</h3>
 <p>Да, на компьютере. В <strong>Настройки &gt; Приложение &gt; Глобальные сочетания клавиш</strong> запишите одно для <strong>Подключить или отключить</strong> и одно для <strong>Показать или скрыть окно</strong>. Пока вы этого не сделаете, ни одно не назначено. Если сочетание уже занято другой программой, выберите другое.</p>
+<h3 id="ru-where-can-i-see-my-traffic-history">Где посмотреть историю трафика?</h3>
+<p>В Kova 0.7.0 и новее откройте <strong>Соединения → История</strong>. Здесь виден трафик за последние 30 дней по UTC с разбивкой по дням и программам. Нажмите <strong>Обновить</strong>, чтобы перечитать данные, или <strong>Удалить историю</strong>, чтобы очистить их на этом устройстве. Kova периодически считывает трафик, который проходит через Mihomo. Трафик, который не удалось связать с программой, попадает в строку <strong>Неизвестная программа</strong>. Туда же попадает трафик Android VPN, где определение процессов отключено. Подробнее об <a href="reference.html?lang=ru#traffic-history">истории трафика</a>.</p>
+<h3 id="ru-can-kova-do-something-automatically-when-i-switch-networks-on-windows">Может ли Kova действовать автоматически при смене сети в Windows?</h3>
+<p>В Kova 0.7.0 и новее откройте <strong>Настройки → Сеть → Правила для сетей</strong> и выберите действие для текущей сети Wi-Fi или Ethernet. Правило сработает в следующий раз, когда Kova подтвердит переход в эту сеть. За подключение при запуске по-прежнему отвечает <strong>Подключаться при запуске</strong>. Первую подтверждённую сеть Kova берёт за точку отсчёта. Если вы отключились вручную, Kova останется отключённой, пока вы в той же сети. Подробнее о <a href="reference.html?lang=ru#network-rules-on-windows">правилах для сетей в Windows</a>.</p>
 <h2 id="ru-subscriptions-and-profiles">Подписки и профили</h2>
 <h3 id="ru-does-kova-allow-http-subscriptions">Принимает ли Kova подписки по http://?</h3>
 <p>Да, для самой подписки подходят и адреса <code>http://</code>, и адреса <code>https://</code>. По возможности используйте https, потому что ссылка по http передаётся без шифрования. Отдельно: если в профиле Clash один из источников (provider) серверов или правил указывает на этот же компьютер (localhost, 127.0.0.1 и тому подобное), Kova пропускает такой источник, если только он не на том же узле, что и подписка.</p>
@@ -392,6 +414,8 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <h2 id="ru-routing-and-rules">Маршрутизация и правила</h2>
 <h3 id="ru-how-do-i-route-only-one-app">Как направить отдельно только одну программу?</h3>
 <p><strong>Правила → Ваши правила → Маршрут для программы…</strong> (на компьютере): выберите программу, нажмите <strong>Прокси</strong>, <strong>Напрямую</strong> или <strong>Блокировать</strong>, затем <strong>Применить</strong>. С системным прокси это действует только на программы, которые его используют; <strong>Режим TUN</strong> охватывает все программы. Можно также добавить правило <strong>Приложение (имя процесса)</strong>, например <code>steam.exe</code>.</p>
+<h3 id="ru-what-can-i-do-in-the-programs-view">Что можно сделать в списке программ?</h3>
+<p>В Kova 0.7.0 и новее подключитесь с Mihomo и откройте <strong>Соединения → Программы</strong>. Нажмите <strong>Прокси</strong>, <strong>Напрямую</strong> или <strong>Блокировать</strong>, чтобы подготовить правило по имени процесса, затем нажмите <strong>Применить</strong>. В режиме <strong>По правилам</strong> правило действует на трафик этой программы, проходящий через Kova. Для импортированных профилей Clash включите <strong>Применять к импортированным профилям Clash</strong>. Кнопка закрытия завершает текущие соединения этой программы, в том числе скрытые фильтрами. Для программ, на которые действует собственное правило прямого подключения Kova, кнопки <strong>Прокси</strong> и <strong>Блокировать</strong> недоступны. Подробнее о <a href="reference.html?lang=ru#programs">списке программ</a>.</p>
 <h3 id="ru-how-do-i-block-or-route-torrents">Как заблокировать или направить торренты?</h3>
 <p><strong>Правила → Торрент-клиенты</strong> (на компьютере; новое в 0.3.0): <strong>Через прокси</strong>, <strong>Напрямую</strong> или <strong>Блокировать</strong>. Известные программы определяются по имени (qBittorrent, uTorrent, Transmission, Deluge и другие), и это действует только на трафик, идущий через Kova. Многие VPN-сервисы запрещают торренты; с вариантом <strong>Через прокси</strong> вам могут заблокировать аккаунт.</p>
 <h3 id="ru-why-does-my-rule-not-work">Почему не работает моё правило?</h3>
@@ -461,12 +485,15 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <a class="l3" href="#what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">تفاوت پراکسی سیستم، TUN و کلید قطع اضطراری چیست؟</a>
 <a class="l3" href="#the-dashboard-says-proxy-only-what-does-it-mean">داشبورد نوشته «فقط پراکسی». یعنی چه؟</a>
 <a class="l3" href="#why-does-a-server-show-no-latency">چرا یک سرور تأخیری نشان نمی‌دهد؟</a>
+<a class="l3" href="#how-do-i-test-udp-through-one-server">چطور UDP را از طریق یک سرور آزمایش کنم؟</a>
 <a class="l3" href="#why-does-fastest-server-not-switch-at-once">چرا «سریع‌ترین سرور» بلافاصله عوض نمی‌شود؟</a>
 <a class="l3" href="#what-happens-if-my-server-stops-working">اگر سرورم از کار بیفتد چه می‌شود؟</a>
 <a class="l3" href="#how-do-i-choose-a-server">چطور سرور انتخاب کنم؟</a>
 <a class="l3" href="#does-switching-server-drop-connections-that-go-direct">آیا تغییر سرور اتصال‌هایی را که مستقیم می‌روند قطع می‌کند؟</a>
 <a class="l3" href="#can-a-game-stay-connected-when-i-disconnect">آیا وقتی اتصال را قطع می‌کنم بازی می‌تواند وصل بماند؟</a>
 <a class="l3" href="#can-i-connect-or-open-kova-with-a-keyboard-shortcut">آیا می‌توانم با میان‌بر صفحه‌کلید وصل شوم یا Kova را باز کنم؟</a>
+<a class="l3" href="#where-can-i-see-my-traffic-history">تاریخچهٔ ترافیک را کجا ببینم؟</a>
+<a class="l3" href="#can-kova-do-something-automatically-when-i-switch-networks-on-windows">آیا Kova هنگام تغییر شبکه در ویندوز می‌تواند خودکار کاری انجام دهد؟</a>
 <a class="l2" href="#subscriptions-and-profiles">اشتراک‌ها و پروفایل‌ها</a>
 <a class="l3" href="#does-kova-allow-http-subscriptions">آیا Kova اشتراک‌های http:// را می‌پذیرد؟</a>
 <a class="l3" href="#why-is-my-subscription-refused-or-empty">چرا اشتراکم رد می‌شود یا خالی است؟</a>
@@ -478,6 +505,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <a class="l3" href="#does-kova-support-xhttp-and-reality">آیا Kova از XHTTP و Reality پشتیبانی می‌کند؟</a>
 <a class="l2" href="#routing-and-rules">مسیریابی و قوانین</a>
 <a class="l3" href="#how-do-i-route-only-one-app">چطور فقط یک برنامه را مسیریابی کنم؟</a>
+<a class="l3" href="#what-can-i-do-in-the-programs-view">در نمای برنامه‌ها چه کارهایی می‌توانم انجام دهم؟</a>
 <a class="l3" href="#how-do-i-block-or-route-torrents">چطور تورنت‌ها را مسدود یا مسیریابی کنم؟</a>
 <a class="l3" href="#why-does-my-rule-not-work">چرا قانونم کار نمی‌کند؟</a>
 <a class="l3" href="#how-do-i-send-ai-services-through-another-country">چطور سرویس‌های هوش مصنوعی را از طریق کشور دیگری بفرستم؟</a>
@@ -535,6 +563,8 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>برنامهٔ Kova در حال اجراست اما نه پراکسی سیستم روشن است و نه TUN، پس برنامه‌ها از آن عبور داده نمی‌شوند. <strong>پراکسی سیستم</strong> یا <strong>حالت TUN</strong> را روشن کنید، یا یک برنامه را دستی به پورت پراکسی وصل کنید.</p>
 <h3 id="fa-why-does-a-server-show-no-latency">چرا یک سرور تأخیری نشان نمی‌دهد؟</h3>
 <p>هنوز آزمایش نشده است (در «پراکسی‌ها» یا داشبورد <strong>آزمون تأخیر</strong> را بزنید)، آزمون در حال اجراست، یا پاسخی نداده است (با راهنمای «بدون پاسخ» نشان داده می‌شود). آزمون‌ها از طریق هر سرور به <strong>نشانی آزمایش تأخیر</strong> در <strong>تنظیمات ← سرورها</strong> می‌روند؛ اگر آن نشانی مسدود است، عوضش کنید.</p>
+<h3 id="fa-how-do-i-test-udp-through-one-server">چطور UDP را از طریق یک سرور آزمایش کنم؟</h3>
+<p>به Kova نسخهٔ 0.7.0 یا جدیدتر نیاز دارد. در <strong>پراکسی‌ها</strong>، روی نماد چشم (<strong>نمایش پیکربندی</strong>) کنار سرور موردنظر بزنید و سپس <strong>آزمون UDP</strong> را انتخاب کنید. Kova درخواست‌های STUN را فقط از همان سرور می‌فرستد، حتی اگر اتصال فعلی از سرور دیگری بگذرد. دریافت پاسخ نشان می‌دهد بستهٔ UDP به مقصد آزمون رسیده و پاسخش برگشته است. بازی یا تماس ممکن است از مقصد دیگری استفاده کند. اگر مقصد آزمون یا مسیر رسیدن به آن در دسترس نباشد، ممکن است پیام <strong>پاسخی از طریق UDP دریافت نشد</strong> را ببینید. <a href="reference.html?lang=fa#test-udp">شرایط و نتایج آزمون</a> را ببینید.</p>
 <h3 id="fa-why-does-fastest-server-not-switch-at-once">چرا «سریع‌ترین سرور» بلافاصله عوض نمی‌شود؟</h3>
 <p>فقط وقتی عوض می‌شود که سرور دیگری بیش از یک حد مجاز سریع‌تر باشد (به‌طور پیش‌فرض 50 ms)، تا مدام جابه‌جا نشود. این مقدار را با <strong>تغییر به سرور سریع‌تر</strong> در <strong>تنظیمات ← شبکه</strong> تغییر دهید (گزینه‌ها از <strong>اگر 10 ms سریع‌تر باشد</strong> تا <strong>اگر 200 ms سریع‌تر باشد</strong> هستند، یا <strong>هرگز</strong>؛ جدید در 0.3.0). برای تازه کردن عددهایی که استفاده می‌کند <strong>آزمون تأخیر</strong> را بزنید. گروهی از این نوع خودش انتخاب می‌کند، پس نمی‌توانید سروری را در آن ثابت کنید؛ برای این کار از یک گروه انتخابی استفاده کنید.</p>
 <h3 id="fa-what-happens-if-my-server-stops-working">اگر سرورم از کار بیفتد چه می‌شود؟</h3>
@@ -547,6 +577,10 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>بله، اگر <strong>مستقیم</strong> برود. <strong>تنظیمات &gt; شبکه &gt; اتصال‌های مستقیم پس از قطع اتصال باز بمانند</strong> را روشن کنید و <strong>مهلت</strong> را برگزینید. پس از قطع، اتصال‌هایی که از سرور می‌گذرند فوراً بسته می‌شوند و Kova هسته را فقط برای اتصال‌های مستقیمی که در آن لحظه باز بودند نگه می‌دارد، تا تمام شوند یا مهلت سر برسد. <strong>اکنون قطع شود</strong> زودتر به آن‌ها پایان می‌دهد. به‌طور پیش‌فرض خاموش است، باید Mihomo هستهٔ جلویی باشد و در اندروید وجود ندارد.</p>
 <h3 id="fa-can-i-connect-or-open-kova-with-a-keyboard-shortcut">آیا می‌توانم با میان‌بر صفحه‌کلید وصل شوم یا Kova را باز کنم؟</h3>
 <p>بله، روی رایانه. در <strong>تنظیمات &gt; برنامه &gt; میان‌برهای سراسری</strong> یکی برای <strong>اتصال یا قطع اتصال</strong> و یکی برای <strong>نمایش یا پنهان کردن پنجره</strong> ثبت کنید. تا این کار را نکنید، هیچ‌کدام تنظیم نیست. اگر برنامهٔ دیگری ترکیبی را گرفته باشد، ترکیب دیگری انتخاب کنید.</p>
+<h3 id="fa-where-can-i-see-my-traffic-history">تاریخچهٔ ترافیک را کجا ببینم؟</h3>
+<p>در Kova نسخهٔ 0.7.0 یا جدیدتر، <strong>اتصال‌ها ← تاریخچه</strong> را باز کنید. مصرف ۳۰ روز گذشته را به تفکیک روز بر اساس UTC و به تفکیک برنامه می‌بینید. با <strong>تازه‌سازی</strong> داده‌ها را دوباره بخوانید یا با <strong>حذف تاریخچه</strong> آن‌ها را از همین دستگاه پاک کنید. Kova از ترافیکی که از Mihomo می‌گذرد نمونه‌برداری می‌کند. ترافیکی که به برنامه‌ای نسبت داده نمی‌شود، زیر <strong>برنامهٔ ناشناس</strong> می‌آید. ترافیک VPN اندروید هم در همین ردیف است، چون جست‌وجوی فرایند در آن غیرفعال است. <a href="reference.html?lang=fa#traffic-history">تاریخچهٔ ترافیک</a> را ببینید.</p>
+<h3 id="fa-can-kova-do-something-automatically-when-i-switch-networks-on-windows">آیا Kova هنگام تغییر شبکه در ویندوز می‌تواند خودکار کاری انجام دهد؟</h3>
+<p>در Kova نسخهٔ 0.7.0 یا جدیدتر، به <strong>تنظیمات ← شبکه ← قوانین شبکه</strong> بروید و برای شبکهٔ فعلی Wi-Fi یا اترنت یک عمل انتخاب کنید. دفعهٔ بعد که Kova ورود به آن شبکه را تأیید کند، قانون اجرا می‌شود. <strong>اتصال هنگام اجرا</strong> همچنان رفتار هنگام راه‌اندازی را تعیین می‌کند. نخستین شبکه‌ای که Kova تأیید می‌کند نقطهٔ شروع است. اگر دستی اتصال را قطع کنید، تا وقتی روی همان شبکه باشید قطع می‌ماند. <a href="reference.html?lang=fa#network-rules-on-windows">قوانین شبکه در ویندوز</a> را ببینید.</p>
 <h2 id="fa-subscriptions-and-profiles">اشتراک‌ها و پروفایل‌ها</h2>
 <h3 id="fa-does-kova-allow-http-subscriptions">آیا Kova اشتراک‌های http:// را می‌پذیرد؟</h3>
 <p>بله، برای خود اشتراک هم نشانی <code>http://</code> و هم <code>https://</code> پذیرفته می‌شود. هر جا می‌توانید از https استفاده کنید، چون لینک http بدون رمزگذاری منتقل می‌شود. جدا از این، اگر یک پروفایل Clash یکی از منبع‌های (provider) سرور یا قانون خود را به همین رایانه (localhost، 127.0.0.1 و مانند آن) ارجاع دهد، Kova آن منبع را نادیده می‌گیرد، مگر اینکه روی همان میزبانِ اشتراک باشد.</p>
@@ -567,6 +601,8 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <h2 id="fa-routing-and-rules">مسیریابی و قوانین</h2>
 <h3 id="fa-how-do-i-route-only-one-app">چطور فقط یک برنامه را مسیریابی کنم؟</h3>
 <p><strong>قوانین ← قوانین شما ← مسیریابی یک برنامه…</strong> (رایانه)، برنامه را انتخاب کنید و <strong>پراکسی</strong>، <strong>مستقیم</strong> یا <strong>مسدود کردن</strong> را بزنید، سپس <strong>اعمال</strong>. با پراکسی سیستم فقط برنامه‌هایی که از آن استفاده می‌کنند تحت تأثیر قرار می‌گیرند؛ <strong>حالت TUN</strong> همهٔ برنامه‌ها را پوشش می‌دهد. می‌توانید قانون <strong>برنامه (نام فرایند)</strong> هم اضافه کنید، مانند <code>steam.exe</code>.</p>
+<h3 id="fa-what-can-i-do-in-the-programs-view">در نمای برنامه‌ها چه کارهایی می‌توانم انجام دهم؟</h3>
+<p>در Kova نسخهٔ 0.7.0 یا جدیدتر، با Mihomo وصل شوید و <strong>اتصال‌ها ← برنامه‌ها</strong> را باز کنید. برای آماده کردن قانونی بر اساس نام فرایند، <strong>پراکسی</strong>، <strong>مستقیم</strong> یا <strong>مسدود کردن</strong> را بزنید و سپس <strong>اعمال</strong> را انتخاب کنید. این قانون در حالت <strong>قوانین</strong> روی ترافیک آن برنامه که از Kova می‌گذرد اعمال می‌شود. برای پروفایل‌های Clash واردشده، <strong>اعمال روی پروفایل‌های Clash واردشده</strong> را روشن کنید. دکمهٔ بستن، اتصال‌های باز همان برنامه را می‌بندد، حتی اگر فیلتر آن‌ها را پنهان کرده باشد. برای برنامه‌هایی که مشمول قانون داخلی مسیر مستقیم Kova هستند، دکمه‌های <strong>پراکسی</strong> و <strong>مسدود کردن</strong> غیرفعال‌اند. <a href="reference.html?lang=fa#programs">برنامه‌ها</a> را ببینید.</p>
 <h3 id="fa-how-do-i-block-or-route-torrents">چطور تورنت‌ها را مسدود یا مسیریابی کنم؟</h3>
 <p><strong>قوانین ← کلاینت‌های تورنت</strong> (رایانه؛ جدید در 0.3.0): <strong>از طریق پراکسی</strong>، <strong>مستقیم</strong> یا <strong>مسدود کردن</strong>. برنامه‌های شناخته‌شده را با نامشان تشخیص می‌دهد (qBittorrent، uTorrent، Transmission، Deluge و دیگران) و فقط روی ترافیکی کار می‌کند که از Kova می‌گذرد. بسیاری از ارائه‌دهندگان تورنت را ممنوع کرده‌اند؛ گزینهٔ <strong>از طریق پراکسی</strong> می‌تواند باعث مسدود شدن حساب شما شود.</p>
 <h3 id="fa-why-does-my-rule-not-work">چرا قانونم کار نمی‌کند؟</h3>
@@ -636,12 +672,15 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <a class="l3" href="#what-is-the-difference-between-system-proxy-tun-and-the-kill-switch">系统代理、TUN 和断网保护有什么区别？</a>
 <a class="l3" href="#the-dashboard-says-proxy-only-what-does-it-mean">仪表盘显示“仅代理”，是什么意思？</a>
 <a class="l3" href="#why-does-a-server-show-no-latency">为什么某个服务器没有显示延迟？</a>
+<a class="l3" href="#how-do-i-test-udp-through-one-server">怎么测试某个服务器的 UDP？</a>
 <a class="l3" href="#why-does-fastest-server-not-switch-at-once">为什么“最快的服务器”不立即切换？</a>
 <a class="l3" href="#what-happens-if-my-server-stops-working">如果我的服务器失效了会怎样？</a>
 <a class="l3" href="#how-do-i-choose-a-server">怎么选择服务器？</a>
 <a class="l3" href="#does-switching-server-drop-connections-that-go-direct">切换服务器会断开直连的连接吗？</a>
 <a class="l3" href="#can-a-game-stay-connected-when-i-disconnect">断开连接时，游戏能保持在线吗？</a>
 <a class="l3" href="#can-i-connect-or-open-kova-with-a-keyboard-shortcut">能用键盘快捷键连接或打开 Kova 吗？</a>
+<a class="l3" href="#where-can-i-see-my-traffic-history">在哪里查看流量记录？</a>
+<a class="l3" href="#can-kova-do-something-automatically-when-i-switch-networks-on-windows">Windows 切换网络时，Kova 能自动执行操作吗？</a>
 <a class="l2" href="#subscriptions-and-profiles">订阅和配置</a>
 <a class="l3" href="#does-kova-allow-http-subscriptions">Kova 允许 http:// 订阅吗？</a>
 <a class="l3" href="#why-is-my-subscription-refused-or-empty">为什么我的订阅被拒绝或是空的？</a>
@@ -653,6 +692,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <a class="l3" href="#does-kova-support-xhttp-and-reality">Kova 支持 XHTTP 和 Reality 吗？</a>
 <a class="l2" href="#routing-and-rules">路由和规则</a>
 <a class="l3" href="#how-do-i-route-only-one-app">怎么只给一个应用设置路由？</a>
+<a class="l3" href="#what-can-i-do-in-the-programs-view">“程序”视图可以做什么？</a>
 <a class="l3" href="#how-do-i-block-or-route-torrents">怎么拦截种子下载或给它设置路由？</a>
 <a class="l3" href="#why-does-my-rule-not-work">为什么我的规则不起作用？</a>
 <a class="l3" href="#how-do-i-send-ai-services-through-another-country">怎么让 AI 服务经由另一个国家？</a>
@@ -710,6 +750,8 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>Kova 在运行，但系统代理和 TUN 都没开，所以应用的流量不会经过它。打开 <strong>系统代理</strong> 或 <strong>TUN 模式</strong>，或者手动让某个应用使用代理端口。</p>
 <h3 id="zh-why-does-a-server-show-no-latency">为什么某个服务器没有显示延迟？</h3>
 <p>它还没有被测试过（在“代理”或仪表盘上按 <strong>测试延迟</strong>）、测试正在进行中，或者它没有响应（会显示“无响应”提示）。测试通过每个服务器访问 <strong>设置 → 服务器</strong> 中的 <strong>延迟测试地址</strong>；如果该地址被封锁，请更换。</p>
+<h3 id="zh-how-do-i-test-udp-through-one-server">怎么测试某个服务器的 UDP？</h3>
+<p>需要 Kova 0.7.0 或更高版本。在<strong>代理</strong>中，点击目标服务器旁的眼睛图标（<strong>查看配置</strong>），再点<strong>测试 UDP</strong>。即使当前正在使用另一台服务器，Kova 也只会通过你打开的这台服务器发送 STUN 请求。收到回复表示 UDP 数据包到达了测试端点并成功返回。游戏或通话可能使用不同的目标地址。如果测试端点或到它的网络路径不可用，也可能显示<strong>未收到 UDP 回复</strong>。详见<a href="reference.html?lang=zh#test-udp">测试条件和结果</a>。</p>
 <h3 id="zh-why-does-fastest-server-not-switch-at-once">为什么“最快的服务器”不立即切换？</h3>
 <p>只有当另一个服务器快出的幅度超过容差（默认 50 ms）时它才切换，以免频繁来回切换。可在 <strong>设置 → 网络</strong> 中用 <strong>切换到更快的服务器</strong> 修改（选项从 <strong>快 10 ms 以上时</strong> 到 <strong>快 200 ms 以上时</strong>，或 <strong>从不</strong>；0.3.0 新增）。按 <strong>测试延迟</strong> 刷新它所依据的数值。这类组自己做选择，所以不能在其中固定某个服务器；要固定请使用手动选择组。</p>
 <h3 id="zh-what-happens-if-my-server-stops-working">如果我的服务器失效了会怎样？</h3>
@@ -722,6 +764,10 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <p>可以，只要它走 <strong>直连</strong>。开启 <strong>设置 &gt; 网络 &gt; 断开后保留直连连接</strong>，并选择 <strong>时间限制</strong>。断开后，经过服务器的连接立即关闭，Kova 只为当时已打开的直连保留内核，直到它们结束或超时。<strong>立即断开</strong> 可以提前结束。默认关闭，需要 Mihomo 作为前端内核，Android 上没有此功能。</p>
 <h3 id="zh-can-i-connect-or-open-kova-with-a-keyboard-shortcut">能用键盘快捷键连接或打开 Kova 吗？</h3>
 <p>可以，仅限电脑。在 <strong>设置 &gt; 应用 &gt; 全局快捷键</strong> 中，分别为 <strong>连接或断开连接</strong> 和 <strong>显示或隐藏窗口</strong> 录制快捷键。在你录制之前不会设置任何快捷键。如果某个组合键已被其他程序占用，请换一个。</p>
+<h3 id="zh-where-can-i-see-my-traffic-history">在哪里查看流量记录？</h3>
+<p>在 Kova 0.7.0 或更高版本中，打开<strong>连接 → 历史记录</strong>。这里显示最近 30 天的流量，可按 UTC 日期和程序查看。点击<strong>刷新</strong>重新读取记录，或点击<strong>删除记录</strong>清除此设备上的数据。Kova 定期采样经 Mihomo 处理的流量。无法归到具体程序的流量显示在<strong>未知程序</strong>下。Android VPN 已关闭进程识别，其流量也归入这一项。详见<a href="reference.html?lang=zh#traffic-history">流量记录</a>。</p>
+<h3 id="zh-can-kova-do-something-automatically-when-i-switch-networks-on-windows">Windows 切换网络时，Kova 能自动执行操作吗？</h3>
+<p>在 Kova 0.7.0 或更高版本中，打开<strong>设置 → 网络 → 网络规则</strong>，为当前 Wi-Fi 或以太网选择操作。下次 Kova 确认切换到该网络时，规则才会执行。<strong>启动时连接</strong>仍决定应用启动时是否连接。Kova 将首次确认的网络作为起点。手动断开后，只要留在同一网络，Kova 就会保持断开。详见 <a href="reference.html?lang=zh#network-rules-on-windows">Windows 网络规则</a>。</p>
 <h2 id="zh-subscriptions-and-profiles">订阅和配置</h2>
 <h3 id="zh-does-kova-allow-http-subscriptions">Kova 允许 http:// 订阅吗？</h3>
 <p>允许，订阅地址本身 <code>http://</code> 和 <code>https://</code> 都接受。能用 https 时请用 https，因为 http 链接是不加密传输的。另外，如果某个 Clash 配置让它的某个服务器或规则提供者指向本机（localhost、127.0.0.1 等），Kova 会跳过该提供者，除非它与订阅在同一主机上。</p>
@@ -742,6 +788,8 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <h2 id="zh-routing-and-rules">路由和规则</h2>
 <h3 id="zh-how-do-i-route-only-one-app">怎么只给一个应用设置路由？</h3>
 <p><strong>规则 → 你的规则 → 为应用设置路由…</strong>（电脑），选择程序，按 <strong>代理</strong>、<strong>直连</strong> 或 <strong>拦截</strong>，然后按 <strong>应用</strong>。使用系统代理时只影响使用它的程序；<strong>TUN 模式</strong> 覆盖所有程序。也可以添加一条 <strong>应用（进程名）</strong> 规则，例如 <code>steam.exe</code>。</p>
+<h3 id="zh-what-can-i-do-in-the-programs-view">“程序”视图可以做什么？</h3>
+<p>在 Kova 0.7.0 或更高版本中，使用 Mihomo 连接后打开<strong>连接 → 程序</strong>。点击<strong>代理</strong>、<strong>直连</strong>或<strong>拦截</strong>，添加一条待应用的进程名规则，再点击<strong>应用</strong>。在<strong>规则</strong>模式下，这条规则对经 Kova 处理的该程序流量生效。导入的 Clash 配置还需要开启<strong>应用于导入的 Clash 配置</strong>。关闭按钮会结束该程序当前打开的连接，包括筛选后隐藏的连接。对于受 Kova 内置直连规则保护的程序，<strong>代理</strong>和<strong>拦截</strong>按钮不可用。详见<a href="reference.html?lang=zh#programs">程序视图</a>。</p>
 <h3 id="zh-how-do-i-block-or-route-torrents">怎么拦截种子下载或给它设置路由？</h3>
 <p><strong>规则 → 种子客户端</strong>（电脑；0.3.0 新增）：<strong>走代理</strong>、<strong>直连</strong> 或 <strong>拦截</strong>。它按名称匹配已知程序（qBittorrent、uTorrent、Transmission、Deluge 等），且只对经过 Kova 的流量有效。许多服务商禁止 BT 下载；选择 <strong>走代理</strong> 可能导致你的账号被封。</p>
 <h3 id="zh-why-does-my-rule-not-work">为什么我的规则不起作用？</h3>

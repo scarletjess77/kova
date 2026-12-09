@@ -9,6 +9,8 @@ mod desktop;
 mod i18n;
 mod links;
 mod logfile;
+#[cfg(windows)]
+mod networks;
 mod receive;
 mod import;
 #[cfg(desktop)]
@@ -22,8 +24,8 @@ use std::time::Duration;
 
 use kova_core::CoreKind;
 use kova_engine::cores::CoreStatus;
-use kova_engine::engine::ProfilePatch;
-use kova_engine::mihomo_api::{ConnectionsSnapshot, ProxySnapshot};
+use kova_engine::engine::{LiveConnectionsSnapshot, ProfilePatch};
+use kova_engine::mihomo_api::ProxySnapshot;
 use kova_engine::store::{Profile, Settings};
 use kova_engine::{Engine, Error, Event, NodeDetails, NodeView, Status};
 use serde::Serialize;
@@ -301,6 +303,11 @@ fn node_details(engine: Eng, id: String, name: String) -> R<NodeDetails> {
 }
 
 #[tauri::command]
+async fn test_node_udp(engine: Eng<'_>, id: String, name: String) -> R<kova_engine::udp_probe::UdpTest> {
+    engine.test_node_udp(&id, &name).await
+}
+
+#[tauri::command]
 async fn get_proxies(engine: Eng<'_>) -> R<ProxySnapshot> {
     engine.proxies().await
 }
@@ -323,8 +330,18 @@ async fn test_delays(engine: Eng<'_>, names: Option<Vec<String>>) -> R<HashMap<S
 }
 
 #[tauri::command]
-async fn get_connections(engine: Eng<'_>) -> R<ConnectionsSnapshot> {
-    engine.connections().await
+async fn get_traffic_history(engine: Eng<'_>) -> R<kova_engine::engine::TrafficHistoryReport> {
+    engine.traffic_history().await
+}
+
+#[tauri::command]
+async fn delete_traffic_history(engine: Eng<'_>) -> R<()> {
+    engine.delete_traffic_history().await
+}
+
+#[tauri::command]
+async fn get_connections(engine: Eng<'_>) -> R<LiveConnectionsSnapshot> {
+    engine.live_connections().await
 }
 
 #[tauri::command]
@@ -882,6 +899,8 @@ async fn quit_app(app: &AppHandle, engine: &Arc<Engine>) {
     if limit_exit(engine, ExitReason::Quit) == ExitReason::UpdateRestart {
         return;
     }
+    #[cfg(target_os = "android")]
+    std::mem::forget(engine.keep_disconnected());
     if let Err(e) = stop(app, engine).await {
         tracing::warn!("could not give the system proxy back on quit: {e}");
     }
@@ -1237,11 +1256,18 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_deep_link::init())
         .setup(|app| {
-            let dir: std::path::PathBuf = std::env::var_os("KOVA_DATA_DIR").map(Into::into).unwrap_or(app.path().app_data_dir()?);
+            let data_override = std::env::var_os("KOVA_DATA_DIR");
+            let dir: std::path::PathBuf = data_override.clone().map(Into::into).unwrap_or(app.path().app_data_dir()?);
+            // Windows history stays with the device even if the user profile roams.
+            let history_dir = if cfg!(windows) && data_override.is_none() {
+                app.path().app_local_data_dir().ok()
+            } else {
+                Some(dir.clone())
+            };
             logfile::start(&dir);
             tracing::info!("Kova {} starting", env!("CARGO_PKG_VERSION"));
             let first_run = !kova_engine::store::Paths::new(&dir).map(|p| p.settings().exists()).unwrap_or(true);
-            let engine = Engine::new(dir).map_err(|e| e.to_string())?;
+            let engine = Engine::new_with_local_data(dir, history_dir).map_err(|e| e.to_string())?;
             if first_run {
                 first_run_presets(&engine);
             }
@@ -1255,6 +1281,8 @@ pub fn run() {
                 }
             }
             app.manage(engine.clone());
+            #[cfg(windows)]
+            networks::setup(app, &engine);
             #[cfg(desktop)]
             desktop::setup(app, &engine)?;
             #[cfg(desktop)]
@@ -1319,6 +1347,7 @@ pub fn run() {
             profile_nodes,
             rule_servers,
             node_details,
+            test_node_udp,
             get_proxies,
             select_proxy,
             test_delays,
@@ -1328,6 +1357,14 @@ pub fn run() {
             look_picture_remove,
             save_chosen_file,
             save_text_document,
+            #[cfg(windows)]
+            networks::get_network_rules,
+            #[cfg(windows)]
+            networks::save_network_rule,
+            #[cfg(windows)]
+            networks::remove_network_rule,
+            get_traffic_history,
+            delete_traffic_history,
             get_connections,
             close_connection,
             close_all_connections,
@@ -1394,6 +1431,7 @@ pub fn run() {
             // still use them, and that crashes.
             #[cfg(target_os = "android")]
             {
+                let _kept = engine.keep_disconnected();
                 tauri::async_runtime::block_on(async {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), engine.stop()).await;
                 });

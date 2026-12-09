@@ -5,6 +5,15 @@ import { t } from './i18n.svelte';
 // other message is shown as it is.
 type Rule = [RegExp, (m: RegExpMatchArray) => string];
 
+// UDP probe failures can describe the local SOCKS5 handshake and relay. Translate known
+// UDP messages and preserve the detail in other probe errors.
+const UDP_RULES: Rule[] = [
+  [/^A UDP test is already running$/, () => t('A UDP test is already running')],
+  [/^Wait for Kova to finish disconnecting before testing UDP\.$/, () => t('Wait for Kova to finish disconnecting before testing UDP.')],
+  [/^UDP testing is unavailable while the kill switch protects a connection\.$/, () => t('UDP testing is unavailable while the kill switch protects a connection.')],
+  [/^Turn off TUN mode before testing UDP\. An active TUN connection can route the test through your current server\.$/, () => t('Turn off TUN mode before testing UDP. An active TUN connection can route the test through your current server.')],
+];
+
 const RULES: Rule[] = [
   // Kova's own messages.
   // A profile Kova refuses as a whole. These come wrapped in the engine's general
@@ -164,9 +173,9 @@ export function skipReason(reason: string): string {
 }
 
 /** An engine error in plain words, in the interface's language. */
-export function friendly(message: string): string {
+export function friendly(message: string, context?: 'udp'): string {
   const msg = message.trim();
-  for (const [re, f] of RULES) {
+  for (const [re, f] of context === 'udp' ? UDP_RULES : RULES) {
     const m = msg.match(re);
     if (m) return f(m);
   }

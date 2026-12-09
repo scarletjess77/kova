@@ -1,8 +1,8 @@
 # The end-to-end tests: the real, pinned Mihomo and Xray, a local server, and a
 # connection through each kind of node, in the app's own path and through the Kova
 # service. They download the cores and take a few minutes, so they don't run on every
-# push: every night, whenever the pinned cores change, and when started by hand
-# (Actions → End to end → Run workflow) before a release. Actions are pinned to commits.
+# push: every night, when the pins or routing and UDP test paths change, and when started
+# by hand (Actions → End to end → Run workflow). Actions are pinned to commits.
 name: End to end
 
 on:
@@ -10,9 +10,27 @@ on:
     - cron: "41 3 * * *"
   push:
     branches: [main, beta]
-    paths: [scripts/android-cores.json]
+    paths:
+      - '.github/workflows/e2e.yml'
+      - 'scripts/android-cores.json'
+      - 'crates/kova-core/**'
+      - 'crates/kova-engine/src/engine.rs'
+      - 'crates/kova-engine/src/engine/lookup.rs'
+      - 'crates/kova-engine/src/mihomo_api.rs'
+      - 'crates/kova-engine/src/engine/udp.rs'
+      - 'crates/kova-engine/src/udp_probe.rs'
+      - 'crates/kova-engine/tests/e2e.rs'
   pull_request:
-    paths: [scripts/android-cores.json]
+    paths:
+      - '.github/workflows/e2e.yml'
+      - 'scripts/android-cores.json'
+      - 'crates/kova-core/**'
+      - 'crates/kova-engine/src/engine.rs'
+      - 'crates/kova-engine/src/engine/lookup.rs'
+      - 'crates/kova-engine/src/mihomo_api.rs'
+      - 'crates/kova-engine/src/engine/udp.rs'
+      - 'crates/kova-engine/src/udp_probe.rs'
+      - 'crates/kova-engine/tests/e2e.rs'
   workflow_dispatch:
 
 permissions:
@@ -39,6 +57,7 @@ jobs:
       # target/test-cores, then connects through them.
       - run: cargo test -p kova-engine --test e2e -- --ignored --nocapture
       # Uses the cores the step above installed.
+      - run: cargo test -p kova-engine --lib udp_test_uses_selected_server_and_never_falls_back -- --ignored
       - run: cargo test -p kova-service --test service_e2e -- --ignored --nocapture
       # A changed config goes to a running Mihomo through the service.
       - run: cargo test -p kova-service --test reload_e2e -- --ignored --nocapture

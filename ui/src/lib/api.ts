@@ -145,6 +145,8 @@ export interface Status {
   core: CoreKind | null;
   sidecar: boolean;
   since: number | null;
+  /** Identity of the Mihomo run serving connection snapshots, once status is loaded. */
+  connection_run_id?: number | null;
   error: string | null;
   mixed_port: number;
   bridged: string[];
@@ -208,6 +210,16 @@ export interface NodeDetailField { label: string; value: string; secret: boolean
 /** A server's details. `raw` is the masked JSON of kinds Kova doesn't model. */
 export interface NodeDetails { name: string; fields: NodeDetailField[]; raw: string | null }
 
+export const UDP_TEST_ENDPOINT = 'stun.cloudflare.com:3478';
+export interface UdpTest {
+  endpoint: string;
+  status: 'passed' | 'no_reply' | 'unsupported';
+  sent: number;
+  received: number;
+  latency_ms: number | null;
+  timeout_ms: number;
+}
+
 export interface ProxyGroup { name: string; type: string; now: string; all: string[] }
 export interface ProxyInfo { name: string; type: string; udp: boolean; alive: boolean; delay: number | null }
 export interface ProxySnapshot { groups: ProxyGroup[]; proxies: Record<string, ProxyInfo> }
@@ -216,7 +228,11 @@ export interface Connection {
   id: string; host: string; dst: string; port: string; network: string; process: string;
   rule: string; chains: string[]; upload: number; download: number; start: string;
 }
-export interface ConnectionsSnapshot { upload_total: number; download_total: number; connections: Connection[] }
+export interface ConnectionsSnapshot {
+  upload_total: number; download_total: number; connections: Connection[];
+  run_id: number | null;
+  protected_programs: string[];
+}
 
 export interface CoreStatus { core: CoreKind; installed: string | null; latest: string | null }
 export interface DeviceInfo { tv: boolean; camera: boolean; batteryFree?: boolean; maker?: string; fullScreen?: boolean }
@@ -262,6 +278,7 @@ export const api = {
   profileNodes: (id: string) => invoke<NodeView[]>('profile_nodes', { id }),
   ruleServers: () => invoke<Record<string, string>>('rule_servers'),
   nodeDetails: (id: string, name: string) => invoke<NodeDetails>('node_details', { id, name }),
+  testNodeUdp: (id: string, name: string) => invoke<UdpTest>('test_node_udp', { id, name }),
   getProxies: () => invoke<ProxySnapshot>('get_proxies'),
   selectProxy: (group: string, name: string) => invoke<void>('select_proxy', { group, name }),
   testDelays: (names?: string[]) => invoke<Record<string, number | null>>('test_delays', { names }),
@@ -328,8 +345,8 @@ export const api = {
 
 /** Tauri rejects with the serialised error string; make sure we always show text. */
 /** An error from the engine, in plain words in the interface's language. */
-export function errText(e: unknown): string {
-  return friendly(typeof e === 'string' ? e : e instanceof Error ? e.message : String(e));
+export function errText(e: unknown, context?: 'udp'): string {
+  return friendly(typeof e === 'string' ? e : e instanceof Error ? e.message : String(e), context);
 }
 
 /** One connection to the latency test address, then ten requests over it. Times in ms; loss in percent. */
