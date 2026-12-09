@@ -5,7 +5,7 @@ members = ["crates/kova-core", "crates/kova-engine", "crates/kova-service", "src
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.0-beta.1"
 authors = ["scarletjess77"]
 repository = "https://github.com/scarletjess77/kova"
 edition = "2024"
