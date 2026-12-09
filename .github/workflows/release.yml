@@ -254,7 +254,8 @@ jobs:
             export KOVA_ANDROID_KEYSTORE="$RUNNER_TEMP/kova.jks"
           fi
           npx tauri android build --apk --target aarch64 --target armv7
-          cp "$(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk' | head -n 1)" "Kova_${GITHUB_REF_NAME#v}_Android.apk"
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          cp "$(find src-tauri/gen/android/app/build/outputs/apk -name '*-release*.apk' | head -n 1)" "Kova_${version}_Android.apk"
       # A build that isn't a release (a dry run on a branch) keeps its APK to try out.
       - name: Keep the APK
         if: env.RELEASE != 'true'

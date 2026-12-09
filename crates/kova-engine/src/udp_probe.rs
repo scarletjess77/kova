@@ -309,11 +309,19 @@ mod tests {
     }
 
     async fn listener_with_relay() -> (TcpListener, SocketAddrV4, UdpSocket) {
-        for _ in 0..8 {
+        // Keep rejected TCP ports reserved so each attempt gets a different port.
+        let mut reserved = Vec::new();
+        for _ in 0..32 {
             let (listener, proxy) = listener().await;
             match UdpSocket::bind(proxy).await {
                 Ok(relay) => return (listener, proxy, relay),
-                Err(err) if err.kind() == io::ErrorKind::AddrInUse => continue,
+                // Windows can report an occupied or reserved UDP port as PermissionDenied.
+                Err(err)
+                    if err.kind() == io::ErrorKind::AddrInUse
+                        || (cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied) =>
+                {
+                    reserved.push(listener);
+                }
                 Err(err) => panic!("could not bind the test relay: {err}"),
             }
         }
