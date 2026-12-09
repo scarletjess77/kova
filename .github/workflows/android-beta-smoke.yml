@@ -1,0 +1,354 @@
+name: Kova 0.7.0-beta.1 Android smoke
+
+on:
+  push:
+    branches: [qa/0.7.0-beta.1-android]
+
+permissions:
+  contents: read
+
+jobs:
+  android-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_VERSION: '0.7.0-beta.1'
+      APP_ID: app.kova.client
+      SYSTEM_IMAGE: 'system-images;android-36;google_apis;x86_64'
+      ANDROID_SERIAL: emulator-5554
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Check candidate version
+        run: |
+          node --input-type=module <<'JS'
+          import { checkFiles } from './scripts/check-version.mjs';
+          const errors = checkFiles(process.env.EXPECTED_VERSION);
+          if (errors.length) throw new Error(errors.join('\n'));
+          JS
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+          targets: x86_64-linux-android
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Install Android SDK packages and check KVM
+        timeout-minutes: 12
+        run: |
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          fi
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          "$sdkmanager" --install 'ndk;28.2.13676358' 'platforms;android-36' \
+            'build-tools;36.0.0' platform-tools emulator "$SYSTEM_IMAGE" < <(yes)
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+          ndk="$ANDROID_HOME/ndk/28.2.13676358"
+          printf '%s\n' "NDK_HOME=$ndk" "ANDROID_NDK_HOME=$ndk" >> "$GITHUB_ENV"
+
+      - name: Build x86_64 cores and debug APK
+        timeout-minutes: 45
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+        run: |
+          df -h "$GITHUB_WORKSPACE"
+          npm ci
+          node scripts/android-cores.mjs x86_64
+          npm run tauri -- android build --ci --debug --apk --target x86_64
+
+      - name: Verify the debug APK and packaged cores
+        run: |
+          mapfile -d '' -t apks < <(find src-tauri/gen/android/app/build/outputs/apk \
+            -type f -name '*-debug.apk' -print0)
+          if [[ ${#apks[@]} != 1 ]]; then
+            printf 'Expected one debug APK, found %s\n' "${#apks[@]}" >&2
+            find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -print >&2
+            exit 1
+          fi
+          apk="${apks[0]}"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --print-certs "$apk"
+          badging=$("$tools/aapt2" dump badging "$apk")
+          grep -F "package: name='$APP_ID'" <<< "$badging"
+          grep -F "versionName='$EXPECTED_VERSION'" <<< "$badging" > /dev/null
+          grep -qx 'application-debuggable' <<< "$badging"
+          python3 - "$apk" <<'PY'
+          import hashlib
+          import json
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          abi = 'x86_64'
+          jni = Path('src-tauri/gen/android/app/src/main/jniLibs') / abi
+          pins = json.loads(Path('scripts/android-cores.json').read_text(encoding='utf-8'))
+          with ZipFile(sys.argv[1]) as apk:
+              for name in ('libkova_app.so', 'libmihomo.so', 'libxray.so'):
+                  entry = f'lib/{abi}/{name}'
+                  if apk.namelist().count(entry) != 1:
+                      raise SystemExit(f'Expected exactly one {entry} in the APK')
+                  packed = apk.read(entry)
+                  if packed[:6] != b'\x7fELF\x02\x01' or int.from_bytes(packed[18:20], 'little') != 62:
+                      raise SystemExit(f'{entry} is not an x86-64 ELF file')
+                  if name == 'libkova_app.so':
+                      continue
+                  if packed != (jni / name).read_bytes():
+                      raise SystemExit(f'{entry} differs from the core built by android-cores.mjs')
+                  pin = pins[name.removeprefix('lib').removesuffix('.so')]
+                  print(f"{entry}: {pin['tag']} ({pin['commit']}), sha256 {hashlib.sha256(packed).hexdigest()}")
+          PY
+          printf 'SMOKE_APK=%s\n' "$GITHUB_WORKSPACE/$apk" >> "$GITHUB_ENV"
+
+      - name: Boot the emulator and smoke-test the native WebView
+        timeout-minutes: 13
+        run: |
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/kova-smoke-avd"
+          diagnostics="$RUNNER_TEMP/android-smoke-diagnostics"
+          mkdir -p "$ANDROID_AVD_HOME" "$diagnostics"
+          adb="$ANDROID_HOME/platform-tools/adb"
+          emulator="$ANDROID_HOME/emulator/emulator"
+          device() { timeout --kill-after=3s 10s "$adb" -s "$ANDROID_SERIAL" "$@"; }
+          emulator_pid=''
+          devtools_port=''
+          cleanup() {
+            status=$?
+            trap - EXIT
+            set +e
+            if (( status != 0 )); then
+              echo '::group::Android smoke failure diagnostics'
+              timeout 10s "$adb" devices -l
+              tail -n 100 "$diagnostics/emulator.log"
+              if [[ $(device get-state 2>/dev/null) == device ]]; then
+                device shell dumpsys activity activities > "$diagnostics/activities.txt" 2>&1
+                device shell dumpsys webviewupdate > "$diagnostics/webview.txt" 2>&1
+                device logcat -d -b crash > "$diagnostics/crashes.txt" 2>&1
+                device logcat -d -t 800 > "$diagnostics/logcat.txt" 2>&1
+                device exec-out screencap -p > "$diagnostics/screen.png"
+                tail -n 80 "$diagnostics/crashes.txt"
+              fi
+              echo '::endgroup::'
+            fi
+            if [[ -n "$devtools_port" ]]; then device forward --remove "tcp:$devtools_port"; fi
+            if [[ -n "$emulator_pid" ]]; then
+              device emu kill
+              kill "$emulator_pid" 2>/dev/null
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            --name kova-beta-smoke --package "$SYSTEM_IMAGE"
+          timeout 20s "$adb" start-server
+          "$emulator" -avd kova-beta-smoke -port 5554 -accel on -gpu swiftshader \
+            -no-window -no-audio -no-snapshot -wipe-data \
+            > "$diagnostics/emulator.log" 2>&1 &
+          emulator_pid=$!
+
+          boot_deadline=$((SECONDS + 300))
+          until [[ $(device shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]] &&
+            device shell pm path android > /dev/null 2>&1; do
+            if (( SECONDS >= boot_deadline )) || ! kill -0 "$emulator_pid" 2>/dev/null; then
+              echo 'Emulator exited or Android did not become ready in time' >&2
+              exit 1
+            fi
+            sleep 2
+          done
+          [[ $(device shell getprop ro.product.cpu.abi | tr -d '\r') == x86_64 ]]
+          [[ $(device shell getprop ro.build.version.sdk | tr -d '\r') == 36 ]]
+          device shell input keyevent KEYCODE_WAKEUP
+          device shell wm dismiss-keyguard
+
+          # A new AVD and a normal install give this run a fresh app sandbox.
+          timeout --kill-after=3s 90s "$adb" -s "$ANDROID_SERIAL" install "$SMOKE_APK"
+          launch=$(timeout --kill-after=3s 45s "$adb" -s "$ANDROID_SERIAL" shell am start -W \
+            -n "$APP_ID/.MainActivity" | tr -d '\r')
+          printf '%s\n' "$launch"
+          grep -qx 'Status: ok' <<< "$launch"
+
+          process_deadline=$((SECONDS + 20))
+          while :; do
+            app_pid=$(device shell pidof -s "$APP_ID" | tr -d '\r') || true
+            if [[ $app_pid =~ ^[0-9]+$ ]]; then break; fi
+            if (( SECONDS >= process_deadline )); then
+              echo 'Kova did not keep a running process after launch' >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          devtools_port=$(device forward tcp:0 "localabstract:webview_devtools_remote_$app_pid" | tr -d '\r')
+          [[ $devtools_port =~ ^[0-9]+$ ]]
+          DEVTOOLS_PORT="$devtools_port" timeout --kill-after=3s 220s node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { setTimeout as sleep } from 'node:timers/promises';
+
+          async function waitFor(label, seconds, check) {
+            const deadline = Date.now() + seconds * 1000;
+            do {
+              const value = await check();
+              if (value) return value;
+              await sleep(250);
+            } while (Date.now() < deadline);
+            throw new Error(`Timed out waiting for ${label}`);
+          }
+
+          const host = `127.0.0.1:${process.env.DEVTOOLS_PORT}`;
+          const page = await waitFor('the installed app WebView', 45, async () => {
+            try {
+              const response = await fetch(`http://${host}/json/list`, { signal: AbortSignal.timeout(2000) });
+              if (!response.ok) return null;
+              const pages = await response.json();
+              return pages.find(({ type, url, webSocketDebuggerUrl }) => type === 'page' &&
+                /^https?:\/\/tauri\.localhost\//.test(url) && webSocketDebuggerUrl);
+            } catch {
+              return null;
+            }
+          });
+          const endpoint = new URL(page.webSocketDebuggerUrl);
+          const socket = new WebSocket(`ws://${host}${endpoint.pathname}${endpoint.search}`);
+          const pending = new Map();
+          let nextId = 0;
+          socket.addEventListener('message', ({ data }) => {
+            const message = JSON.parse(data);
+            const resolve = pending.get(message.id);
+            if (resolve) resolve(message);
+          });
+
+          async function send(method, params = {}) {
+            assert.equal(socket.readyState, WebSocket.OPEN, `WebView disconnected before ${method}`);
+            const id = ++nextId;
+            let timer;
+            try {
+              const message = await new Promise((resolve, reject) => {
+                pending.set(id, resolve);
+                timer = setTimeout(() => reject(new Error(`CDP timeout for ${method}`)), 8000);
+                socket.send(JSON.stringify({ id, method, params }));
+              });
+              if (message.error) throw new Error(`${method}: ${message.error.message}`);
+              return message.result;
+            } finally {
+              clearTimeout(timer);
+              pending.delete(id);
+            }
+          }
+
+          async function evaluate(expression) {
+            const { result, exceptionDetails } = await send('Runtime.evaluate', {
+              expression, awaitPromise: true, returnByValue: true,
+            });
+            if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+            return result.value;
+          }
+
+          function button(label, scope) {
+            return `[...document.querySelectorAll(${JSON.stringify(scope)})].find(el =>
+              (el.getAttribute('aria-label') || el.textContent.trim()) === ${JSON.stringify(label)})`;
+          }
+
+          async function tap(label, scope) {
+            const point = await waitFor(`${label} to be tappable`, 12, () => evaluate(`(() => {
+              const el = ${button(label, scope)};
+              if (!el || el.disabled) return null;
+              el.scrollIntoView({ block: 'center', inline: 'nearest' });
+              const rect = el.getBoundingClientRect();
+              const x = rect.x + rect.width / 2;
+              const y = rect.y + rect.height / 2;
+              return el.contains(document.elementFromPoint(x, y)) ? { x, y } : null;
+            })()`));
+            await send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+            await send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+          }
+
+          const refresh = button('Refresh', 'main .history button');
+          async function checkEmpty(label) {
+            await waitFor(label, 15, () => evaluate(`(() => {
+              const error = document.querySelector('main .history [role="alert"]');
+              if (error) throw new Error(error.textContent.trim());
+              return document.querySelector('main .history h2')?.textContent.trim() === 'Traffic history for the last 30 days' &&
+                document.querySelector('main .history [role="status"] b')?.textContent.trim() === 'No traffic history yet' &&
+                document.querySelector('main .history')?.textContent.includes('Android VPN traffic appears under Unknown program.') &&
+                (${refresh})?.disabled === false;
+            })()`));
+          }
+
+          try {
+            await waitFor('the WebView debugger connection', 10, () => {
+              if (socket.readyState === WebSocket.CLOSED) throw new Error('WebView debugger connection closed');
+              return socket.readyState === WebSocket.OPEN;
+            });
+            await waitFor('the initialized Android Dashboard', 35, () => evaluate(`(() => {
+              const main = document.querySelector('main');
+              if (main?.textContent.includes('Kova could not start')) throw new Error(main.innerText);
+              return typeof window.__TAURI_INTERNALS__?.invoke === 'function' &&
+                document.querySelector('.app.mobile main h1')?.textContent.trim() === 'Dashboard';
+            })()`));
+            console.log('Kova started and rendered the Android Dashboard in its WebView.');
+
+            await tap('Menu', 'header button');
+            await tap('Connections', 'aside.open nav button');
+            await tap('History', 'main [role="group"] button');
+            await checkEmpty('empty Traffic History');
+
+            // Watch the real refresh button pass through its loading state.
+            await evaluate(`(() => {
+              const el = ${refresh};
+              window.kovaSmokeRefresh = new Promise((resolve) => {
+                const observer = new MutationObserver((changes) => {
+                  if (changes.some(({ oldValue }) => oldValue === null)) {
+                    observer.disconnect();
+                    resolve(true);
+                  }
+                });
+                observer.observe(el, { attributeFilter: ['disabled'], attributeOldValue: true });
+              });
+            })()`);
+            await tap('Refresh', 'main .history button');
+            assert.equal(await evaluate('window.kovaSmokeRefresh'), true);
+            await checkEmpty('empty Traffic History after Refresh');
+
+            const report = await evaluate("window.__TAURI_INTERNALS__.invoke('get_traffic_history')");
+            assert.deepEqual(report?.days, [], 'native history days');
+            assert.equal(report?.estimate, null, 'native history estimate');
+            console.log('Connections → History showed the empty state, Refresh completed, and native history IPC returned an empty report.');
+          } catch (error) {
+            if (socket.readyState === WebSocket.OPEN) {
+              try {
+                console.error('WebView text:', await evaluate('document.body?.innerText.slice(0, 1800)'));
+              } catch (diagnosticError) {
+                console.error('WebView diagnostics:', diagnosticError.message);
+              }
+            }
+            throw error;
+          } finally {
+            socket.close();
+          }
+          JS
+          [[ $(device shell pidof -s "$APP_ID" | tr -d '\r') == "$app_pid" ]]
+          activities=$(device shell dumpsys activity activities)
+          grep -E "(topResumedActivity|mResumedActivity).*${APP_ID//./\\.}/[[:graph:]]*MainActivity" <<< "$activities"
+
+      - name: Keep failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-beta-smoke-diagnostics
+          path: ${{ runner.temp }}/android-smoke-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3
