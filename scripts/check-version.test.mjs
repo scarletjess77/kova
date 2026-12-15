@@ -329,6 +329,58 @@ test('checkFiles reads the real files of the repository', () => {
   }
 });
 
+function tauriMismatches({ packages }, cargo) {
+  const prefix = 'node_modules/@tauri-apps/';
+  const names = new Set(['api', 'plugin-dialog']);
+  for (const key of Object.keys(packages)) {
+    if (key.startsWith(prefix + 'plugin-')) names.add(key.slice(prefix.length));
+  }
+
+  const crates = [...cargo.matchAll(/^\[\[package\]\]\r?\nname = "([^"]+)"\r?\nversion = "([^"]+)"/gm)];
+  const majorMinor = (version) => /^(\d+\.\d+)\.\d+/.exec(version)?.[1];
+  const errors = [];
+  for (const name of names) {
+    const crate = name === 'api' ? 'tauri' : `tauri-${name}`;
+    const npm = packages[prefix + name]?.version;
+    const rust = crates.filter((m) => m[1] === crate).map((m) => m[2]);
+    if (!majorMinor(npm) || rust.length !== 1 || majorMinor(npm) !== majorMinor(rust[0])) {
+      errors.push(`package-lock.json @tauri-apps/${name} ${npm ?? 'missing'} vs Cargo.lock ${crate} ${rust.join(', ') || 'missing'}`);
+    }
+  }
+  return errors;
+}
+
+test('Tauri API and plugins match their Rust major and minor versions in both lockfiles', () => {
+  const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  assert.deepEqual(tauriMismatches(JSON.parse(read('package-lock.json')), read('Cargo.lock')), []);
+});
+
+const tauriLock = (api, dialog) => ({ packages: {
+  'node_modules/@tauri-apps/api': { version: api },
+  'node_modules/@tauri-apps/plugin-dialog': { version: dialog },
+  'node_modules/@tauri-apps/cli': { version: '2.13.0' },
+} });
+const tauriCargo = '[[package]]\nname = "tauri"\nversion = "2.12.7"\n\n[[package]]\nname = "tauri-plugin-dialog"\nversion = "2.8.4"\n';
+
+test('Tauri allows different patches and an independent CLI version', () => {
+  assert.deepEqual(tauriMismatches(tauriLock('2.12.5', '2.8.3'), crlf(tauriCargo)), []);
+});
+
+test('Tauri reports both API and dialog minor mismatches', () => {
+  assert.deepEqual(tauriMismatches(tauriLock('2.13.0', '2.9.0'), tauriCargo), [
+    'package-lock.json @tauri-apps/api 2.13.0 vs Cargo.lock tauri 2.12.7',
+    'package-lock.json @tauri-apps/plugin-dialog 2.9.0 vs Cargo.lock tauri-plugin-dialog 2.8.4',
+  ]);
+});
+
+test('Tauri detects a missing crate and a major mismatch for another plugin', () => {
+  const lock = tauriLock('2.12.5', '2.8.4');
+  lock.packages['node_modules/@tauri-apps/plugin-opener'] = { version: '3.7.3' };
+  const cargo = tauriCargo + '\n[[package]]\nname = "tauri-plugin-opener"\nversion = "2.7.3"\n';
+  assert.match(tauriMismatches(lock, tauriCargo)[0], /tauri-plugin-opener missing/);
+  assert.match(tauriMismatches(lock, cargo)[0], /plugin-opener 3\.7\.3 vs Cargo\.lock tauri-plugin-opener 2\.7\.3/);
+});
+
 test('the cores line', () => {
   const pins = { mihomo: { tag: 'v1.19.34' }, xray: { tag: 'v26.11.9' }, shoes: { tag: 'v0.3.7' } };
   assert.equal(coresLine(pins), 'Ships Mihomo v1.19.34, Xray v26.11.9 and Shoes v0.3.7.');
