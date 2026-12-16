@@ -114,6 +114,8 @@ class AppState {
   private delayRun = 0;
   /** Profile events carry no id, so any of them can change the server behind a name. */
   profileConfigGeneration = $state(0);
+  /** Keep the test slot until the command settles, even if its dialog closes. */
+  diagnosingNode = $state(false);
   /** One UDP test across dialog openings. Starting another replaces the previous result. */
   udpTest = $state.raw<UdpTestState | null>(null);
 
@@ -808,7 +810,7 @@ class AppState {
   }
 
   async testNodeUdp(profileId: string, name: string, detailsKey: string) {
-    if (this.udpTest?.kind === 'pending') return;
+    if (this.diagnosingNode || this.udpTest?.kind === 'pending') return;
     const target = { profileId, name, generation: this.profileConfigGeneration, detailsKey };
     this.udpTest = { ...target, kind: 'pending' };
     let outcome: UdpTestState;

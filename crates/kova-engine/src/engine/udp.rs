@@ -1,4 +1,4 @@
-//! A per-server UDP test with no connection state or settings changes.
+//! Isolated per-server probes with no connection state or settings changes.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use kova_core::model::Protocol;
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{MutexGuard, oneshot};
+use tokio::sync::{MutexGuard, mpsc, oneshot};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::{COMBINED, CoreKind, CorePreference, CoreProcess, Engine, Error, Node, RemoveOnDrop, Result, RuntimeOptions, compat, cores, effective_core, gen_mihomo, gen_xray, nodes_for_profile, runs_clash_config, watch};
+use crate::node_diagnosis::{self, DiagnosisStatus, NodeDiagnosis};
 use crate::process::LineSink;
 use crate::udp_probe::{self, REPLY_TIMEOUT_MS, STUN_ENDPOINT, STUN_HOST, STUN_PORT, UdpTest, UdpTestStatus};
 
@@ -23,6 +24,7 @@ const KILL_SWITCH: &str = "UDP testing is unavailable while the kill switch prot
 
 #[derive(Clone, Copy)]
 pub(super) enum Interruption {
+    Busy,
     Stopped,
     DesktopTun,
     DesktopDrain,
@@ -35,6 +37,7 @@ impl Interruption {
             Self::DesktopTun => Err(Error::Other(DESKTOP_TUN.into())),
             Self::DesktopDrain => Err(Error::Other(DESKTOP_DRAIN.into())),
             Self::KillSwitch => Err(Error::Other(KILL_SWITCH.into())),
+            Self::Busy => Err(Error::Other("A UDP test is already running".into())),
             Self::Stopped => Ok(unavailable(endpoint)),
         }
     }
@@ -50,6 +53,18 @@ impl Server {
         match self {
             Self::Clash { .. } => CoreKind::Mihomo,
             Self::Generated { core, .. } => *core,
+        }
+    }
+
+    fn diagnosis_config(&self, proxy: SocketAddrV4, password: &str, ip: IpAddr) -> Option<String> {
+        match self {
+            Self::Clash { profile, name } => gen_mihomo::diagnosis_clash(profile, name, proxy, USER, password, ip),
+            Self::Generated { node, core: CoreKind::Mihomo, .. } => gen_mihomo::diagnosis_config(node, proxy, USER, password, ip),
+            Self::Generated { node, core: CoreKind::Xray, approved_authorities } => {
+                let opts = RuntimeOptions { approved_xray_authorities: *approved_authorities, ..Default::default() };
+                gen_xray::diagnosis_config(node, proxy, USER, password, ip, &opts)
+            }
+            Self::Generated { core: CoreKind::Shoes, .. } => None,
         }
     }
 
@@ -76,23 +91,14 @@ impl Engine {
     async fn test_node_udp_on(
         &self, id: &str, name: &str, endpoint: &str, resolve: impl Future<Output = Result<SocketAddr>>,
     ) -> Result<UdpTest> {
-        let mut interruption = self.udp_interrupt.subscribe();
-        if let Some(reason) = self.udp_restriction() {
-            return reason.result(endpoint);
-        }
-        let test = self.udp_test.clone().try_lock_owned().map_err(|_| Error::Other("A UDP test is already running".into()))?;
-        // A start or restart either cancels this test and waits for it, or publishes
-        // its TUN state before releasing the lock.
-        if interruption.has_changed().unwrap_or(true) {
-            return interruption.borrow_and_update().result(endpoint);
-        }
-        if let Some(reason) = self.udp_restriction() {
-            return reason.result(endpoint);
-        }
+        let (test, mut interruption) = match self.begin_probe() {
+            Ok(probe) => probe,
+            Err(reason) => return reason.result(endpoint),
+        };
         if self.settings().core.anti_dpi {
             return Ok(unavailable(endpoint));
         }
-        let Some(server) = self.udp_server(id, name)? else { return Ok(unavailable(endpoint)) };
+        let Some(server) = self.probe_server(id, name, true)? else { return Ok(unavailable(endpoint)) };
         let bin = cores::binary_path(&self.paths.cores_dir(), server.core());
         if !bin.is_file() {
             return Ok(unavailable(endpoint));
@@ -113,6 +119,53 @@ impl Engine {
         }).await;
         drop(caller);
         result.map_err(|_| Error::Other("The UDP test ended unexpectedly".into()))?
+    }
+
+    fn begin_probe(&self) -> Result<(tokio::sync::OwnedMutexGuard<()>, watch::Receiver<Interruption>), Interruption> {
+        let mut interruption = self.udp_interrupt.subscribe();
+        if let Some(reason) = self.udp_restriction() {
+            return Err(reason);
+        }
+        let test = self.udp_test.clone().try_lock_owned().map_err(|_| Interruption::Busy)?;
+        // A start or restart either cancels this test and waits for it, or publishes
+        // its TUN state before releasing the lock.
+        if interruption.has_changed().unwrap_or(true) {
+            return Err(*interruption.borrow_and_update());
+        }
+        if let Some(reason) = self.udp_restriction() {
+            return Err(reason);
+        }
+        Ok((test, interruption))
+    }
+
+    /// The command deliberately has no error channel for profile or core messages.
+    pub async fn diagnose_node(&self, profile_id: &str, name: &str) -> NodeDiagnosis {
+        let unavailable = NodeDiagnosis::empty(DiagnosisStatus::Unavailable);
+        let Ok((test, mut interruption)) = self.begin_probe() else { return unavailable };
+        if self.settings().core.anti_dpi || self.has_tun_fd() || self.status().tun_active {
+            return unavailable;
+        }
+        let Ok(Some(server)) = self.probe_server(profile_id, name, false) else { return unavailable };
+        let bin = cores::binary_path(&self.paths.cores_dir(), server.core());
+        if !bin.is_file() {
+            return unavailable;
+        }
+        let target = tokio::select! {
+            biased;
+            _ = interruption.changed() => return unavailable,
+            target = resolve_diagnosis() => match target {
+                Ok(ip) => ip,
+                Err(status) => return NodeDiagnosis::empty(status),
+            },
+        };
+        let runtime = self.paths.runtime_dir();
+        let (caller, cancelled) = oneshot::channel::<()>();
+        let result = tokio::spawn(async move {
+            let _test = test;
+            run_diagnosis(&server, &bin, &runtime, target, interruption, cancelled).await
+        }).await;
+        drop(caller);
+        result.ok().and_then(Result::ok).unwrap_or(unavailable)
     }
 
     fn udp_restriction(&self) -> Option<Interruption> {
@@ -142,7 +195,7 @@ impl Engine {
         self.udp_test.lock().await
     }
 
-    fn udp_server(&self, id: &str, name: &str) -> Result<Option<Server>> {
+    fn probe_server(&self, id: &str, name: &str, udp: bool) -> Result<Option<Server>> {
         let (nodes, pref, approved_authorities) = if id == COMBINED {
             (self.combined_nodes()?, CorePreference::Auto, false)
         } else {
@@ -156,7 +209,11 @@ impl Engine {
             let approved = self.approved_xray_body(&profile, &body);
             (nodes_for_profile(&body, approved)?, effective_core(profile.core), approved)
         };
-        let node = nodes.into_iter().find(|n| n.name == name).ok_or_else(|| Error::Other("The server is no longer in this profile".into()))?;
+        let mut matching = nodes.into_iter().filter(|n| n.name == name);
+        let node = matching.next().ok_or_else(|| Error::Other("The server is no longer in this profile".into()))?;
+        if matching.next().is_some() {
+            return Ok(None);
+        }
         if matches!(node.protocol, Protocol::Http { .. } | Protocol::Naive { .. }) {
             return Ok(None);
         }
@@ -167,7 +224,7 @@ impl Engine {
         let core = if plan.needs_sidecar() { CoreKind::Xray } else { plan.front };
         // Xray's outbound generator cannot carry over Mihomo's UDP opt-out or reproduce
         // a per-launch insecure TLS pin without an extra network probe.
-        if core == CoreKind::Xray && (!node.udp || node.tls.as_ref().is_some_and(|tls| tls.insecure && tls.pin.is_none() && tls.reality.is_none())) {
+        if core == CoreKind::Xray && (udp && !node.udp || node.tls.as_ref().is_some_and(|tls| tls.insecure && tls.pin.is_none() && tls.reality.is_none())) {
             return Ok(None);
         }
         Ok(Some(Server::Generated { node: Box::new(node), core, approved_authorities }))
@@ -185,12 +242,19 @@ async fn resolve_stun() -> Result<SocketAddr> {
         .and_then(std::result::Result::ok)
         .ok_or_else(|| Error::Other("Could not resolve the UDP test endpoint".into()))?;
     hosts.map(|address| SocketAddr::new(address.ip().to_canonical(), STUN_PORT))
-        .filter(|address| public_stun_ip(address.ip()))
+        .filter(|address| public_probe_ip(address.ip()))
         .min_by_key(SocketAddr::is_ipv6)
         .ok_or_else(|| Error::Other("The UDP test endpoint resolved to a local or virtual address. The test needs a public address".into()))
 }
 
-fn public_stun_ip(ip: IpAddr) -> bool {
+async fn resolve_diagnosis() -> Result<IpAddr, DiagnosisStatus> {
+    let hosts = timeout(DNS_LIMIT, tokio::net::lookup_host((node_diagnosis::HOST, 443))).await
+        .map_err(|_| DiagnosisStatus::Timeout)?.map_err(|_| DiagnosisStatus::Dns)?;
+    hosts.map(|addr| addr.ip().to_canonical()).filter(|ip| public_probe_ip(*ip))
+        .min_by_key(IpAddr::is_ipv6).ok_or(DiagnosisStatus::Unavailable)
+}
+
+fn public_probe_ip(ip: IpAddr) -> bool {
     if !kova_core::smart::is_public_ip(ip) {
         return false;
     }
@@ -242,7 +306,7 @@ fn test_port() -> Result<SocketAddrV4> {
     Err(Error::Other("Could not find a local port for the UDP test".into()))
 }
 
-fn ready_signal(kind: CoreKind, proxy: SocketAddrV4) -> (Arc<AtomicBool>, LineSink) {
+fn ready_signal(kind: CoreKind, proxy: SocketAddrV4, evidence: Option<mpsc::Sender<DiagnosisStatus>>) -> (Arc<AtomicBool>, LineSink) {
     let ready = Arc::new(AtomicBool::new(false));
     let written = Arc::clone(&ready);
     let mihomo = format!("SOCKS proxy listening at: {proxy}");
@@ -260,6 +324,10 @@ fn ready_signal(kind: CoreKind, proxy: SocketAddrV4) -> (Arc<AtomicBool>, LineSi
         };
         if bound {
             written.store(true, Ordering::Release);
+        } else if let Some(tx) = &evidence
+            && let Some(status) = node_diagnosis::dial_failure(line)
+        {
+            let _ = tx.try_send(status);
         }
     });
     (ready, sink)
@@ -345,7 +413,7 @@ async fn run_test(
     }
 
     let kind = server.core();
-    let (mut core, ready, _scratch) = start_test_core(kind, bin, runtime, proxy, &config)?;
+    let (mut core, ready, _scratch) = start_test_core(kind, bin, runtime, proxy, &config, None)?;
     let result = tokio::select! {
         biased;
         _ = interruption.changed() => interruption.borrow_and_update().result(endpoint),
@@ -362,8 +430,49 @@ async fn run_test(
     result
 }
 
+// The core may close the stream before its log reader delivers the dial error.
+async fn explain_empty(mut result: NodeDiagnosis, mut evidence: mpsc::Receiver<DiagnosisStatus>) -> NodeDiagnosis {
+    if result.bytes == 0 && matches!(result.status, DiagnosisStatus::Failed | DiagnosisStatus::Timeout)
+        && let Ok(Some(status)) = timeout(Duration::from_millis(250), evidence.recv()).await
+    {
+        result.status = status;
+    }
+    result
+}
+
+async fn run_diagnosis(
+    server: &Server, bin: &Path, runtime: &Path, target: IpAddr,
+    mut interruption: watch::Receiver<Interruption>, mut cancelled: oneshot::Receiver<()>,
+) -> Result<NodeDiagnosis> {
+    let unavailable = NodeDiagnosis::empty(DiagnosisStatus::Unavailable);
+    let proxy = test_port()?;
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    let Some(config) = server.diagnosis_config(proxy, &password, target) else { return Ok(unavailable) };
+    if interruption.has_changed().unwrap_or(true) || !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Ok(unavailable);
+    }
+
+    let (tx, evidence) = mpsc::channel(1);
+    let (mut core, ready, _scratch) = start_test_core(server.core(), bin, runtime, proxy, &config, Some(tx))?;
+    let result = tokio::select! {
+        biased;
+        _ = interruption.changed() => unavailable,
+        _ = &mut cancelled => unavailable,
+        result = async {
+            let Ok(tcp) = listener_ready(&mut core, proxy, &ready).await else { return unavailable };
+            let result = node_diagnosis::download(tcp, proxy, &password, target).await;
+            if core.exited().is_some() {
+                return unavailable;
+            }
+            explain_empty(result, evidence).await
+        } => result,
+    };
+    core.kill_and_reap().await?;
+    Ok(result)
+}
+
 fn start_test_core(
-    core: CoreKind, bin: &Path, runtime: &Path, proxy: SocketAddrV4, config: &str,
+    core: CoreKind, bin: &Path, runtime: &Path, proxy: SocketAddrV4, config: &str, evidence: Option<mpsc::Sender<DiagnosisStatus>>,
 ) -> Result<(CoreProcess, Arc<AtomicBool>, RemoveOnDrop)> {
     let scratch = RemoveOnDrop(crate::store::temp_path(&runtime.join("udp-test")));
     std::fs::create_dir(&scratch.0)?;
@@ -376,7 +485,7 @@ fn start_test_core(
         CoreKind::Xray => ("xray", &["run", "-c", &file]),
         CoreKind::Shoes => return Err(Error::Other("This core cannot run the UDP test".into())),
     };
-    let (ready, sink) = ready_signal(core, proxy);
+    let (ready, sink) = ready_signal(core, proxy, evidence);
     let process = CoreProcess::spawn(name, bin, args, &scratch.0, &[], sink)?;
     Ok((process, ready, scratch))
 }
@@ -392,10 +501,10 @@ mod tests {
     #[test]
     fn stun_target_rejects_non_public_addresses() {
         for ip in ["127.0.0.1", "::ffff:127.0.0.1", "198.18.0.1", "192.88.99.1", "2002:7f00:1::1", "2001:0::1", "3fff::1", "fe80::1"] {
-            assert!(!public_stun_ip(ip.parse::<IpAddr>().unwrap().to_canonical()), "{ip}");
+            assert!(!public_probe_ip(ip.parse::<IpAddr>().unwrap().to_canonical()), "{ip}");
         }
         for ip in ["1.1.1.1", "::ffff:1.1.1.1", "2606:4700::1111"] {
-            assert!(public_stun_ip(ip.parse::<IpAddr>().unwrap().to_canonical()), "{ip}");
+            assert!(public_probe_ip(ip.parse::<IpAddr>().unwrap().to_canonical()), "{ip}");
         }
     }
 
@@ -413,11 +522,163 @@ mod tests {
         ] {
             let raw = format!("{fixture}{fields}}}\n");
             assert!(gen_mihomo::udp_test_clash(&raw, "Test", proxy, USER, "password", target, client).is_none());
+            assert!(gen_mihomo::diagnosis_clash(&raw, "Test", proxy, USER, "password", target.ip()).is_none());
         }
         let raw = format!("{fixture}type: socks5, username: local, password: inline}}\n");
         let config = gen_mihomo::udp_test_clash(&raw, "Test", proxy, USER, "password", target, client).unwrap();
         let config: serde_yaml_ng::Value = serde_yaml_ng::from_str(&config).unwrap();
         assert_eq!(config["proxies"][0]["password"].as_str(), Some("inline"));
+    }
+
+    #[test]
+    fn diagnosis_only_routes_tcp_to_the_checked_address_through_one_saved_server() {
+        let proxy = "127.0.0.1:12345".parse().unwrap();
+        let ip = "1.1.1.1".parse().unwrap();
+        let profile = "proxies:\n  - {name: Other, type: socks5, server: other.invalid, port: 3128}\n  - {name: Test, type: socks5, server: localhost, port: 1080}\n";
+        let config = gen_mihomo::diagnosis_clash(profile, "Test", proxy, USER, "fixture", ip).unwrap();
+        let doc: serde_json::Value = serde_yaml_ng::from_str(&config).unwrap();
+        assert_eq!(doc["proxies"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["proxies"][0]["server"], "localhost");
+        assert_eq!(doc["allow-lan"], false);
+        assert_eq!(doc["authentication"], json!(["kova:fixture"]));
+        assert_eq!(doc["rules"], json!([
+            "AND,((NETWORK,TCP),(SRC-IP-CIDR,127.0.0.1/32),(IP-CIDR,1.1.1.1/32,no-resolve),(DST-PORT,443)),udp-test-server",
+            "MATCH,REJECT"
+        ]));
+        assert!(gen_mihomo::diagnosis_clash(profile, "Missing", proxy, USER, "fixture", ip).is_none());
+        let node = kova_core::links::parse_link("trojan://pw@localhost:443#Test").unwrap();
+        let config = gen_xray::diagnosis_config(&node, proxy, USER, "fixture", ip, &RuntimeOptions::default()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(doc["inbounds"][0]["listen"], "127.0.0.1");
+        assert_eq!(doc["inbounds"][0]["settings"]["auth"], "password");
+        assert_eq!(doc["inbounds"][0]["settings"]["udp"], false);
+        assert_eq!(doc["outbounds"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["outbounds"][0]["protocol"], "blackhole");
+        assert_eq!(doc["outbounds"][1]["protocol"], "trojan");
+        assert_eq!(doc["routing"]["rules"], json!([{
+            "inboundTag": ["udp-test"], "network": "tcp", "ip": ["1.1.1.1"], "port": "443",
+            "sourceIP": ["127.0.0.1"], "outboundTag": "udp-test-server"
+        }]));
+    }
+
+    // A one-shot SOCKS server that never connects to the requested address.
+    // The pinned loopback IP differs from the proxy and from localhost.
+    async fn tls_refusal(mut stream: TcpStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        assert_eq!(stream.read_u8().await.unwrap(), 5);
+        let mut methods = vec![0; stream.read_u8().await.unwrap() as usize];
+        stream.read_exact(&mut methods).await.unwrap();
+        assert!(methods.contains(&2));
+        stream.write_all(&[5, 2]).await.unwrap();
+        let mut auth = [0; 14];
+        stream.read_exact(&mut auth).await.unwrap();
+        assert_eq!(&auth, b"\x01\x04kova\x07fixture");
+        stream.write_all(&[1, 0]).await.unwrap();
+
+        let mut connect = [0; 10];
+        stream.read_exact(&mut connect).await.unwrap();
+        assert_eq!(connect, [5, 1, 0, 1, 127, 0, 0, 2, 1, 187]);
+        stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).await.unwrap();
+        let mut record = [0; 5];
+        stream.read_exact(&mut record).await.unwrap();
+        assert_eq!(record[0], 22);
+        let mut hello = vec![0; u16::from_be_bytes([record[3], record[4]]) as usize];
+        stream.read_exact(&mut hello).await.unwrap();
+        assert!(hello.windows(node_diagnosis::HOST.len()).any(|s| s == node_diagnosis::HOST.as_bytes()));
+        // TLS fatal handshake_failure.
+        stream.write_all(&[21, 3, 3, 0, 2, 2, 40]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn diagnosis_socks_connect_uses_the_pinned_ip_and_tls_uses_the_hostname() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let SocketAddr::V4(proxy) = listener.local_addr().unwrap() else { unreachable!() };
+        let tcp = TcpStream::connect(proxy).await.unwrap();
+        // Accept and close the listener before starting the probe. A reconnect cannot work.
+        let (stream, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let request = node_diagnosis::download(tcp, proxy, "fixture", "127.0.0.2".parse().unwrap());
+        let (result, ()) = timeout(START_LIMIT, async { tokio::join!(request, tls_refusal(stream)) }).await.unwrap();
+        assert_eq!(result, NodeDiagnosis::empty(DiagnosisStatus::Handshake));
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the pinned Mihomo and Xray executables in target/test-cores"]
+    async fn diagnosis_uses_the_selected_loopback_server_and_reaps_both_cores() {
+        let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-cores").canonicalize().unwrap();
+        let runtime = tempfile::tempdir_in(cache.parent().unwrap()).unwrap();
+        let upstream = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let target = "127.0.0.2".parse().unwrap();
+        for core in [CoreKind::Mihomo, CoreKind::Xray] {
+            let node = Node {
+                name: "Selected".into(), server: "127.0.0.1".into(), port,
+                protocol: Protocol::Socks { username: Some(USER.into()), password: Some("fixture".into()) },
+                transport: kova_core::model::Transport::Tcp, tls: None, udp: false, mux: None,
+            };
+            let server = Server::Generated { node: Box::new(node), core, approved_authorities: false };
+            let bin = cores::binary_path(&cache, core);
+            let (_stop, interruption) = watch::channel(Interruption::Stopped);
+            let (_caller, cancelled) = oneshot::channel();
+            let probe = run_diagnosis(&server, &bin, runtime.path(), target, interruption, cancelled);
+            let refusal = async { tls_refusal(upstream.accept().await.unwrap().0).await };
+            let (result, ()) = timeout(Duration::from_secs(12), async { tokio::join!(probe, refusal) }).await.unwrap();
+            assert_eq!(result.unwrap(), NodeDiagnosis::empty(DiagnosisStatus::Handshake), "{core:?}");
+            assert!(std::fs::read_dir(runtime.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn diagnosis_waits_for_late_dial_evidence_without_exposing_log_lines() {
+        let proxy = "127.0.0.1:12345".parse().unwrap();
+        let (tx, evidence) = mpsc::channel(1);
+        let (_, sink) = ready_signal(CoreKind::Mihomo, proxy, Some(tx));
+        let failed = NodeDiagnosis::empty(DiagnosisStatus::Failed);
+        let late = async {
+            sleep(Duration::from_millis(15)).await;
+            sink("mihomo", "[TCP] dial udp-test-server (match AND/) 127.0.0.1:1 --> 127.0.0.2:443 error: lookup private.invalid: no such host");
+            sink("mihomo", "unrelated error");
+        };
+        let (result, ()) = tokio::join!(explain_empty(failed, evidence), late);
+        assert_eq!(result, NodeDiagnosis::empty(DiagnosisStatus::Dns));
+        let (_tx, evidence) = mpsc::channel(1);
+        assert_eq!(explain_empty(failed, evidence).await, failed);
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the pinned Mihomo executable in target/test-cores"]
+    async fn diagnosis_reports_a_refused_loopback_upstream() {
+        let cache = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-cores").canonicalize().unwrap();
+        let runtime = tempfile::tempdir_in(cache.parent().unwrap()).unwrap();
+        // Reserve a port without listening. Only this fixture owns the address.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let server = Server::Clash {
+            name: "Test".into(),
+            profile: format!("proxies: [{{name: Test, type: socks5, server: 127.0.0.1, port: {port}}}]"),
+        };
+        let bin = cores::binary_path(&cache, server.core());
+        let (_stop, interruption) = watch::channel(Interruption::Stopped);
+        let (_caller, cancelled) = oneshot::channel();
+        let result = run_diagnosis(&server, &bin, runtime.path(), "127.0.0.2".parse().unwrap(), interruption, cancelled).await.unwrap();
+        assert_eq!(result, NodeDiagnosis::empty(DiagnosisStatus::Refused));
+        assert!(std::fs::read_dir(runtime.path()).unwrap().next().is_none());
+    }
+
+    #[tokio::test]
+    async fn diagnosis_shares_udp_exclusion_and_hides_profile_errors() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::new(data.path()).unwrap();
+        let unavailable = NodeDiagnosis::empty(DiagnosisStatus::Unavailable);
+        let lock = engine.udp_test.lock().await;
+        assert!(matches!(engine.begin_probe(), Err(Interruption::Busy)));
+        assert_eq!(engine.diagnose_node("missing", "private").await, unavailable);
+        drop(lock);
+        assert_eq!(engine.diagnose_node("missing", "private").await, unavailable);
+        engine.holding.store(true, Ordering::Release);
+        assert!(matches!(engine.begin_probe(), Err(Interruption::KillSwitch)));
+        assert_eq!(engine.diagnose_node("missing", "private").await, unavailable);
     }
 
     #[tokio::test]
@@ -557,7 +818,7 @@ mod tests {
             "routing": { "rules": [{ "inboundTag": ["udp-off"], "network": "udp", "outboundTag": "deny" }] }
         }).to_string()).unwrap();
         drop((on_port, off_port));
-        let (ready, sink) = ready_signal(CoreKind::Xray, upstream);
+        let (ready, sink) = ready_signal(CoreKind::Xray, upstream, None);
         let mut upstream_core = CoreProcess::spawn(
             "xray", &xray, &["run", "-c", &config.to_string_lossy()], fixtures.path(), &[], sink,
         ).unwrap();
@@ -612,7 +873,7 @@ mod tests {
             let wrong = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let proxy = test_port().unwrap();
             let config = server.config(proxy, "fixture", target, expected_addr).unwrap();
-            let (mut helper, ready, _scratch) = start_test_core(core, &bin, &engine.paths.runtime_dir(), proxy, &config).unwrap();
+            let (mut helper, ready, _scratch) = start_test_core(core, &bin, &engine.paths.runtime_dir(), proxy, &config, None).unwrap();
             let tcp = listener_ready(&mut helper, proxy, &ready).await.unwrap();
             #[cfg(windows)]
             if core == CoreKind::Xray {
@@ -627,7 +888,7 @@ mod tests {
             let other = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let SocketAddr::V4(occupied) = other.local_addr().unwrap() else { unreachable!() };
             let config = server.config(occupied, "fixture", target, expected_addr).unwrap();
-            let (mut helper, ready, _scratch) = start_test_core(core, &bin, &engine.paths.runtime_dir(), occupied, &config).unwrap();
+            let (mut helper, ready, _scratch) = start_test_core(core, &bin, &engine.paths.runtime_dir(), occupied, &config, None).unwrap();
             assert!(listener_ready(&mut helper, occupied, &ready).await.is_err(), "{core:?} treated the occupied port as its own");
             assert!(timeout(Duration::from_millis(100), other.accept()).await.is_err());
             helper.kill_and_reap().await.unwrap();

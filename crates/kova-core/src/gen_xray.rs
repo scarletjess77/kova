@@ -338,8 +338,17 @@ pub fn sidecar(bridged: &[(&Node, u16)], opts: &RuntimeOptions) -> String {
 /// Configure one SOCKS association for the UDP reachability test. Unmatched traffic
 /// goes to the first (blackhole) outbound.
 pub fn udp_test_config(node: &Node, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: std::net::SocketAddr, client: std::net::SocketAddrV4, opts: &RuntimeOptions) -> Option<String> {
-    if matches!(&node.protocol, Protocol::XrayOutbound { raw, .. } if udp_uses_local_files(raw))
-        || matches!(&node.transport, Transport::Xhttp { extra: Some(extra), .. } if udp_uses_local_files(extra))
+    probe_config(node, proxy, user, password, target, Some(client), opts)
+}
+
+/// Only the fixed HTTPS test destination may reach this outbound.
+pub fn diagnosis_config(node: &Node, proxy: std::net::SocketAddrV4, user: &str, password: &str, ip: std::net::IpAddr, opts: &RuntimeOptions) -> Option<String> {
+    probe_config(node, proxy, user, password, std::net::SocketAddr::new(ip, 443), None, opts)
+}
+
+fn probe_config(node: &Node, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: std::net::SocketAddr, udp_client: Option<std::net::SocketAddrV4>, opts: &RuntimeOptions) -> Option<String> {
+    if matches!(&node.protocol, Protocol::XrayOutbound { raw, .. } if probe_uses_local_files(raw))
+        || matches!(&node.transport, Transport::Xhttp { extra: Some(extra), .. } if probe_uses_local_files(extra))
     {
         return None;
     }
@@ -353,31 +362,36 @@ pub fn udp_test_config(node: &Node, proxy: std::net::SocketAddrV4, user: &str, p
     }
     const SELECTED: &str = "udp-test-server";
     outbound["tag"] = SELECTED.into();
+    let mut rule = json!({
+        "inboundTag": ["udp-test"], "network": if udp_client.is_some() { "udp" } else { "tcp" },
+        "ip": [target.ip().to_string()], "port": target.port().to_string(),
+        "sourceIP": ["127.0.0.1"], "outboundTag": SELECTED
+    });
+    if let Some(client) = udp_client {
+        rule["sourceIP"] = json!([client.ip().to_string()]);
+        rule["sourcePort"] = client.port().to_string().into();
+    }
     Some(json!({
         "log": { "loglevel": "warning" },
         "inbounds": [{
             "tag": "udp-test", "listen": proxy.ip().to_string(), "port": proxy.port(), "protocol": "socks",
-            "settings": { "udp": true, "ip": proxy.ip().to_string(), "auth": "password",
+            "settings": { "udp": udp_client.is_some(), "ip": proxy.ip().to_string(), "auth": "password",
                 "accounts": [{ "user": user, "pass": password }] }
         }],
         "outbounds": [{ "tag": "reject", "protocol": "blackhole" }, outbound],
-        "routing": { "domainStrategy": "AsIs", "rules": [{
-            "inboundTag": ["udp-test"], "network": "udp", "ip": [target.ip().to_string()],
-            "port": target.port().to_string(), "sourceIP": [client.ip().to_string()],
-            "sourcePort": client.port().to_string(), "outboundTag": SELECTED
-        }] }
+        "routing": { "domainStrategy": "AsIs", "rules": [rule] }
     }).to_string())
 }
 
 /// Inline certificate and key arrays are handled by the normal trust policy. A test
 /// never reads certificates, keys or other auxiliary files from provider-supplied paths.
-fn udp_uses_local_files(value: &Value) -> bool {
+fn probe_uses_local_files(value: &Value) -> bool {
     match value {
         Value::Object(fields) => fields.iter().any(|(key, value)| {
             let key = crate::fold_key(key);
-            key.ends_with("file") || matches!(key.as_str(), "masterkeylog" | "xdrivesettings") || udp_uses_local_files(value)
+            key.ends_with("file") || matches!(key.as_str(), "masterkeylog" | "xdrivesettings") || probe_uses_local_files(value)
         }),
-        Value::Array(values) => values.iter().any(udp_uses_local_files),
+        Value::Array(values) => values.iter().any(probe_uses_local_files),
         _ => false,
     }
 }

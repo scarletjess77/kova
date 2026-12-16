@@ -53,23 +53,29 @@ pub fn describe(e: &reqwest::Error) -> String {
 #[cfg(target_os = "android")]
 fn android_roots() -> &'static [reqwest::Certificate] {
     static ROOTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
-    ROOTS.get_or_init(|| {
-        for dir in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
-            let certs: Vec<reqwest::Certificate> = std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| std::fs::read(e.path()).ok())
-                .filter_map(|pem| reqwest::Certificate::from_pem(&pem).ok())
-                .filter(|c| reqwest::Client::builder().tls_certs_only([c.clone()]).build().is_ok())
-                .collect();
-            if !certs.is_empty() {
-                return certs;
-            }
+    ROOTS.get_or_init(|| android_certificates(|pem| {
+        let cert = reqwest::Certificate::from_pem(pem).ok()?;
+        reqwest::Client::builder().tls_certs_only([cert.clone()]).build().ok()?;
+        Some(cert)
+    }))
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn android_certificates<T>(parse: impl Fn(&[u8]) -> Option<T>) -> Vec<T> {
+    for dir in ["/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"] {
+        let certs: Vec<T> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| std::fs::read(e.path()).ok())
+            .filter_map(|pem| parse(&pem))
+            .collect();
+        if !certs.is_empty() {
+            return certs;
         }
-        tracing::warn!("no trusted certificates found on this device");
-        Vec::new()
-    })
+    }
+    tracing::warn!("no trusted certificates found on this device");
+    Vec::new()
 }
 
 pub fn client(proxy: Option<&str>, user_agent: &str) -> Result<reqwest::Client, Error> {

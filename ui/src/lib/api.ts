@@ -169,14 +169,14 @@ export interface UpdateInfo { version: string; date: string | null; body: string
 
 export interface UserInfo { upload: number; download: number; total: number; expire: number | null }
 
-/** A header a profile sends with every update. */
+/** A header for subscription updates on the primary origin. */
 export interface Header { name: string; value: string }
 
 /** The profile id that stands for every profile's servers in one list. */
 export const COMBINED = 'combined';
 
 export type Source =
-  | { kind: 'remote'; url: string; user_agent: string | null; update_hours: number; via_proxy: boolean; headers?: Header[] }
+  | { kind: 'remote'; url: string; backup_urls?: string[]; user_agent: string | null; update_hours: number; via_proxy: boolean; headers?: Header[] }
   | { kind: 'local' };
 
 export interface Profile {
@@ -209,6 +209,11 @@ export interface NodeView {
 export interface NodeDetailField { label: string; value: string; secret: boolean }
 /** A server's details. `raw` is the masked JSON of kinds Kova doesn't model. */
 export interface NodeDetails { name: string; fields: NodeDetailField[]; raw: string | null }
+
+export interface NodeDiagnosis {
+  status: 'ok' | 'dns' | 'refused' | 'handshake' | 'stalled' | 'timeout' | 'failed' | 'unavailable';
+  bytes: number;
+}
 
 export const UDP_TEST_ENDPOINT = 'stun.cloudflare.com:3478';
 export interface UdpTest {
@@ -271,13 +276,14 @@ export const api = {
   removeProfile: (id: string) => invoke<void>('remove_profile', { id }),
   setActiveProfile: (id: string) => invoke<void>('set_active_profile', { id }),
   setFavorites: (favorites: string[]) => invoke<string[]>('set_favorites', { favorites }),
-  editProfile: (id: string, patch: Partial<{ name: string; core: CorePreference; url: string; user_agent: string; update_hours: number; via_proxy: boolean; headers: Header[] }>) =>
+  editProfile: (id: string, patch: Partial<{ name: string; core: CorePreference; url: string; backup_urls: string[]; user_agent: string; update_hours: number; via_proxy: boolean; headers: Header[] }>) =>
     invoke<Profile>('edit_profile', { id, patch }),
   getProfileContent: (id: string) => invoke<string>('get_profile_content', { id }),
   saveProfileContent: (id: string, text: string) => invoke<void>('save_profile_content', { id, text }),
   profileNodes: (id: string) => invoke<NodeView[]>('profile_nodes', { id }),
   ruleServers: () => invoke<Record<string, string>>('rule_servers'),
   nodeDetails: (id: string, name: string) => invoke<NodeDetails>('node_details', { id, name }),
+  diagnoseNode: (profileId: string, name: string) => invoke<NodeDiagnosis>('diagnose_node', { profileId, name }),
   testNodeUdp: (id: string, name: string) => invoke<UdpTest>('test_node_udp', { id, name }),
   getProxies: () => invoke<ProxySnapshot>('get_proxies'),
   selectProxy: (group: string, name: string) => invoke<void>('select_proxy', { group, name }),

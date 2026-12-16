@@ -697,16 +697,24 @@ pub(crate) fn without_certificate_authorities(raw: &str) -> Result<Option<(usize
 
 /// Configure the UDP test from a node using Kova's normal Mihomo representation.
 pub fn udp_test_config(node: &Node, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: SocketAddr, client: std::net::SocketAddrV4) -> Option<String> {
+    probe_config(probe_node(node)?, proxy, user, password, target, Some(client))
+}
+
+fn probe_node(node: &Node) -> Option<Yaml> {
     use crate::model::Protocol;
     if matches!(node.protocol, Protocol::Other { .. } | Protocol::Shadowsocks { plugin: Some(_), .. }) {
         return None;
     }
-    udp_proxy_config(serde_yaml_ng::to_value(to_clash(node)).ok()?, proxy, user, password, target, client)
+    serde_yaml_ng::to_value(to_clash(node)).ok()
 }
 
 /// Use the exact inline proxy entry. Some fields understood by Mihomo are lost when
 /// imported into Kova's common node representation.
 pub fn udp_test_clash(raw: &str, name: &str, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: SocketAddr, client: std::net::SocketAddrV4) -> Option<String> {
+    probe_config(probe_clash(raw, name)?, proxy, user, password, target, Some(client))
+}
+
+fn probe_clash(raw: &str, name: &str) -> Option<Yaml> {
     let doc = read_yaml(raw).ok()?;
     let doc = doc.as_mapping()?;
     // Config-wide settings which can change how the server's own address is resolved or
@@ -751,12 +759,20 @@ pub fn udp_test_clash(raw: &str, name: &str, proxy: std::net::SocketAddrV4, user
     if !supplied.as_object()?.iter().all(|(key, value)| modeled.get(key) == Some(value)) {
         return None;
     }
-    udp_proxy_config(entry, proxy, user, password, target, client)
+    Some(entry)
+}
+
+pub fn diagnosis_config(node: &Node, proxy: std::net::SocketAddrV4, user: &str, password: &str, ip: IpAddr) -> Option<String> {
+    probe_config(probe_node(node)?, proxy, user, password, SocketAddr::new(ip, 443), None)
+}
+
+pub fn diagnosis_clash(raw: &str, name: &str, proxy: std::net::SocketAddrV4, user: &str, password: &str, ip: IpAddr) -> Option<String> {
+    probe_config(probe_clash(raw, name)?, proxy, user, password, SocketAddr::new(ip, 443), None)
 }
 
 /// Allow only real outbound proxy types, including for raw Clash entries. Preserve
 /// their options, except the name, and refuse ones that need another outbound.
-fn udp_proxy_config(mut entry: Yaml, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: SocketAddr, client: std::net::SocketAddrV4) -> Option<String> {
+fn probe_config(mut entry: Yaml, proxy: std::net::SocketAddrV4, user: &str, password: &str, target: SocketAddr, udp_client: Option<std::net::SocketAddrV4>) -> Option<String> {
     let outbound = entry.as_mapping_mut()?;
     let kind = outbound.get("type")?.as_str()?.to_ascii_lowercase();
     if !matches!(kind.as_str(), "ss" | "vmess" | "vless" | "trojan" | "hysteria2" | "tuic" | "anytls" | "wireguard" | "socks5")
@@ -768,12 +784,15 @@ fn udp_proxy_config(mut entry: Yaml, proxy: std::net::SocketAddrV4, user: &str, 
     const SELECTED: &str = "udp-test-server";
     outbound.insert("name".into(), SELECTED.into());
     let cidr = if target.is_ipv4() { format!("IP-CIDR,{}/32", target.ip()) } else { format!("IP-CIDR6,{}/128", target.ip()) };
+    let source = match udp_client {
+        Some(client) => format!("(NETWORK,UDP),(SRC-IP-CIDR,{}/32),(SRC-PORT,{})", client.ip(), client.port()),
+        None => "(NETWORK,TCP),(SRC-IP-CIDR,127.0.0.1/32)".into(),
+    };
     let mut doc = serde_yaml_ng::to_value(json!({
         "socks-port": proxy.port(), "bind-address": proxy.ip().to_string(), "allow-lan": false,
         "authentication": [format!("{user}:{password}")], "skip-auth-prefixes": [],
         "mode": "rule", "log-level": "info", "ipv6": true, "geo-auto-update": false,
-        "rules": [format!("AND,((NETWORK,UDP),(SRC-IP-CIDR,{}/32),(SRC-PORT,{}),({cidr},no-resolve),(DST-PORT,{})),{SELECTED}",
-            client.ip(), client.port(), target.port()), "MATCH,REJECT"]
+        "rules": [format!("AND,({source},({cidr},no-resolve),(DST-PORT,{})),{SELECTED}", target.port()), "MATCH,REJECT"]
     })).ok()?;
     doc.as_mapping_mut()?.insert("proxies".into(), Yaml::Sequence(vec![entry]));
     crate::yaml::to_string(&doc).ok()

@@ -10,6 +10,7 @@ pub mod geodata;
 pub mod icons;
 pub mod mihomo_api;
 pub mod node_details;
+mod node_diagnosis;
 pub mod process;
 pub mod programs;
 pub mod quality;
@@ -28,6 +29,7 @@ pub mod udp_probe;
 pub use engine::lookup::{CountedRule, Naming, RouteAnswer, RuleHits, Taken, Way};
 pub use engine::{Engine, Event, NodeView, Status, TrafficExhaustionEstimate, TrafficHistoryDay, TrafficHistoryProgram, TrafficHistoryReport};
 pub use node_details::NodeDetails;
+pub use node_diagnosis::{DiagnosisStatus, NodeDiagnosis};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

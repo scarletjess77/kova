@@ -303,6 +303,11 @@ fn node_details(engine: Eng, id: String, name: String) -> R<NodeDetails> {
 }
 
 #[tauri::command]
+async fn diagnose_node(engine: Eng<'_>, profile_id: String, name: String) -> R<kova_engine::NodeDiagnosis> {
+    Ok(engine.diagnose_node(&profile_id, &name).await)
+}
+
+#[tauri::command]
 async fn test_node_udp(engine: Eng<'_>, id: String, name: String) -> R<kova_engine::udp_probe::UdpTest> {
     engine.test_node_udp(&id, &name).await
 }
@@ -1347,6 +1352,7 @@ pub fn run() {
             profile_nodes,
             rule_servers,
             node_details,
+            diagnose_node,
             test_node_udp,
             get_proxies,
             select_proxy,

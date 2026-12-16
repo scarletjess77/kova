@@ -123,6 +123,7 @@ pub struct ProfilePatch {
     pub name: Option<String>,
     pub core: Option<CorePreference>,
     pub url: Option<String>,
+    pub backup_urls: Option<Vec<String>>,
     pub user_agent: Option<String>,
     pub update_hours: Option<u32>,
     pub via_proxy: Option<bool>,
@@ -416,6 +417,101 @@ fn runs_clash_config(profile: &Profile) -> bool {
     profile.format == Format::Clash && effective_core(profile.core) != CorePreference::Xray
 }
 
+/// Check edits and restored profiles alike. Compare the addresses as HTTP requests:
+/// fragments are never sent, and URL parsing normalizes hosts and default ports.
+pub(crate) fn subscription_addresses(primary: &str, backups: &[String]) -> Result<Vec<reqwest::Url>> {
+    if backups.len() > 3 {
+        return Err(Error::Other("Use up to 3 backup addresses".into()));
+    }
+    let mut addresses: Vec<reqwest::Url> = Vec::with_capacity(1 + backups.len());
+    for text in std::iter::once(primary).chain(backups.iter().map(String::as_str)) {
+        if text.len() > 8192 {
+            return Err(Error::Other("Subscription addresses must be at most 8192 bytes each".into()));
+        }
+        let text = text.trim();
+        let invalid = || Error::Other("Enter a valid HTTP or HTTPS subscription address".into());
+        let mut address = reqwest::Url::parse(text).map_err(|_| invalid())?;
+        if !matches!(address.scheme(), "http" | "https") || !address.has_host()
+            || !text.split_once("://").is_some_and(|(scheme, rest)| scheme.eq_ignore_ascii_case(address.scheme()) && !rest.starts_with('/'))
+            || text.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+        {
+            return Err(invalid());
+        }
+        address.set_fragment(None);
+        if addresses.contains(&address) {
+            return Err(Error::Other("Subscription addresses must be different".into()));
+        }
+        if address.scheme() == "http" && addresses.first().is_some_and(|a| a.scheme() == "https") {
+            return Err(Error::Other("Use HTTPS backup addresses for an HTTPS subscription".into()));
+        }
+        addresses.push(address);
+    }
+    Ok(addresses)
+}
+
+/// Called for the first request and every redirect, with a normalized absolute URL.
+/// A redirect can upgrade an HTTP address, but cannot go back to HTTP afterwards.
+fn subscription_guard(ticket: &Weak<()>) -> impl Fn(&str) -> bool + Sync {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let secure = AtomicBool::new(false);
+    move |next| {
+        if ticket.strong_count() == 0 {
+            return false;
+        }
+        if next.starts_with("https://") {
+            secure.store(true, Ordering::Relaxed);
+            true
+        } else {
+            !secure.load(Ordering::Relaxed)
+        }
+    }
+}
+
+/// Preserve the original parser and trust stripping for single-address profiles.
+/// With alternatives, skip unusable responses and keep trying.
+fn parse_update(mut sub: fetch::Subscription, fallback: Option<(CorePreference, &str)>) -> Result<(fetch::Subscription, subscription::Parsed)> {
+    let mut parsed = subscription::parse(&sub.body)?;
+    if let Some((_, stripped)) = subscription::without_xray_certificate_authorities(&sub.body, parsed.format) {
+        sub.body = stripped;
+        if fallback.is_some() {
+            parsed = subscription::parse(&sub.body)?;
+        }
+    }
+    let Some((core, primary)) = fallback else { return Ok((sub, parsed)) };
+    let core = effective_core(core);
+    let usable = |node: &Node| {
+        if (node.server.trim().is_empty() || node.port == 0) && !matches!(node.protocol, kova_core::model::Protocol::XrayOutbound { .. }) {
+            return false;
+        }
+        match core {
+            CorePreference::Auto => [CoreKind::Mihomo, CoreKind::Xray, CoreKind::Shoes].into_iter().any(|kind| compat::supports(kind, node)),
+            CorePreference::Mihomo => compat::supports(CoreKind::Mihomo, node),
+            CorePreference::Xray => compat::supports(CoreKind::Xray, node),
+        }
+    };
+    if parsed.nodes.iter().any(usable)
+        || (parsed.format == Format::Clash && core != CorePreference::Xray && has_subscription_provider(&sub.body, primary))
+    {
+        return Ok((sub, parsed));
+    }
+    Err(subscription::ParseError::Empty.into())
+}
+
+/// A Clash subscription can consist entirely of providers. Inspect their definitions
+/// without fetching them or giving the backup host any provider permissions.
+fn has_subscription_provider(body: &str, primary: &str) -> bool {
+    if gen_mihomo::http_providers(body).iter().any(|(_, url)| provider_allowed(url, Some(primary))) {
+        return true;
+    }
+    let Ok(doc) = serde_yaml_ng::from_str::<serde_json::Value>(body) else { return false };
+    let Some(providers) = doc["proxy-providers"].as_object() else { return false };
+    providers.values().any(|provider| {
+        provider["type"] == "inline" && provider["payload"].as_array().is_some_and(|items| {
+            items.iter().any(|item| kova_core::clash::from_clash(item).is_ok_and(|node| !node.server.is_empty() && node.port != 0))
+        })
+    })
+}
+
 /// Seconds the background updater waits after `failures` failed updates in a row: 15
 /// minutes, doubling, never more than 6 hours or the profile's own interval.
 fn update_retry_delay(failures: u32, update_hours: u32) -> i64 {
@@ -556,6 +652,9 @@ pub struct Engine {
     geodata_failed: std::sync::Mutex<Option<GeodataFailure>>,
     /// [`GEODATA_SETTLE`] in milliseconds; tests shorten it.
     geodata_settle_ms: std::sync::atomic::AtomicU64,
+    /// Only the latest download of an unedited profile may finish. The map holds the
+    /// sole strong reference, replaced or removed under the profiles lock.
+    pending_updates: std::sync::Mutex<HashMap<String, Arc<()>>>,
     /// Subscription updates that failed, by profile id: how many in a row and when
     /// (unix seconds) the last one did (see `profiles_due`).
     update_failures: std::sync::Mutex<HashMap<String, (u32, i64)>>,
@@ -1015,6 +1114,7 @@ impl Engine {
             network_restarting: Default::default(),
             geodata_failed: Default::default(),
             geodata_settle_ms: std::sync::atomic::AtomicU64::new(GEODATA_SETTLE.as_millis() as u64),
+            pending_updates: Default::default(),
             update_failures: Default::default(),
             delay_run: Default::default(),
             udp_test: Arc::new(Mutex::new(())),
@@ -1469,15 +1569,22 @@ impl Engine {
     /// Like `fetch_subscription`, with the device id to send (empty: none), and `allow`
     /// held to `guard` (see [`fetch::subscription_guarded`]).
     async fn fetch_subscription_as(&self, url: &str, user_agent: Option<&str>, headers: &[crate::store::Header], via_proxy: bool, device: &str, guard: &fetch::Guard<'_>) -> Result<fetch::Subscription> {
-        let device = device.to_string();
-        let first = fetch::subscription_guarded(url, user_agent, headers, self.fetch_proxy(via_proxy).as_deref(), &device, guard).await;
-        match first {
+        self.subscription_routes(via_proxy, |proxy| async move {
+            fetch::subscription_guarded(url, user_agent, headers, proxy.as_deref(), device, guard).await
+        }).await
+    }
+
+    async fn subscription_routes<Fut>(&self, via_proxy: bool, attempt: impl Fn(Option<String>) -> Fut) -> Result<fetch::Subscription>
+    where
+        Fut: std::future::Future<Output = Result<fetch::Subscription>>,
+    {
+        match attempt(self.fetch_proxy(via_proxy)).await {
             Err(e @ Error::Net(_)) if self.status().running => {
                 let other = if via_proxy { None } else { self.proxy_url() };
-                match fetch::subscription_guarded(url, user_agent, headers, other.as_deref(), &device, guard).await {
+                match attempt(other).await {
                     Ok(sub) => {
                         let how = if via_proxy { "directly" } else { "through the proxy" };
-                        self.emit(Event::Log { source: "kova".into(), level: "info".into(), message: format!("the subscription was downloaded {how}, the usual way failed: {e}") });
+                        self.emit(Event::Log { source: "kova".into(), level: "info".into(), message: format!("the subscription was downloaded {how}, the usual way failed") });
                         Ok(sub)
                     }
                     Err(_) => Err(e),
@@ -1527,7 +1634,7 @@ impl Engine {
             let profile = Profile {
                 id,
                 name: name.or(sub.title).unwrap_or_else(|| host_of(input)),
-                source: Source::Remote { url: input.to_string(), user_agent: None, update_hours: sub.update_hours.unwrap_or(12), via_proxy: true, headers: Vec::new() },
+                source: Source::Remote { url: input.to_string(), backup_urls: Vec::new(), user_agent: None, update_hours: sub.update_hours.unwrap_or(12), via_proxy: true, headers: Vec::new() },
                 format: parsed.format,
                 core: CorePreference::Auto,
                 node_count: parsed.nodes.len(),
@@ -1590,56 +1697,89 @@ impl Engine {
     }
 
     pub async fn update_profile(&self, id: &str) -> Result<Profile> {
-        let p = self.profiles.read().unwrap().get(id).cloned().ok_or_else(|| Error::Other("profile not found".into()))?;
-        if !matches!(p.source, Source::Remote { .. }) {
-            return Ok(p);
-        }
-        let updated = self.download_update(&p).await;
-        {
-            let mut failures = self.update_failures.lock().unwrap();
-            if updated.is_ok() {
-                failures.remove(id);
-            } else {
-                let f = failures.entry(id.to_string()).or_default();
-                *f = (f.0.saturating_add(1), now());
+        let (p, ticket) = {
+            let idx = self.profiles.read().unwrap();
+            let p = idx.get(id).cloned().ok_or_else(|| Error::Other("profile not found".into()))?;
+            if !matches!(p.source, Source::Remote { .. }) {
+                return Ok(p);
             }
-        }
-        let updated = updated?;
-        self.reload_if_changed(id).await?;
-        Ok(updated)
-    }
-
-    /// Download the remote profile `p` again and store what came.
-    async fn download_update(&self, p: &Profile) -> Result<Profile> {
-        let id = p.id.as_str();
-        let Source::Remote { url, user_agent, via_proxy, headers, .. } = &p.source else {
-            return Ok(p.clone());
+            let mut pending = self.pending_updates.lock().unwrap();
+            let ticket = pending.entry(id.to_string()).insert_entry(Arc::new(()));
+            (p, Arc::downgrade(ticket.get()))
         };
         let history_generation = self.history.generation();
-        let sub = self.fetch_subscription(url, user_agent.as_deref(), headers, *via_proxy).await?;
-        let parsed = subscription::parse(&sub.body)?;
-        let body = subscription::without_xray_certificate_authorities(&sub.body, parsed.format).map_or(sub.body, |(_, stripped)| stripped);
+        let result = self.download_update(&p, &ticket).await;
         let updated = {
             let mut idx = self.profiles.write().unwrap();
-            // The profile may have been deleted while the download was in flight.
             let e = idx.get_mut(id).ok_or_else(|| Error::Other("the profile was removed during the update".into()))?;
-            self.paths.write_body(id, &body)?;
+            // Edits, a newer update and even a same-second content save invalidate the
+            // old request. It must not replace the body, metadata or retry schedule.
+            if ticket.strong_count() == 0 || e.source != p.source {
+                return Err(Error::Other("The profile changed during the update".into()));
+            }
+            self.pending_updates.lock().unwrap().remove(id);
+            let (sub, parsed) = result.inspect_err(|_| {
+                let mut failures = self.update_failures.lock().unwrap();
+                let f = failures.entry(id.to_string()).or_default();
+                *f = (f.0.saturating_add(1), now());
+            })?;
+            self.paths.write_body(id, &sub.body)?;
             e.format = parsed.format;
             e.node_count = parsed.nodes.len();
             e.updated_at = now();
-            if e.source == p.source {
-                let usage = sub.usage.as_ref().filter(|_| sub.complete_usage);
-                self.history.record_usage(history_generation, id, e.updated_at, usage);
-            }
+            let usage = sub.usage.as_ref().filter(|_| sub.complete_usage);
+            self.history.record_usage(history_generation, id, e.updated_at, usage);
             e.usage = sub.usage.or(e.usage.take());
             e.warnings = parsed.warnings;
             e.support_url = sub.support_url.or(e.support_url.take());
             // The provider withdraws a message by no longer sending it.
             e.announce = sub.announce;
+            self.update_failures.lock().unwrap().remove(id);
             e.clone()
         };
         self.save_profiles()?;
+        self.reload_if_changed(id).await?;
         Ok(updated)
+    }
+
+    async fn fetch_update_address(&self, address: &str, via_proxy: bool, headers: &[crate::store::Header], device: &str, ticket: &Weak<()>) -> Result<fetch::Subscription> {
+        self.subscription_routes(via_proxy, |proxy| async move {
+            // A route retry starts a fresh redirect chain at the original address.
+            let allow = subscription_guard(ticket);
+            let guard = fetch::Guard { allow: &allow, local_dns_except: None };
+            fetch::subscription_guarded(address, None, headers, proxy.as_deref(), device, &guard).await
+        }).await
+    }
+
+    /// The primary stays the source of the profile and of its provider permissions.
+    /// Only addresses saved by the user participate in fallback.
+    async fn download_update(&self, p: &Profile, ticket: &Weak<()>) -> Result<(fetch::Subscription, subscription::Parsed)> {
+        let Source::Remote { url, backup_urls, user_agent, via_proxy, headers, .. } = &p.source else {
+            unreachable!("only remote profiles have updates");
+        };
+        let device = self.settings().device_id;
+        // A client-wide user agent would also follow redirects to unrelated hosts.
+        let mut own_headers = headers.clone();
+        if let Some(ua) = user_agent
+            && !headers.iter().any(|h| h.name.trim().eq_ignore_ascii_case("user-agent"))
+        {
+            own_headers.push(crate::store::Header { name: "User-Agent".into(), value: ua.clone() });
+        }
+        if backup_urls.is_empty() {
+            let sub = self.fetch_update_address(url, *via_proxy, &own_headers, &device, ticket).await?;
+            return parse_update(sub, None);
+        }
+        let addresses = subscription_addresses(url, backup_urls)?;
+        let origin = addresses[0].origin();
+        for address in addresses {
+            let same = address.origin() == origin;
+            let (headers, device) = if same { (own_headers.as_slice(), device.as_str()) } else { (&[][..], "") };
+            let result = self.fetch_update_address(address.as_str(), *via_proxy, headers, device, ticket).await;
+            if let Ok(update) = result.and_then(|sub| parse_update(sub, Some((p.core, url)))) {
+                return Ok(update);
+            }
+        }
+        Err(Error::Other("None of the subscription addresses returned a usable subscription".into()))
     }
 
     /// Update every remote profile; returns `(profile name, error)` for failures.
@@ -1681,6 +1821,7 @@ impl Engine {
         self.end_draining().await;
         {
             let mut idx = self.profiles.write().unwrap();
+            self.pending_updates.lock().unwrap().remove(id);
             idx.profiles.retain(|p| p.id != id);
             self.history.forget_provider(id);
         }
@@ -1729,6 +1870,14 @@ impl Engine {
         let updated = {
             let mut idx = self.profiles.write().unwrap();
             let p = idx.get_mut(id).ok_or_else(|| Error::Other("profile not found".into()))?;
+            // Check the final pair together, before even a name or core change takes effect.
+            if let Source::Remote { url, backup_urls, .. } = &p.source
+                && (patch.url.is_some() || patch.backup_urls.is_some())
+            {
+                let primary = patch.url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(url);
+                subscription_addresses(primary, patch.backup_urls.as_deref().unwrap_or(backup_urls))?;
+            }
+            let previous = p.clone();
             if let Some(n) = patch.name.filter(|n| !n.trim().is_empty()) {
                 p.name = n.trim().to_string();
             }
@@ -1736,13 +1885,15 @@ impl Engine {
             if let Some(c) = patch.core {
                 p.core = c;
             }
-            let old_source = p.source.clone();
-            if let Source::Remote { url, user_agent, update_hours, via_proxy, headers } = &mut p.source {
+            if let Source::Remote { url, backup_urls, user_agent, update_hours, via_proxy, headers } = &mut p.source {
                 if let Some(h) = patch.headers {
                     *headers = h.into_iter().map(|h| crate::store::Header { name: h.name.trim().into(), value: h.value.trim().into() }).collect();
                 }
                 if let Some(u) = patch.url.filter(|u| !u.trim().is_empty()) {
                     *url = u.trim().to_string();
+                }
+                if let Some(addresses) = patch.backup_urls {
+                    *backup_urls = addresses.into_iter().map(|s| s.trim().to_string()).collect();
                 }
                 if let Some(ua) = patch.user_agent {
                     *user_agent = Some(ua).filter(|x| !x.trim().is_empty());
@@ -1754,14 +1905,20 @@ impl Engine {
                     *via_proxy = v;
                 }
             }
-            if p.source != old_source {
+            let updated = p.clone();
+            if let Err(error) = idx.save(&self.paths) {
+                *idx.get_mut(id).expect("profile still locked") = previous;
+                return Err(error);
+            }
+            self.pending_updates.lock().unwrap().remove(id);
+            if updated.source != previous.source {
                 self.history.forget_provider(id);
             }
-            p.clone()
+            // The edit may be the fix: don't keep the background updater waiting.
+            self.update_failures.lock().unwrap().remove(id);
+            updated
         };
-        // The edit may be the fix: don't keep the background updater waiting.
-        self.update_failures.lock().unwrap().remove(id);
-        self.save_profiles()?;
+        self.emit(Event::Profiles);
         if core_changed {
             self.reload_if_active(id).await?;
         }
@@ -1787,6 +1944,7 @@ impl Engine {
                 self.paths.clear_xray_approval(id)?;
             }
             self.paths.write_body(id, text)?;
+            self.pending_updates.lock().unwrap().remove(id);
             p.format = parsed.format;
             p.node_count = parsed.nodes.len();
             p.warnings = parsed.warnings;
@@ -4851,7 +5009,7 @@ mod tests {
         assert!(!super::is_own(&combined));
         let local = super::Profile { id: "mine".into(), ..combined };
         assert!(super::is_own(&local));
-        let source = crate::store::Source::Remote { url: "https://sub.example.com/s".into(), user_agent: None, update_hours: 12, via_proxy: true, headers: Vec::new() };
+        let source = crate::store::Source::Remote { url: "https://sub.example.com/s".into(), backup_urls: Vec::new(), user_agent: None, update_hours: 12, via_proxy: true, headers: Vec::new() };
         assert!(!super::is_own(&super::Profile { source, ..local }));
     }
 
@@ -6616,6 +6774,270 @@ mod update_tests {
         assert_eq!(update_retry_delay(u32::MAX, 72), 21600);
         // Never longer than the profile's own interval.
         assert_eq!(update_retry_delay(9, 1), 3600);
+    }
+
+    #[test]
+    fn backup_addresses_are_checked_as_http_requests() {
+        let check = |backups: &[String]| super::subscription_addresses("https://sub.example/token", backups);
+        for bad in ["", "ftp://e.test/", "http://e.test/", "https:/e.test", "https:///e.test", "https://e.test/a b", "https://SUB.example:443/token#other"] {
+            assert!(check(&[bad.into()]).is_err());
+        }
+        let mut urls: Vec<_> = (0..3).map(|i| format!("https://e.test/{i}")).collect();
+        assert!(check(&urls).is_ok());
+        urls.push("https://e.test/3".into());
+        assert!(check(&urls).is_err());
+        assert!(check(&["https://e.test".into(), "https://E.TEST:443/#a".into()]).is_err());
+        assert!(check(&[format!("https://e.test/{}", "a".repeat(8192))]).is_err());
+        let addresses = check(&["https://SUB.example:443/other".into(), "https://sub.example:444/".into()]).unwrap();
+        assert_eq!(addresses[0].origin(), addresses[1].origin());
+        assert_ne!(addresses[0].origin(), addresses[2].origin());
+    }
+
+    #[test]
+    fn backup_redirects_cannot_downgrade_https_or_outlive_an_edit() {
+        let active = Arc::new(());
+        let ticket = Arc::downgrade(&active);
+        let allow = super::subscription_guard(&ticket);
+        assert!(allow("http://sub.example/"));
+        assert!(allow("https://sub.example/"));
+        assert!(!allow("http://sub.example/redirect"));
+        assert!(allow("https://mirror.example/redirect"));
+        drop(active);
+        assert!(!allow("https://mirror.example/redirect"));
+    }
+
+    #[tokio::test]
+    async fn backup_addresses_are_ordered_and_failure_keeps_the_last_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        let primary = format!("{base}/primary");
+        let first = "trojan://pw@a.example:443#First";
+        let second = "#subscription-userinfo: upload=1; download=2; total=99\ntrojan://pw@b.example:443#Second";
+        set(&pages, "/primary", first);
+        let p = e.add_profile(&primary, None).await.unwrap();
+        let backups = ["/blocked", "/second", "/third"].map(|path| format!("{base}{path}")).to_vec();
+        let patch = super::ProfilePatch { backup_urls: Some(backups.clone()), ..Default::default() };
+        let saved = e.edit_profile(&p.id, patch).await.unwrap();
+        let invalid = super::ProfilePatch { name: Some("bad".into()), url: Some(backups[0].clone()), ..Default::default() };
+        assert!(e.edit_profile(&p.id, invalid).await.is_err());
+        assert_eq!(e.profiles()[0], saved);
+
+        pages.lock().unwrap().clear(); // The primary now returns 404.
+        set(&pages, "/blocked", "<html>blocked</html>");
+        set(&pages, "/second", second);
+        set(&pages, "/third", first);
+        let updated = e.update_profile(&p.id).await.unwrap();
+        assert_eq!(updated.source, saved.source);
+        assert_eq!(e.profile_content(&p.id).unwrap(), second);
+        assert_eq!(updated.usage.as_ref().unwrap().total, 99);
+
+        set(&pages, "/second", "proxy-providers: {}");
+        set(&pages, "/third", "");
+        let error = e.update_profile(&p.id).await.unwrap_err().to_string();
+        assert_eq!(error, "None of the subscription addresses returned a usable subscription");
+        assert_eq!(e.profiles()[0], updated);
+        assert_eq!(e.profile_content(&p.id).unwrap(), second);
+        assert_eq!(e.update_failures.lock().unwrap()[&p.id].0, 1);
+
+        set(&pages, "/primary", first);
+        set(&pages, "/second", second);
+        assert!(e.update_all().await.is_empty());
+        assert_eq!(e.profile_content(&p.id).unwrap(), first);
+        assert_eq!(e.profiles()[0].source, saved.source);
+        let clear: super::ProfilePatch = serde_json::from_str(r#"{"backup_urls":[]}"#).unwrap();
+        e.edit_profile(&p.id, clear).await.unwrap();
+        pages.lock().unwrap().remove("/primary");
+        let err = e.update_profile(&p.id).await.unwrap_err();
+        assert!(matches!(err, crate::Error::Http(_)));
+    }
+
+    #[tokio::test]
+    async fn invalid_backup_addresses_reject_the_whole_restore_before_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        e.add_profile("trojan://pw@a.example:443#First", None).await.unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", "trojan://pw@b.example:443#Second");
+        e.add_profile(&format!("{base}/sub"), None).await.unwrap();
+        let mut backup = crate::backup::read(&e.export_backup(None).unwrap(), None).unwrap();
+        let restored = Engine::new(dir.path().join("restored")).unwrap();
+        let before = std::fs::read(restored.paths.settings()).unwrap();
+        for bad in [
+            vec!["file:///invalid".into()],
+            vec!["http://mirror.example/sub".into()],
+            vec![format!("https://mirror.example/{}", "a".repeat(8192))],
+            (0..4).map(|i| format!("https://mirror.example/{i}")).collect(),
+        ] {
+            let super::Source::Remote { url, backup_urls, .. } = &mut backup.profiles[1].profile.source else { unreachable!() };
+            *url = "https://sub.example/sub".into();
+            *backup_urls = bad;
+            assert!(restored.import_backup(backup.clone(), true).await.is_err());
+            assert!(restored.profiles().is_empty());
+            assert!(!restored.paths.profiles_index().exists());
+            assert_eq!(std::fs::read_dir(restored.paths.profiles_dir()).unwrap().count(), 0);
+            assert_eq!(std::fs::read(restored.paths.settings()).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_index_save_does_not_activate_a_backup_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", "trojan://pw@a.example:443#A");
+        let p = e.add_profile(&format!("{base}/sub"), None).await.unwrap();
+        e.update_failures.lock().unwrap().insert(p.id.clone(), (2, 1));
+        std::fs::remove_file(e.paths.profiles_index()).unwrap();
+        std::fs::create_dir(e.paths.profiles_index()).unwrap();
+        let patch = super::ProfilePatch { backup_urls: Some(vec![format!("{base}/backup")]), ..Default::default() };
+        assert!(e.edit_profile(&p.id, patch).await.is_err());
+        assert_eq!(e.profiles()[0], p);
+        assert_eq!(e.update_failures.lock().unwrap()[&p.id], (2, 1));
+    }
+
+    #[tokio::test]
+    async fn single_address_keeps_servers_for_combined_even_if_xray_cannot_use_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", "trojan://pw@a.example:443#A");
+        let p = e.add_profile(&format!("{base}/sub"), None).await.unwrap();
+        let patch = super::ProfilePatch { core: Some(super::CorePreference::Xray), ..Default::default() };
+        e.edit_profile(&p.id, patch).await.unwrap();
+        let body = "hysteria2://secret@203.0.113.87:443/#B";
+        set(&pages, "/sub", body);
+        e.update_profile(&p.id).await.unwrap();
+        assert_eq!(e.profile_content(&p.id).unwrap(), body);
+        assert_eq!(e.profile_nodes(super::COMBINED).unwrap()[0].name, "B");
+
+        // With backups configured, keep searching for a usable Xray response.
+        if super::effective_core(super::CorePreference::Xray) == super::CorePreference::Xray {
+            set(&pages, "/alternative", "trojan://pw@c.example:443#C");
+            let patch = super::ProfilePatch { backup_urls: Some(vec![format!("{base}/alternative")]), ..Default::default() };
+            e.edit_profile(&p.id, patch).await.unwrap();
+            e.update_profile(&p.id).await.unwrap();
+            assert_eq!(e.profile_nodes(&p.id).unwrap()[0].name, "C");
+        }
+    }
+
+    async fn backup_request(listener: &tokio::net::TcpListener) -> (tokio::net::TcpStream, String) {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\n") {
+            assert_ne!(socket.read_buf(&mut bytes).await.unwrap(), 0);
+        }
+        (socket, String::from_utf8(bytes).unwrap().to_ascii_lowercase())
+    }
+
+    #[tokio::test]
+    async fn backup_second_route_restarts_http_after_a_failed_https_upgrade() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let direct = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/sub", direct.local_addr().unwrap());
+        e.set_status(|s| {
+            s.running = true;
+            s.mixed_port = proxy.local_addr().unwrap().port();
+        });
+        let serve = async {
+            let (mut socket, _) = backup_request(&direct).await;
+            let redirect = format!("HTTP/1.1 302 Found\r\nLocation: https://{}/sub\r\nContent-Length: 0\r\n\r\n", tls.local_addr().unwrap());
+            socket.write_all(redirect.as_bytes()).await.unwrap();
+            drop(socket);
+            drop(tokio::time::timeout(std::time::Duration::from_secs(5), tls.accept()).await.unwrap().unwrap());
+            let (mut socket, request) = backup_request(&proxy).await;
+            assert!(request.starts_with(&format!("get {address} ")));
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\ntrojan://pw@b.example:443#B").await.unwrap();
+        };
+        let active = Arc::new(());
+        let ticket = Arc::downgrade(&active);
+        let (result, ()) = tokio::join!(e.fetch_update_address(&address, false, &[], "", &ticket), serve);
+        assert!(result.unwrap().body.ends_with("#B"));
+    }
+
+    #[tokio::test]
+    async fn backup_credentials_stay_on_the_primary_origin_even_after_a_redirect() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", "trojan://pw@a.example:443#A");
+        let p = e.add_profile(&format!("{base}/sub"), None).await.unwrap();
+        let home = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let away = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary = format!("http://{}", home.local_addr().unwrap());
+        let other = format!("http://{}", away.local_addr().unwrap());
+        let patch = super::ProfilePatch {
+            url: Some(format!("{primary}/sub?private")),
+            backup_urls: Some(vec![format!("{primary}/same"), format!("{other}/backup")]),
+            headers: Some(vec![Header { name: "X-Token".into(), value: "private-token".into() }]),
+            user_agent: Some("private-agent".into()),
+            ..Default::default()
+        };
+        e.edit_profile(&p.id, patch).await.unwrap();
+        let serve = async {
+            for path in ["/sub?private", "/same", "/redirect", "/backup"] {
+                let same = matches!(path, "/sub?private" | "/same");
+                let (mut socket, request) = backup_request(if same { &home } else { &away }).await;
+                assert!(request.starts_with(&format!("get {path} ")));
+                for value in ["x-token: private-token", "user-agent: private-agent", "x-hwid: "] {
+                    assert_eq!(request.contains(value), same);
+                }
+                let response = match path {
+                    "/same" => format!("302 Found\r\nLocation: {other}/redirect\r\n\r\n"),
+                    "/backup" => "200 OK\r\n\r\ntrojan://pw@b.example:443#B".into(),
+                    _ => "403 Forbidden\r\n\r\n".into(),
+                };
+                socket.write_all(format!("HTTP/1.1 {response}").as_bytes()).await.unwrap();
+            }
+        };
+        let (result, ()) = tokio::join!(e.update_profile(&p.id), serve);
+        result.unwrap();
+        assert_eq!(e.profile_nodes(&p.id).unwrap()[0].name, "B");
+    }
+
+    #[tokio::test]
+    async fn delayed_backup_cannot_replace_an_edited_or_removed_profile() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        let body = "trojan://pw@a.example:443#A";
+        set(&pages, "/sub", body);
+        let p = e.add_profile(&format!("{base}/sub"), None).await.unwrap();
+        pages.lock().unwrap().clear();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup = format!("http://{}/backup", listener.local_addr().unwrap());
+        for remove in [false, true] {
+            e.edit_profile(&p.id, super::ProfilePatch { backup_urls: Some(vec![backup.clone()]), ..Default::default() }).await.unwrap();
+            let serve = async {
+                let (mut socket, _) = backup_request(&listener).await;
+                if remove {
+                    e.remove_profile(&p.id).await.unwrap();
+                } else {
+                    e.edit_profile(&p.id, super::ProfilePatch { backup_urls: Some(vec![]), ..Default::default() }).await.unwrap();
+                }
+                socket.write_all(b"HTTP/1.1 200 OK\r\n\r\ntrojan://pw@b.example:443#B").await.unwrap();
+            };
+            let (result, ()) = tokio::join!(e.update_profile(&p.id), serve);
+            assert!(result.is_err());
+            assert!(e.update_failures.lock().unwrap().is_empty());
+            if remove {
+                assert!(e.profile_content(&p.id).is_err());
+            } else {
+                assert_eq!(e.profile_content(&p.id).unwrap(), body);
+                assert_eq!(e.profiles()[0], p);
+            }
+        }
     }
 
     #[tokio::test]

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { api, COMBINED, type CorePreference, type Profile } from '../lib/api';
+  import { subscriptionFailure } from '../lib/errors';
   import { daysUntil, fmtAgo, fmtDate } from '../lib/format';
   import { t, tn } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
@@ -45,19 +46,99 @@
 
   async function update(id: string) {
     updating = new Set([...updating, id]);
-    await app.run(() => api.updateProfile(id), (p) => tn(p.node_count, '{name} updated · {n} node', '{name} updated · {n} nodes', { name: p.name }));
+    try {
+      const profile = await api.updateProfile(id);
+      app.notify(tn(profile.node_count, '{name} updated · {n} node', '{name} updated · {n} nodes', { name: profile.name }));
+    } catch (error) {
+      app.notify(subscriptionFailure(error) ?? t('Subscription update failed'));
+    }
     const u = new Set(updating); u.delete(id); updating = u;
   }
 
   async function updateAll() {
     const ids = app.profiles.filter((p) => p.source.kind === 'remote').map((p) => p.id);
     updating = new Set(ids);
-    const failed = await app.run(() => api.updateAllProfiles());
+    try {
+      const failed = await api.updateAllProfiles();
+      if (failed.length) {
+        const count = tn(failed.length, '{n} subscription failed to update', '{n} subscriptions failed to update');
+        const reason = failed.map(([, error]) => subscriptionFailure(error)).find(Boolean);
+        app.notify(reason ? `${count} · ${reason}` : count);
+      } else {
+        app.notify(tn(ids.length, 'Updated {n} subscription', 'Updated {n} subscriptions'));
+      }
+    } catch (error) {
+      app.notify(subscriptionFailure(error) ?? t('Subscription update failed'));
+    }
     updating = new Set();
-    if (failed) app.notify(failed.length ? t('{n} failed: {name} ({error})', { n: failed.length, name: failed[0][0], error: failed[0][1] }) : tn(ids.length, 'Updated {n} subscription', 'Updated {n} subscriptions'));
   }
 
   const edit = (patch: Parameters<typeof api.editProfile>[1]) => sel && app.run(() => api.editProfile(sel!.id, patch));
+  // Edit all addresses together so swapping the primary and a backup is one change.
+  let remoteId = $derived(!(combinedSel && app.profiles.length > 1) && sel?.source.kind === 'remote' ? sel.id : null);
+  let savedUrls = $derived(sel?.source.kind === 'remote' ? [sel.source.url, ...(sel.source.backup_urls ?? [])] : []);
+  let draft = $state.raw<string[] | null>(null);
+  let revealed = $state<number | null>(null);
+  let saving = $state<string | null>(null);
+  let saveFailed = $state(false);
+  let urls = $derived(draft ?? savedUrls);
+  let backups = $derived(urls.slice(1).map((value) => value.trim()).filter(Boolean));
+  let urlError = $derived.by(() => {
+    const seen = new Set<string>();
+    let https = false;
+    for (const [index, raw] of urls.entries()) {
+      const value = raw.trim();
+      if (index && !value) continue;
+      if (new TextEncoder().encode(value).length > 8192) return { index, text: t('Each URL must be at most 8192 bytes.') };
+      let url: URL;
+      try {
+        if (!/^https?:\/\/[^/\\]/i.test(value) || /[\s\\\p{Cc}]/u.test(value)) throw new Error();
+        url = new URL(value);
+      } catch {
+        return { index, text: t('Use an http:// or https:// address') };
+      }
+      if (!index) https = url.protocol === 'https:';
+      if (https && url.protocol !== 'https:') return { index, text: t('Use HTTPS for backups when the primary URL uses HTTPS.') };
+      // Fragments are not sent to the server. Keep paths and query tokens intact.
+      url.hash = '';
+      if (seen.has(url.href)) return { index, text: t('Each subscription URL must be different.') };
+      seen.add(url.href);
+    }
+    return null;
+  });
+
+  function resetUrls() {
+    draft = null;
+    revealed = null;
+    saveFailed = false;
+  }
+  $effect(() => { void remoteId; resetUrls(); });
+
+  function changeUrl(index: number, value: string) {
+    const next = Array.from({ length: 4 }, (_, i) => i === index ? value : urls[i] ?? '');
+    draft = next.every((url, i) => url === (savedUrls[i] ?? '')) ? null : next;
+    saveFailed = false;
+  }
+
+  async function saveUrls() {
+    if (!remoteId || !draft || urlError || saving) return;
+    const pending = draft;
+    saving = remoteId;
+    saveFailed = false;
+    try {
+      await api.editProfile(remoteId, { url: pending[0].trim(), backup_urls: backups });
+      if (draft === pending) {
+        resetUrls();
+        app.notify(t('Saved'));
+      }
+    } catch {
+      // A rejected command may contain the subscription token.
+      if (draft === pending) saveFailed = true;
+    } finally {
+      saving = null;
+    }
+  }
+
   /** "Name: value" lines into headers; blank lines are skipped. */
   const parseHeaders = (text: string) => text.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
     const i = l.indexOf(':');
@@ -71,6 +152,21 @@
     selectedId = null;
   }
 </script>
+
+{#snippet address(index: number, label: string)}
+  {@const id = index ? `pf-backup-${index}` : 'pf-url'}
+  {@const visible = revealed === index}
+  {@const invalid = urlError?.index === index}
+  <div class="address">
+    <input {id} class="input mono small" dir="ltr" type={visible ? 'text' : 'password'} inputmode="url"
+      autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"
+      aria-label={label} aria-invalid={invalid} aria-describedby={invalid ? 'pf-url-error' : index ? 'pf-backup-hint' : undefined}
+      placeholder={index ? label : undefined} value={urls[index] ?? ''} disabled={saving === remoteId}
+      oninput={(e) => changeUrl(index, e.currentTarget.value)} />
+    <button class="x" aria-label={`${visible ? t('Hide') : t('Show')} · ${label}`} aria-controls={id} title={visible ? t('Hide') : t('Show')}
+      onclick={() => (revealed = visible ? null : index)}><Icon name={visible ? 'eye-off' : 'eye'} /></button>
+  </div>
+{/snippet}
 
 <div class="page-head">
   <h1>{t('Profiles')}</h1><span class="sub">{t('Subscriptions and local configs')}</span>
@@ -152,7 +248,33 @@
               <input id="pf-name" class="input" value={sel.name} onchange={(e) => edit({ name: e.currentTarget.value })} /></div>
             {#if sel.source.kind === 'remote'}
               <div class="fld full"><label for="pf-url">{t('Subscription URL')}</label>
-                <input id="pf-url" class="input mono small" value={sel.source.url} onchange={(e) => edit({ url: e.currentTarget.value })} /></div>
+                {@render address(0, t('Subscription URL'))}
+                <details class="backups small" ontoggle={(e) => { if (!e.currentTarget.open && revealed) revealed = null; }}>
+                  <summary>{t('Backup URLs')} · {backups.length}/3</summary>
+                  <div class="fld">
+                    <p class="hint" id="pf-backup-hint">{t('If the primary URL fails, Kova tries these in order. Leave unused fields blank.')}</p>
+                    {#each [1, 2, 3] as index}
+                      {@render address(index, t('Backup URL {n}', { n: index }))}
+                    {/each}
+                    <div class="muted">{t('Extra headers and the device ID are sent only when the scheme, host and port match the primary URL.')}</div>
+                  </div>
+                </details>
+                {#if urlError || saveFailed}
+                  <div id="pf-url-error" class="url-error small" role="alert">
+                    {#if urlError}
+                      {urlError.index ? t('Backup URL {n}', { n: urlError.index }) : t('Subscription URL')} · {urlError.text}
+                    {:else}
+                      {t('Could not save subscription URLs. Check the addresses and try again.')}
+                    {/if}
+                  </div>
+                {/if}
+                {#if draft}
+                  <div class="actions">
+                    <button class="btn primary" class:busy={saving === remoteId} disabled={!!saving || !!urlError} onclick={saveUrls}><Icon name="check" />{t('Save')}</button>
+                    <button class="btn ghost" disabled={saving === remoteId} onclick={resetUrls}>{t('Discard')}</button>
+                  </div>
+                {/if}
+              </div>
             {/if}
             <div class="fld"><label for="pf-core">{t('Run on core')}</label>
               <select id="pf-core" class="input" value={sel.core} onchange={(e) => edit({ core: e.currentTarget.value as CorePreference })}>
@@ -176,8 +298,8 @@
               <div class="row-sw"><div><div class="t">User-Agent</div><div class="d">{t('Providers pick the format by app. The default gets a Clash/Mihomo config; an Xray app’s name, such as v2rayNG/1.10.0, often gets Xray JSON. What a panel returns depends on its settings.')}</div></div>
                 <input class="input mono ua" list="ua-presets" value={src.user_agent ?? ''} placeholder={t('clash.meta (default)')} onchange={(e) => edit({ user_agent: e.currentTarget.value })} aria-label="User-Agent" />
                 <datalist id="ua-presets"><option value="v2rayNG/1.10.0"></option><option value="Happ/3.0.0"></option><option value="sing-box/1.12.0"></option><option value="clash.meta"></option></datalist></div>
-              <div class="row-sw headers"><div><div class="t">{t('Extra headers')}</div><div class="d">{t('Only if the provider asks for them: one per line, as Name: value. Sent with every update.')}</div></div>
-                <textarea class="input mono ua" rows="2" spellcheck="false" placeholder="X-Token: …" aria-label={t('Extra headers')}
+              <div class="row-sw headers"><div><div class="t">{t('Extra headers')}</div><div class="d">{t('Only if the provider asks for them. Enter one per line as Name: value.')}</div></div>
+                <textarea class="input mono ua" rows="2" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="X-Token: …" aria-label={t('Extra headers')}
                   value={(src.headers ?? []).map((h) => `${h.name}: ${h.value}`).join('\n')}
                   onchange={(e) => edit({ headers: parseHeaders(e.currentTarget.value) })}></textarea></div>
             </div>
@@ -238,6 +360,11 @@
   .member .muted { font-size: 12px; }
   .detail .card-h { margin: 0; }
   .small { font-size: 12px; }
+  .address { display: flex; align-items: center; gap: 4px; }
+  .address .x { width: 32px; height: 32px; }
+  .address input[aria-invalid='true'] { border-color: var(--bad); }
+  .url-error { color: var(--bad); }
+  .backups summary { cursor: pointer; color: var(--muted); }
   .ua { width: 220px; font-size: 12px; }
   textarea.ua { resize: vertical; min-height: 44px; font-family: var(--f-mono); }
   .announce { margin: 0; padding: 8px 12px; border-radius: 8px; background: var(--sunk); border: 1px solid var(--line); font-size: 13px; overflow-wrap: anywhere; }

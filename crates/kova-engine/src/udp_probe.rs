@@ -56,44 +56,22 @@ pub(crate) async fn probe(
     udp: &UdpSocket,
     validate_relay: impl FnOnce(SocketAddrV4) -> bool + Send,
 ) -> crate::Result<UdpTest> {
-    if *proxy.ip() != Ipv4Addr::LOCALHOST || proxy.port() == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the SOCKS5 listener must be on 127.0.0.1").into());
-    }
-    if tcp.peer_addr()? != SocketAddr::V4(proxy) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the SOCKS5 connection does not match the loopback listener").into());
-    }
+    validate_listener(&tcp, proxy)?;
     let client = udp.local_addr()?;
     if client.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) || client.port() == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "the UDP probe socket must be bound to 127.0.0.1").into());
     }
-    let user_len = socks_length(user)?;
-    let password_len = socks_length(password)?;
     if target.ip().is_unspecified() || target.port() == 0 || matches!(target, SocketAddr::V6(addr) if addr.scope_id() != 0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid STUN endpoint").into());
     }
 
     let deadline = Instant::now() + OVERALL_LIMIT;
-    let mut auth = vec![1, user_len];
-    auth.extend_from_slice(user.as_bytes());
-    auth.push(password_len);
-    auth.extend_from_slice(password.as_bytes());
-    timeout(ASSOCIATE_LIMIT, associate(&mut tcp, proxy, client.port(), &auth, udp, validate_relay))
+    timeout(ASSOCIATE_LIMIT, associate(&mut tcp, proxy, client.port(), (user, password), udp, validate_relay))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 UDP association timed out"))?
         .map_err(|err| crate::Error::Other(format!("could not set up the SOCKS5 UDP relay: {err}")))?;
 
-    let mut request = vec![0, 0, 0];
-    match target.ip() {
-        IpAddr::V4(ip) => {
-            request.push(1);
-            request.extend_from_slice(&ip.octets());
-        }
-        IpAddr::V6(ip) => {
-            request.push(4);
-            request.extend_from_slice(&ip.octets());
-        }
-    }
-    request.extend_from_slice(&target.port().to_be_bytes());
+    let mut request = socks_request([0, 0, 0], target);
     let target_header_len = request.len();
     request.extend_from_slice(&[0, 1, 0, 0]); // Binding request with zero attributes.
     request.extend_from_slice(&STUN_COOKIE);
@@ -197,14 +175,39 @@ fn socks_length(field: &str) -> io::Result<u8> {
     }
 }
 
-async fn associate(
-    tcp: &mut TcpStream,
-    proxy: SocketAddrV4,
-    client_port: u16,
-    auth: &[u8],
-    udp: &UdpSocket,
-    validate_relay: impl FnOnce(SocketAddrV4) -> bool + Send,
-) -> io::Result<()> {
+pub(crate) fn validate_listener(tcp: &TcpStream, proxy: SocketAddrV4) -> io::Result<()> {
+    if *proxy.ip() != Ipv4Addr::LOCALHOST || proxy.port() == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the SOCKS5 listener must be on 127.0.0.1"));
+    }
+    if tcp.peer_addr()? != SocketAddr::V4(proxy) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the SOCKS5 connection does not match the loopback listener"));
+    }
+    Ok(())
+}
+
+pub(crate) fn socks_request(header: [u8; 3], target: SocketAddr) -> Vec<u8> {
+    let mut request = header.to_vec();
+    match target.ip() {
+        IpAddr::V4(ip) => {
+            request.push(1);
+            request.extend_from_slice(&ip.octets());
+        }
+        IpAddr::V6(ip) => {
+            request.push(4);
+            request.extend_from_slice(&ip.octets());
+        }
+    }
+    request.extend_from_slice(&target.port().to_be_bytes());
+    request
+}
+
+pub(crate) async fn authenticate(tcp: &mut TcpStream, user: &str, password: &str) -> io::Result<()> {
+    let user_len = socks_length(user)?;
+    let password_len = socks_length(password)?;
+    let mut auth = vec![1, user_len];
+    auth.extend_from_slice(user.as_bytes());
+    auth.push(password_len);
+    auth.extend_from_slice(password.as_bytes());
     let mut reply = [0; 2];
     tcp.write_all(&[5, 1, 2]).await?;
     tcp.read_exact(&mut reply).await?;
@@ -214,12 +217,23 @@ async fn associate(
             "the listener did not select SOCKS5 username/password authentication",
         ));
     }
-    tcp.write_all(auth).await?;
+    tcp.write_all(&auth).await?;
     tcp.read_exact(&mut reply).await?;
     if reply != [1, 0] {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the listener rejected SOCKS5 authentication"));
     }
+    Ok(())
+}
 
+async fn associate(
+    tcp: &mut TcpStream,
+    proxy: SocketAddrV4,
+    client_port: u16,
+    login: (&str, &str),
+    udp: &UdpSocket,
+    validate_relay: impl FnOnce(SocketAddrV4) -> bool + Send,
+) -> io::Result<()> {
+    authenticate(tcp, login.0, login.1).await?;
     let mut request = [5, 3, 0, 1, 127, 0, 0, 1, 0, 0];
     request[8..].copy_from_slice(&client_port.to_be_bytes());
     tcp.write_all(&request).await?;

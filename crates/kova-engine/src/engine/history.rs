@@ -1028,6 +1028,7 @@ mod tests {
             id: "plan".into(),
             name: "My plan".into(),
             source: Source::Remote {
+                backup_urls: vec![],
                 url: "https://provider.example/token".into(),
                 user_agent: None,
                 update_hours: 12,

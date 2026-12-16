@@ -11,12 +11,14 @@
 
 const PREFIX: &str = "kova-sealed:v1:";
 
-/// `text` sealed for storage, or as it is where sealing isn't available or fails.
-pub fn seal(text: &str) -> String {
-    match imp::seal(text.as_bytes()) {
-        Some(b) => format!("{PREFIX}{}", b64::encode(&b)),
-        None => text.to_string(),
+/// Plain text is only for platforms without sealing. A DPAPI failure must never
+/// replace a protected file with its plaintext contents.
+pub fn seal(text: &str) -> std::io::Result<String> {
+    if !available() {
+        return Ok(text.to_string());
     }
+    let bytes = imp::seal(text.as_bytes()).ok_or_else(|| std::io::Error::other("Windows could not encrypt the profile data. Nothing was saved"))?;
+    Ok(format!("{PREFIX}{}", b64::encode(&bytes)))
 }
 
 /// The text `stored` holds. `None` when it is sealed but can't be opened here (copied
@@ -100,7 +102,7 @@ mod tests {
     #[test]
     fn sealed_text_opens_and_plain_text_passes_through() {
         let url = "https://sub.example.com/T0kenForTests123";
-        let stored = seal(url);
+        let stored = seal(url).unwrap();
         if available() {
             assert!(is_sealed(&stored), "{stored}");
             assert!(!stored.contains("T0kenForTests123"));

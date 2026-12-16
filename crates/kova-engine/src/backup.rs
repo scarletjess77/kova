@@ -66,6 +66,13 @@ impl Backup {
         let mut authorities = 0;
         let mut stripped_bodies = Vec::with_capacity(self.profiles.len());
         for bp in &mut self.profiles {
+            // No profile can be written until the entire backup has been checked.
+            // Older profiles with just the original address need no new validation.
+            if let Source::Remote { url, backup_urls, .. } = &bp.profile.source
+                && !backup_urls.is_empty()
+            {
+                crate::engine::subscription_addresses(url, backup_urls)?;
+            }
             let mut stripped = None;
             if let Ok(parsed) = subscription::parse(&bp.body) {
                 // Older backups have no consent record. The format comes from the
@@ -210,7 +217,7 @@ mod tests {
         let profile = Profile {
             id: "abc123".into(),
             name: "Night Owl".into(),
-            source: Source::Remote { url: "https://sub.example.com/s/test".into(), user_agent: None, update_hours: 12, via_proxy: true, headers: vec![crate::store::Header { name: "X-Token".into(), value: "secret".into() }] },
+            source: Source::Remote { url: "https://sub.example.com/s/test".into(), backup_urls: vec!["https://mirror.example.com/secret".into()], user_agent: None, update_hours: 12, via_proxy: true, headers: vec![crate::store::Header { name: "X-Token".into(), value: "secret".into() }] },
             format: Format::Links,
             core: Default::default(),
             node_count: 1,
@@ -236,10 +243,10 @@ mod tests {
     fn encrypted_backup_needs_the_right_password() {
         let text = write(&sample(), Some("correct horse")).unwrap();
         assert!(needs_password(&text).unwrap());
-        assert!(!text.contains("sub.example.com"));
+        assert!(!text.contains("sub.example.com") && !text.contains("mirror.example.com"));
         assert!(read(&text, None).unwrap_err().to_string().contains("needs its password"));
         assert!(read(&text, Some("wrong")).unwrap_err().to_string().contains("password is wrong"));
-        assert_eq!(read(&text, Some("correct horse")).unwrap().profiles.len(), 1);
+        assert_eq!(read(&text, Some("correct horse")).unwrap().profiles[0].profile.source, sample().profiles[0].profile.source);
     }
 
     /// An older Kova reads a rule switched off as on, so a backup that holds one is of a

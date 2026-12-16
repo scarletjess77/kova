@@ -14,6 +14,28 @@ const UDP_RULES: Rule[] = [
   [/^Turn off TUN mode before testing UDP\. An active TUN connection can route the test through your current server\.$/, () => t('Turn off TUN mode before testing UDP. An active TUN connection can route the test through your current server.')],
 ];
 
+// Update notifications can contain provider secrets. Only return fixed translations
+// or a three-digit HTTP status. Never use friendly()'s raw fallback here.
+const SUBSCRIPTION_RULES: [RegExp, () => string][] = [
+  [/^the server took too long to answer$/i, () => t('The server took too long to answer')],
+  [/^could not connect to the server\. Check the address and your connection$/i, () => t('Could not connect to the server. Check the address and your connection')],
+  [/^the server sent something that is not a subscription$/i, () => t('The server sent something that is not a subscription')],
+  [/^the content has no proxies we can read$/i, () => t('No servers found in it. Check that it is a subscription or share links')],
+  [/^profile not found$/i, () => t('The profile was not found')],
+  [/^the profile was removed during the update$/i, () => t('The profile was removed during the update')],
+  [/^None of the subscription addresses returned a usable subscription$/, () => t('None of the subscription addresses returned a usable subscription')],
+];
+
+export function subscriptionFailure(error: unknown): string | null {
+  const message = (error instanceof Error ? error.message : typeof error === 'string' ? error : '').trim();
+  const status = /^the server answered ([1-5]\d{2})(?: [a-z][a-z0-9 .'-]*)?$/i.exec(message);
+  if (status) return serverStatus(status[1]);
+  for (const [pattern, translate] of SUBSCRIPTION_RULES) {
+    if (pattern.test(message)) return translate();
+  }
+  return null;
+}
+
 const RULES: Rule[] = [
   // Kova's own messages.
   // A profile Kova refuses as a whole. These come wrapped in the engine's general
@@ -29,13 +51,10 @@ const RULES: Rule[] = [
   [/^Windows denied access while preparing or starting the update installer\./, () => t('Windows denied access while preparing or starting the update installer. If a permission prompt appears when you retry, approve it.')],
   [/^An update is already in progress$/, () => t('An update is already in progress')],
   [/^This update can't be installed: /, () => t('This update can’t be installed: Kova can’t verify that only administrators can change its folder. Uninstall Kova keeping its data, then install the new version into Program Files')],
-  [/^the server took too long to answer$/i, () => t('The server took too long to answer')],
-  [/^could not connect to the server\. Check the address and your connection$/i, () => t('Could not connect to the server. Check the address and your connection')],
-  [/^the server sent something that is not a subscription$/i, () => t('The server sent something that is not a subscription')],
+  ...SUBSCRIPTION_RULES,
   [/^the routing data download broke off or arrived damaged\. Try again$/i, () => t('The routing data download broke off or arrived damaged. Try again')],
   [/^the server answered (\d{3})/i, (m) => serverStatus(m[1])],
   [/^GitHub answered (\d{3})/i, (m) => t('GitHub answered {status}. Try again later', { status: m[1] })],
-  [/^the content has no proxies we can read$/i, () => t('No servers found in it. Check that it is a subscription or share links')],
   [/Kova cannot apply all certificates in this Xray import\. Remove certificates from unsupported or unused TLS settings and try again$/, () => t('Kova cannot apply all certificates in this Xray import. Remove certificates from unsupported or unused TLS settings and try again')],
   [/^invalid Clash config: (.*)$/i, (m) => t('The Clash profile is invalid: {detail}', { detail: m[1] })],
   [/^the config is invalid: (.*)$/i, (m) => t('The config is invalid: {detail}', { detail: m[1] })],
@@ -47,8 +66,6 @@ const RULES: Rule[] = [
   [/^Kova's proxy port did not take the connection$/, () => t('Kova’s proxy port did not take the connection')],
   [/^Mihomo's log could not be read$/, () => t('Mihomo’s log could not be read')],
   [/^The active profile was removed\. Choose another one$/, () => t('The active profile was removed. Choose another one')],
-  [/^profile not found$/i, () => t('The profile was not found')],
-  [/^the profile was removed during the update$/i, () => t('The profile was removed during the update')],
   [/^Port (\d+) is already used by (?!another program\. )(.+?)\. Close it or choose another port in Settings/, (m) => t('Port {port} is already used by {program}. Close it or choose another port in Settings', { port: m[1], program: m[2] })],
   [/^Port (\d+) is already used by another program/, (m) => t('Port {port} is already used by another program. Close it or choose another port in Settings', { port: m[1] })],
   [/^Xray profiles also use the port above the proxy port/, () => t('Xray profiles also use the port above the proxy port; choose a proxy port below 65535')],

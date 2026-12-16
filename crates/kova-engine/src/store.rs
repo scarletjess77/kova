@@ -47,7 +47,7 @@ impl Paths {
 
     /// Save a profile's content, sealed where the system allows.
     pub fn write_body(&self, id: &str, text: &str) -> std::io::Result<()> {
-        write_atomic(&self.checked_body(id)?, crate::secret::seal(text).as_bytes())
+        write_atomic(&self.checked_body(id)?, crate::secret::seal(text)?.as_bytes())
     }
 
     /// Remove a profile's content, if it has any.
@@ -313,6 +313,9 @@ impl Settings {
 pub enum Source {
     Remote {
         url: String,
+        /// User-supplied alternatives, tried in order after the primary address.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        backup_urls: Vec<String>,
         #[serde(default)]
         user_agent: Option<String>,
         /// Hours between automatic updates; 0 = off.
@@ -390,7 +393,17 @@ impl ProfileIndex {
         let mut idx: Self = read_json(&paths.profiles_index());
         let mut unsealed = false;
         for p in &mut idx.profiles {
-            if let Source::Remote { url, headers, .. } = &mut p.source {
+            if let Source::Remote { url, backup_urls, headers, .. } = &mut p.source {
+                let count = backup_urls.len();
+                backup_urls.retain_mut(|backup| {
+                    unsealed |= crate::secret::available() && !crate::secret::is_sealed(backup);
+                    let Some(opened) = crate::secret::open(backup) else { return false };
+                    *backup = opened;
+                    true
+                });
+                if backup_urls.len() != count {
+                    p.warnings.insert(0, "A backup address could not be decrypted. Add it again".into());
+                }
                 for h in headers.iter_mut() {
                     unsealed |= crate::secret::available() && !crate::secret::is_sealed(&h.value);
                     h.value = crate::secret::open(&h.value).unwrap_or_default();
@@ -422,14 +435,20 @@ impl ProfileIndex {
     }
     /// Save the profiles with subscription addresses sealed.
     pub fn save(&self, paths: &Paths) -> Result<(), Error> {
+        self.save_with(paths, crate::secret::seal)
+    }
+
+    fn save_with(&self, paths: &Paths, seal: impl Fn(&str) -> std::io::Result<String>) -> Result<(), Error> {
         let mut sealed = Self { profiles: self.profiles.clone() };
         for p in &mut sealed.profiles {
-            if let Source::Remote { url, headers, .. } = &mut p.source {
-                if !url.is_empty() {
-                    *url = crate::secret::seal(url);
+            if let Source::Remote { url, backup_urls, headers, .. } = &mut p.source {
+                for address in std::iter::once(url).chain(backup_urls) {
+                    if !address.is_empty() {
+                        *address = seal(address)?;
+                    }
                 }
                 for h in headers.iter_mut() {
-                    h.value = crate::secret::seal(&h.value);
+                    h.value = seal(&h.value)?;
                 }
             }
         }
@@ -501,12 +520,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path()).unwrap();
         let url = "https://sub.example.com/T0kenForTests123";
+        let backup = "https://mirror.example.com/BackupToken123";
         let body = "vless://b831381d-6324-4d53-ad4f-8cda48b30811@203.0.113.1:443#A";
         // As an older Kova left them: plain text.
         let profile = Profile {
             id: "p1".into(),
             name: "P".into(),
-            source: Source::Remote { url: url.into(), user_agent: None, update_hours: 12, via_proxy: true, headers: Vec::new() },
+            source: Source::Remote { url: url.into(), backup_urls: vec![backup.into()], user_agent: None, update_hours: 12, via_proxy: true, headers: Vec::new() },
             format: kova_core::subscription::Format::Links,
             core: Default::default(),
             node_count: 1,
@@ -522,15 +542,54 @@ mod tests {
         std::fs::write(paths.profile_body("p2"), body).unwrap();
 
         let idx = ProfileIndex::load(&paths);
-        assert!(matches!(&idx.profiles[0].source, Source::Remote { url: u, .. } if u == url));
+        assert!(matches!(&idx.profiles[0].source, Source::Remote { url: u, backup_urls, .. } if u == url && backup_urls == &[backup]));
         assert_eq!(paths.read_body("p1").unwrap(), body);
         assert_eq!(paths.read_body("p2").unwrap(), body);
         if crate::secret::available() {
             let on_disk = std::fs::read_to_string(paths.profiles_index()).unwrap()
                 + &std::fs::read_to_string(paths.profile_body("p1")).unwrap()
                 + &std::fs::read_to_string(paths.profile_body("p2")).unwrap();
-            assert!(!on_disk.contains("T0kenForTests123") && !on_disk.contains("b831381d"), "{on_disk}");
+            assert!(!on_disk.contains("T0kenForTests123") && !on_disk.contains("BackupToken123") && !on_disk.contains("b831381d"), "{on_disk}");
         }
+    }
+
+    #[test]
+    fn sealing_failure_leaves_the_previous_index_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path()).unwrap();
+        let idx: ProfileIndex = serde_json::from_value(serde_json::json!({"profiles":[{
+            "id":"p1", "name":"Test", "format":"links",
+            "source":{"kind":"remote", "url":"https://sub.example", "backup_urls":["https://mirror.example"],
+                      "headers":[{"name":"X-Token", "value":"private"}]}
+        }]})).unwrap();
+        std::fs::write(paths.profiles_index(), "previous").unwrap();
+        for failing in ["https://sub.example", "https://mirror.example", "private"] {
+            let result = idx.save_with(&paths, |text| {
+                if text == failing { Err(std::io::Error::other("sealing failed")) } else { Ok("sealed".into()) }
+            });
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_to_string(paths.profiles_index()).unwrap(), "previous");
+        }
+    }
+
+    #[test]
+    fn old_sources_need_no_backup_addresses_and_unreadable_ones_are_skipped() {
+        let old: Source = serde_json::from_str(r#"{"kind":"remote","url":"https://sub.example"}"#).unwrap();
+        assert!(matches!(&old, Source::Remote { backup_urls, .. } if backup_urls.is_empty()));
+        assert!(!serde_json::to_string(&old).unwrap().contains("backup_urls"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path()).unwrap();
+        let index = serde_json::json!({"profiles":[{
+            "id":"p1", "name":"Test", "format":"links",
+            "source":{"kind":"remote", "url":"https://sub.example",
+                      "backup_urls":["kova-sealed:v1:!", "https://mirror.example"]}
+        }]});
+        write_json(&paths.profiles_index(), &index).unwrap();
+        let idx = ProfileIndex::load(&paths);
+        let p = &idx.profiles[0];
+        assert!(matches!(&p.source, Source::Remote { backup_urls, .. } if backup_urls == &["https://mirror.example"]));
+        assert_eq!(p.warnings, ["A backup address could not be decrypted. Add it again"]);
     }
 
     #[test]

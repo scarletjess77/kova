@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { api, errText, UDP_TEST_ENDPOINT, type NodeDetails } from '../lib/api';
-  import { t } from '../lib/i18n.svelte';
+  import { api, errText, UDP_TEST_ENDPOINT, type NodeDetails, type NodeDiagnosis } from '../lib/api';
+  import { t, tn } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
   import Icon from './Icon.svelte';
   import Modal from './Modal.svelte';
@@ -9,7 +9,8 @@
 
   const target = (() => ({ profileId: app.settings?.active_profile ?? '', name }))();
   let loaded = $state.raw<{ generation: number; details: NodeDetails | null; error: string | null } | null>(null);
-  let currentDetails = $derived(loaded?.generation === app.profileConfigGeneration ? loaded : null);
+  let sameTarget = $derived(!!target.profileId && app.settings?.active_profile === target.profileId && name === target.name);
+  let currentDetails = $derived(sameTarget && loaded?.generation === app.profileConfigGeneration ? loaded : null);
   let details = $derived(currentDetails?.details ?? null);
   let error = $derived(currentDetails?.error ?? null);
   // Only compare fields the engine marks public. Never keep raw config in the test cache.
@@ -26,11 +27,18 @@
   let udpBusy = $derived(app.udpTest?.kind === 'pending');
   let udpBlocked = $derived(udpBusy && !udpTest);
   let udpResult = $derived(udpTest?.kind === 'result' ? udpTest.result : null);
+  let checking = $state(false);
+  let restriction = $state<'tun' | 'kill' | 'dpi' | null>(null);
+  let diagnosis = $state.raw<NodeDiagnosis | null>(null);
+  let testBusy = $derived(udpBusy || app.diagnosingNode);
   // Rows whose secret is showing.
   let shown = $state<number[]>([]);
 
   $effect(() => {
+    if (!sameTarget) { onclose(); return; }
     const generation = app.profileConfigGeneration;
+    diagnosis = null;
+    checking = false;
     let current = true;
     const isCurrent = () => current && generation === app.profileConfigGeneration;
     loaded = null;
@@ -43,11 +51,49 @@
         if (isCurrent()) loaded = { generation, details: null, error: errText(e) };
       },
     );
-    return () => { current = false; };
+    return () => { current = false; checking = false; };
   });
 
+  async function checkConnection() {
+    if (!details || testBusy) return;
+    const generation = app.profileConfigGeneration;
+    const { tun_active, running, busy } = app.status;
+    const settings = app.settings;
+    if (tun_active || (!app.mobile && busy && settings?.core.tun.enabled)) restriction = 'tun';
+    else if (settings?.kill_switch && (running || busy)) restriction = 'kill';
+    else restriction = settings?.core.anti_dpi ? 'dpi' : null;
+    app.diagnosingNode = true;
+    checking = true;
+    diagnosis = null;
+    try {
+      const result = await api.diagnoseNode(target.profileId, target.name)
+        .catch(() => ({ status: 'unavailable', bytes: 0 } as const));
+      if (checking && sameTarget && generation === app.profileConfigGeneration) diagnosis = result;
+    } finally {
+      checking = false;
+      app.diagnosingNode = false;
+    }
+  }
+
+  function evidence(result: NodeDiagnosis) {
+    switch (result.status) {
+      case 'ok': return t('Download completed');
+      case 'dns': return t('DNS lookup failed');
+      case 'refused': return t('Connection refused');
+      case 'handshake': return t('Secure handshake failed');
+      case 'stalled': return t('Download stalled');
+      case 'timeout': return t('Connection check timed out');
+      case 'failed': return t('Connection check failed');
+      default:
+        if (restriction === 'tun') return t('Check unavailable while TUN mode is active.');
+        if (restriction === 'kill') return t('Check unavailable while the kill switch protects the connection.');
+        if (restriction === 'dpi') return t('Check unavailable while Anti-DPI is on.');
+        return t('Connection check unavailable');
+    }
+  }
+
   function testUdp() {
-    if (detailsKey !== null) void app.testNodeUdp(target.profileId, target.name, detailsKey);
+    if (!testBusy && detailsKey !== null) void app.testNodeUdp(target.profileId, target.name, detailsKey);
   }
 
   // The engine sends English labels; they can't be extracted from data, so each is
@@ -81,14 +127,32 @@
 </script>
 
 <Modal title={target.name} {onclose}>
+  {#if details}
+    <div class="udp" class:phone={app.mobile && !app.tv} class:tv={app.tv}>
+      <div class="udp-action">
+        <p id="node-check-endpoint" class="udp-endpoint muted">{t('Up to 32 KB from {endpoint}', { endpoint: 'speed.cloudflare.com' })}</p>
+        <button class="btn" class:busy={checking} aria-disabled={testBusy} aria-describedby={udpBusy ? 'node-check-endpoint node-udp-status' : 'node-check-endpoint node-check-status'} onclick={checkConnection}><Icon name="link" />{t('Check connection')}</button>
+      </div>
+      <div role="status" id="node-check-status">
+        {#if app.diagnosingNode}
+          <p class="udp-status muted">{checking ? t('Checking…') : t('A connection check is already running')}</p>
+        {:else if diagnosis}
+          <p class="udp-status">
+            <span class:ok={diagnosis.status === 'ok'} class:warn={diagnosis.status !== 'ok'}>{evidence(diagnosis)}</span>
+            {#if diagnosis.bytes > 0} · {tn(diagnosis.bytes, '{n} byte received', '{n} bytes received')}{/if}
+          </p>
+        {/if}
+      </div>
+    </div>
+  {/if}
   {#if details || udpBusy}
     <div class="udp" class:phone={app.mobile && !app.tv} class:tv={app.tv}>
       <div class="udp-action">
         <p id="node-udp-endpoint" class="udp-endpoint muted">{t('Test endpoint')} <bdi dir="ltr" class="mono">{udpResult?.endpoint ?? UDP_TEST_ENDPOINT}</bdi></p>
-        <button class="btn" class:busy={udpTest?.kind === 'pending'} aria-disabled={!details || udpBusy}
-          aria-describedby={udpBlocked ? 'node-udp-endpoint node-udp-blocked' : 'node-udp-endpoint'} onclick={testUdp}><Icon name="bolt" />{t('Test UDP')}</button>
+        <button class="btn" class:busy={udpTest?.kind === 'pending'} aria-disabled={!details || testBusy}
+          aria-describedby={details && app.diagnosingNode ? 'node-udp-endpoint node-check-status' : udpBlocked ? 'node-udp-endpoint node-udp-blocked' : 'node-udp-endpoint'} onclick={testUdp}><Icon name="bolt" />{t('Test UDP')}</button>
       </div>
-      <div role="status">
+      <div role="status" id="node-udp-status">
         {#if udpTest?.kind === 'pending'}
           <p class="udp-status muted">{t('Testing UDP…')}</p>
         {:else if udpBlocked}
@@ -170,7 +234,7 @@
   .udp-action, .udp-metrics { display: flex; flex-wrap: wrap; gap: 8px 16px; }
   .udp-action { align-items: center; }
   .udp-endpoint { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
-  .udp .btn { height: auto; min-height: 32px; }
+  .udp .btn { height: auto; min-height: 32px; white-space: normal; }
   .udp.phone .btn { min-height: 40px; }
   .udp.tv .btn { min-height: 44px; }
   .udp .btn[aria-disabled='true'] { opacity: .55; cursor: default; }

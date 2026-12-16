@@ -174,7 +174,7 @@ async fn backup_acceptance_cannot_grant_remote_xray_authorities() {
     let local = e.add_profile(LINK, Some("Local template".into())).await.unwrap();
     let mut remote = local.clone();
     remote.id = "remote".into();
-    remote.source = Source::Remote { url: "https://example.com/sub".into(), user_agent: None, update_hours: 12, via_proxy: true, headers: vec![] };
+    remote.source = Source::Remote { url: "https://example.com/sub".into(), backup_urls: vec![], user_agent: None, update_hours: 12, via_proxy: true, headers: vec![] };
     let body = r#"{"outbounds":[{"protocol":"masque","tag":"Remote","settings":{"address":"example.com","port":443},"streamSettings":{"tlsSettings":{"certificates":[{"usage":"verify","certificate":["remote root"]}]}}}]}"#;
     let restore = Backup {
         kova: "0.5.0".into(), created: 1, settings: e.settings(), profiles: vec![
