@@ -115,8 +115,16 @@ pub fn details(n: &Node) -> NodeDetails {
     f.plain(label::NAME, n.name.clone());
     f.plain(label::PROTOCOL, n.protocol_label());
     f.plain(label::SERVER, n.server.clone());
-    f.plain(label::PORT, n.port.to_string());
-    transport(&mut f, &n.transport);
+    if let Protocol::Other { kind, raw } = &n.protocol
+        && kind == "mieru"
+    {
+        let range = raw.get("port-range").and_then(Value::as_str).filter(|s| !s.is_empty());
+        f.plain(label::PORT, range.map_or_else(|| n.port.to_string(), str::to_owned));
+        f.plain(label::TRANSPORT, n.transport_label());
+    } else {
+        f.plain(label::PORT, n.port.to_string());
+        transport(&mut f, &n.transport);
+    }
     if let Some(tls) = &n.tls {
         security(&mut f, tls);
     }
@@ -388,6 +396,26 @@ mod tests {
         let d = details(&n);
         let extra = &get(&d, "Extra settings")[0].value;
         assert!(!extra.contains("dl-secret") && extra.contains(MASK) && extra.contains("100-1000"), "{extra}");
+    }
+
+    #[test]
+    fn mieru_shows_transport_and_range_and_masks_the_password() {
+        let link = parse_link("mierus://alice:privatepw@h?profile=Example&port=8000-8010&protocol=UDP").unwrap();
+        let native = kova_core::clash::from_clash(&serde_json::json!({
+            "name": "Native", "type": "mieru", "server": "h", "port": 443, "transport": "TCP",
+            "username": "alice", "password": "privatepw", "udp": true
+        })).unwrap();
+        assert_eq!(link.port, 8000);
+        for (node, port, transport) in [(link, "8000-8010", "UDP"), (native, "443", "TCP")] {
+            let d = details(&node);
+            assert_eq!(get(&d, "Port")[0].value, port);
+            assert_eq!(get(&d, "Transport")[0].value, transport);
+            assert_eq!(get(&d, "UDP")[0].value, "Yes");
+            assert!(d.fields.iter().all(|f| !f.value.contains("privatepw")));
+            let shown = d.raw.unwrap();
+            assert!(!shown.contains("privatepw"));
+            assert_eq!(serde_json::from_str::<Value>(&shown).unwrap()["password"], MASK);
+        }
     }
 
     #[test]

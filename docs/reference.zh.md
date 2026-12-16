@@ -159,7 +159,9 @@
 - **其他设备**：显示一个二维码和你局域网中的地址。同一 Wi-Fi 下的手机打开该页面、粘贴订阅，Kova 就会添加它。该页面只能用一次，有效期 10 分钟。在 Android TV 上它是默认标签页。
 - **名称**（可选）：留空则取自订阅。
 
-它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 订阅，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`（`hy2`）、`tuic`、`wireguard`、`anytls`、`socks` 和 `naive+https` 分享链接。Kova 还能打开 `kova://` 链接，它会填好这个对话框；仍需你按 **导入**。
+它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 订阅，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`（`hy2`）、`tuic`、`mierus`、`wireguard`、`anytls`、`socks` 和 `naive+https` 分享链接。Kova 还能打开 `kova://` 链接，它会填好这个对话框；仍需你按 **导入**。
+
+Mieru 仅支持导入 `mierus://` 简易链接，使用 Mihomo 内核。链接中必须包含用户名、密码和 `profile`。Kova 按顺序将第一个 `port` 与第一个 `protocol` 配对，第二个与第二个配对，依此类推，每对生成一台服务器。例如，`port=443&port=8000-8010&protocol=TCP&protocol=UDP` 会生成两台服务器，一台使用 TCP 端口 443，另一台使用 UDP 端口范围 8000–8010。每条链接最多包含 64 组端口与传输协议配对，每次导入的所有 Mieru 链接合计最多包含 65,535 个端口。端口范围内的每个端口单独计数，重复出现的端口重复计数。如果添加某条链接会超出任一限制，Kova 会跳过整条链接。可省略 `mtu`，也可设为 `0` 或 `1400`。不支持其他 MTU 值或 `mieru://` 完整链接。
 
 订阅最大 20 MB。当它来自链接时，如果服务商给出了名称和更新间隔，Kova 会采用（默认 12 小时）。
 

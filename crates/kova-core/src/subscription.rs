@@ -45,6 +45,8 @@ pub struct Parsed {
 pub enum ParseError {
     #[error("the content has no proxies we can read")]
     Empty,
+    #[error("invalid Mieru link: {0}")]
+    Mieru(String),
     #[error("invalid Clash config: {0}")]
     Clash(String),
     #[error("Kova cannot apply all certificates in this Xray import. Remove certificates from unsupported or unused TLS settings and try again")]
@@ -94,11 +96,26 @@ pub fn parse(body: &str) -> Result<Parsed, ParseError> {
     let text = decoded.as_deref().unwrap_or(body);
     let mut nodes = Vec::new();
     let mut warnings = Vec::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        match links::parse_link(line) {
-            Ok(n) => nodes.push(n),
-            Err(e) => warnings.push(format!("{}: {e}", truncate(line, 48))),
+    // Profiles and reports display at most 20 warnings, including the summary.
+    const MAX_LINE_WARNINGS: usize = 20;
+    let mut omitted = 0usize;
+    let mut budget = crate::mieru::Budget::default();
+    let mut lines = text.lines().map(str::trim).enumerate().filter(|(_, l)| !l.is_empty() && !l.starts_with('#')).peekable();
+    while let Some((index, line)) = lines.next() {
+        match links::parse_line(line, &mut budget) {
+            Ok(entries) => nodes.extend(entries),
+            Err(links::LinkError::Invalid { scheme: "Mieru", reason }) if nodes.is_empty() && warnings.is_empty() && lines.peek().is_none() => {
+                return Err(ParseError::Mieru(reason));
+            }
+            Err(_) if warnings.len() >= MAX_LINE_WARNINGS => omitted += 1,
+            // Even the first few characters or a malformed scheme can contain credentials.
+            Err(links::LinkError::Scheme(_)) => warnings.push(format!("Line {}: unsupported link type", index + 1)),
+            Err(e) => warnings.push(format!("Line {}: {e}", index + 1)),
         }
+    }
+    if omitted != 0 {
+        warnings.pop();
+        warnings.push(format!("+{} more skipped lines", omitted + 1));
     }
     finish(Format::Links, &mut nodes, warnings)
 }
@@ -233,10 +250,6 @@ fn looks_like_clash(body: &str) -> bool {
     body.lines().any(|l| l.starts_with("proxies:") || l.starts_with("proxy-providers:") || l.starts_with("proxy-groups:"))
 }
 
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
-}
-
 /// The `subscription-userinfo` response header: `upload=1; download=2; total=3; expire=4`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UserInfo {
@@ -291,6 +304,35 @@ mod tests {
         assert_eq!(p.nodes.len(), 2);
         assert_eq!(p.nodes[1].name, "One 2");
         assert_eq!(p.warnings.len(), 1);
+    }
+
+    #[test]
+    fn bad_ports_are_private_and_repeated_warnings_are_bounded() {
+        let bad = "socks5://user:secret";
+        assert_eq!(links::parse_link(bad).unwrap_err().to_string(), "invalid SOCKS link: bad port");
+        let body = format!("{bad}\n{}trojan://pw@h:443#ok", "mieru://secret\n".repeat(1000));
+        let parsed = parse(&body).unwrap();
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.warnings.len(), 20);
+        assert_eq!(parsed.warnings[0], "Line 1: invalid SOCKS link: bad port");
+        assert!(parsed.warnings[18].starts_with("Line 19: invalid Mieru link: "));
+        assert_eq!(parsed.warnings[19], "+982 more skipped lines");
+        assert!(parsed.warnings.iter().all(|w| !w.contains("secret") && !w.contains("user")));
+    }
+
+    #[test]
+    fn warning_summary_only_replaces_the_twentieth_when_there_are_more() {
+        let warnings = |count| {
+            let body = format!("{}trojan://pw@h:443#ok", "bad\n".repeat(count));
+            parse(&base64::engine::general_purpose::STANDARD.encode(body)).unwrap().warnings
+        };
+        let twenty = warnings(20);
+        assert_eq!(twenty.len(), 20);
+        assert_eq!(twenty[19], "Line 20: not a share link");
+        let more = warnings(21);
+        assert_eq!(more.len(), 20);
+        assert_eq!(more[..19], twenty[..19]);
+        assert_eq!(more[19], "+2 more skipped lines");
     }
 
     #[test]

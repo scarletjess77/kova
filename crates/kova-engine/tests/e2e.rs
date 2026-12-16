@@ -2207,6 +2207,92 @@ async fn counted(port: u16) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsi
     (front, count)
 }
 
+/// Keep both cores separate from the app and its health checks. After shared core
+/// setup, all traffic uses numeric loopback addresses (no DNS).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads cores and runs real processes"]
+async fn mierus_link_carries_http_over_tcp() {
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+
+    let cache = ensure_cores().await;
+    let version = cores::installed_version(&cache, CoreKind::Mihomo).expect("need cached Mihomo in target/test-cores");
+    assert_eq!(version.trim_start_matches('v'), cores::pinned_tag(CoreKind::Mihomo).trim_start_matches('v'));
+    let mihomo = cores::binary_path(&cache, CoreKind::Mihomo);
+    let command = |dir: &std::path::Path, config: serde_json::Value| {
+        let file = dir.join("config.yaml");
+        std::fs::write(&file, config.to_string()).unwrap();
+        let mut cmd = tokio::process::Command::new(&mihomo);
+        cmd.current_dir(dir).arg("-d").arg(dir).arg("-f").arg(file).kill_on_drop(true);
+        cmd
+    };
+    let tcp_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let target = target_server().await;
+    let route = |via: &str| format!("AND,((NETWORK,TCP),(IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT,{target})),{via}");
+    let password = uuid::Uuid::new_v4().simple();
+    let server_dir = tempfile::tempdir().unwrap();
+    let port = tcp_port();
+    let mut server = command(server_dir.path(), json!({
+        "mode": "rule",
+        "listeners": [{
+            "name": "local-mieru", "type": "mieru", "listen": "127.0.0.1", "port": port,
+            "transport": "TCP", "users": { "kova": format!("test@{password}") }
+        }],
+        "rules": [route("DIRECT"), "MATCH,REJECT"]
+    })).spawn().unwrap();
+    listening(&mut server, &[port]).await;
+
+    // Only the imported TCP outbound knows the relay port. Readiness probes go
+    // straight to the listeners so a direct HTTP request cannot satisfy the count.
+    let (relay, connections) = counted(port).await;
+    let link = format!(
+        "mierus://k%6Fva:test%40{password}@127.0.0.1?profile=Example&port={relay}&port=8000-8010&protocol=TCP&protocol=UDP&mtu=1400"
+    );
+    let parsed = kova_core::subscription::parse(&link).unwrap();
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let [first, second] = parsed.nodes.as_slice() else { panic!("expected both Mieru endpoints") };
+    let tcp = kova_core::clash::to_clash(first);
+    let udp = kova_core::clash::to_clash(second);
+    for endpoint in [&tcp, &udp] {
+        assert_eq!(endpoint["type"], "mieru");
+        assert_eq!(endpoint["server"], "127.0.0.1");
+        assert_eq!(endpoint["username"], "kova");
+        assert_eq!(endpoint["password"], format!("test@{password}"));
+        assert_eq!(endpoint["udp"], true);
+    }
+    assert_eq!(tcp["transport"], "TCP");
+    assert_eq!(tcp["port"], relay);
+    assert!(tcp.get("port-range").is_none());
+    assert_eq!(udp["transport"], "UDP");
+    assert_eq!(udp["port-range"], "8000-8010");
+    assert!(udp.get("port").is_none());
+
+    // Validate the pair together, but never start a core with the UDP range.
+    let client_dir = tempfile::tempdir().unwrap();
+    let check = command(client_dir.path(), json!({ "proxies": [tcp, udp] })).arg("-t").output().await.unwrap();
+    assert!(check.status.success(), "{}{}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
+
+    let proxy = tcp_port();
+    let mut client = command(client_dir.path(), json!({
+        "mode": "rule",
+        "listeners": [{ "name": "local-http", "type": "http", "listen": "127.0.0.1", "port": proxy }],
+        "proxies": [tcp],
+        "rules": [route(&first.name), "MATCH,REJECT"]
+    })).spawn().unwrap();
+    listening(&mut client, &[proxy]).await;
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{proxy}")).unwrap())
+        .timeout(Duration::from_secs(10))
+        .build().unwrap();
+    let response = http.get(format!("http://127.0.0.1:{target}/")).send().await.unwrap().error_for_status().unwrap();
+    assert_eq!(response.text().await.unwrap(), "hello from target");
+    assert!(connections.load(Ordering::SeqCst) > 0, "HTTP bypassed the Mieru listener");
+    client.kill().await.unwrap();
+    server.kill().await.unwrap();
+}
+
 /// Disconnecting with "keep direct connections alive": the core stays in Direct mode for
 /// the connections that already went direct, also through a group, the proxied ones end at
 /// once, nothing contacts the server any more (health checks, the profile's own listener,

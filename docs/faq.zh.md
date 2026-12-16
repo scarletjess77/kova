@@ -14,7 +14,9 @@
 打开 **配置**，点击 **添加配置**，粘贴订阅链接或分享链接，点击 **导入**。然后在 **仪表盘** 上按电源按钮。首次启动时，仪表盘会问 **你在哪里？**，以便本地网站直连。
 
 ### 怎么从其他应用导入？
-从那个应用复制订阅链接或分享链接，粘贴到 **添加配置 → 链接**（或使用 **剪贴板**）。Kova 能读取 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 列表，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`、`tuic`、`wireguard`、`anytls`、`socks` 和 `naive+https` 链接。在手机上可使用 **二维码** 或 **其他设备**。
+从那个应用复制订阅链接或分享链接，粘贴到 **添加配置 → 链接**（或使用 **剪贴板**）。Kova 能读取 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 列表，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`、`tuic`、`mierus`、`wireguard`、`anytls`、`socks` 和 `naive+https` 链接。在手机上可使用 **二维码** 或 **其他设备**。
+
+导入 Mieru 时，请使用 `mierus://` 简易链接。Kova 会为每组端口（或端口范围）与传输协议（TCP 或 UDP）添加一台服务器。不支持 `mieru://` 完整链接或自定义 MTU。
 
 ### 我所在的地方 GitHub 被封锁了，还能用 Kova 吗？
 可以。安装包自带内核和标准路由数据。如果路由数据无法下载，Kova 会先在不使用相关规则的情况下连接，通过服务器下载数据，然后带着全部规则重启连接。配置也可以经代理获取（**通过代理更新**）。

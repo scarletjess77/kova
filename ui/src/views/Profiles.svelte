@@ -2,7 +2,7 @@
   import { openUrl } from '@tauri-apps/plugin-opener';
   import { api, COMBINED, type CorePreference, type Profile } from '../lib/api';
   import { subscriptionFailure } from '../lib/errors';
-  import { daysUntil, fmtAgo, fmtDate } from '../lib/format';
+  import { daysUntil, fmtAgo, fmtDate, warningCount } from '../lib/format';
   import { t, tn } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
   import EditorModal from '../components/EditorModal.svelte';
@@ -306,7 +306,7 @@
           {/if}
           {#if sel.announce}<p class="announce"><b>{t('From the provider')}:</b> <span class="selectable">{sel.announce}</span></p>{/if}
           {#if sel.warnings.length}
-            <details class="warn-box"><summary>{tn(sel.warnings.length, '{n} entry skipped or changed', '{n} entries skipped or changed')}</summary>
+            <details class="warn-box"><summary>{tn(warningCount(sel), '{n} entry skipped or changed', '{n} entries skipped or changed')}</summary>
               <ul>{#each sel.warnings.slice(0, 20) as w, i (i)}<li class="mono">{w}</li>{/each}</ul></details>
           {/if}
           <div class="actions">

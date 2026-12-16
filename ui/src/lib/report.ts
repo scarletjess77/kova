@@ -3,6 +3,7 @@
 
 import { getVersion } from '@tauri-apps/api/app';
 import { api, type Check } from './api';
+import { warningCount } from './format';
 import { app } from './state.svelte';
 
 /** Addresses that say nothing about who or where: this device, home networks, and the
@@ -42,7 +43,7 @@ export async function buildReport(checks?: Check[] | null): Promise<string> {
       `Routing data: ${c.geodata.kind} · presets: ${c.presets.join(', ') || 'none'} · own rules: ${c.custom_rules.length} · smart routing ${c.smart_routing ? 'on' : 'off'} · auto-switch ${set.auto_switch ? 'on' : 'off'}`,
     );
   }
-  if (p) lines.push(`Profile: ${p.format}, ${p.node_count} nodes, core ${p.core}, ${p.source.kind}${p.warnings.length ? `, ${p.warnings.length} entries skipped` : ''}`);
+  if (p) lines.push(`Profile: ${p.format}, ${p.node_count} nodes, core ${p.core}, ${p.source.kind}${p.warnings.length ? `, ${warningCount(p)} entries skipped` : ''}`);
   if (checks?.length) {
     lines.push('', 'Checks:');
     for (const c of checks) {

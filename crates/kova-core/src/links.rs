@@ -1,5 +1,5 @@
 //! Share links: `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `tuic://`,
-//! `wireguard://`, `anytls://`, `socks://`, in both directions.
+//! `wireguard://`, `anytls://`, `socks://`, in both directions. Mieru simple links are import-only.
 
 use std::collections::HashMap;
 
@@ -24,8 +24,17 @@ fn invalid(scheme: &'static str, reason: impl Into<String>) -> LinkError {
 
 /// Parse one share link into a [`Node`].
 pub fn parse_link(s: &str) -> Result<Node, LinkError> {
+    let mut nodes = parse_line(s, &mut crate::mieru::Budget::default())?;
+    if nodes.len() != 1 {
+        return Err(invalid("Mieru", "multiple bindings require subscription import"));
+    }
+    Ok(nodes.remove(0))
+}
+
+/// One subscription line can describe multiple Mieru port bindings.
+pub(crate) fn parse_line(s: &str, budget: &mut crate::mieru::Budget) -> Result<Vec<Node>, LinkError> {
     let s = s.trim();
-    let (scheme, _) = s.split_once("://").ok_or(LinkError::NotALink)?;
+    let (scheme, rest) = s.split_once("://").ok_or(LinkError::NotALink)?;
     match scheme.to_ascii_lowercase().as_str() {
         "vless" => parse_vless(s),
         "vmess" => parse_vmess(s),
@@ -37,12 +46,21 @@ pub fn parse_link(s: &str) -> Result<Node, LinkError> {
         "anytls" => parse_anytls(s),
         "socks" | "socks5" => parse_socks(s),
         "naive+https" | "naive" => parse_naive(s),
+        "mierus" => return crate::mieru::parse(rest, budget).map_err(|reason| invalid("Mieru", reason)),
+        "mieru" => Err(invalid("Mieru", "full mieru:// profiles are unsupported. Use a simple mierus:// link")),
         other => Err(LinkError::Scheme(other.to_string())),
     }
+    .map(|node| vec![node])
 }
 
 /// Rewrite only the query value that supplied the parsed XHTTP options.
 pub(crate) fn without_certificate_authorities(line: &str) -> Option<(usize, String)> {
+    // Mieru cannot carry XHTTP settings. Never expand its bindings again outside
+    // the subscription's shared import budget.
+    let (scheme, _) = line.trim_start().split_once(':')?;
+    if scheme.eq_ignore_ascii_case("mierus") || scheme.eq_ignore_ascii_case("mieru") {
+        return None;
+    }
     let Transport::Xhttp { extra: Some(mut extra), .. } = parse_link(line).ok()?.transport else { return None };
     let count = crate::xray_json::remove_certificate_authorities(&mut extra);
     if count == 0 {
@@ -86,7 +104,7 @@ impl Uri {
             return Ok(443);
         }
         let first: String = self.port_spec.chars().take_while(|c| c.is_ascii_digit()).collect();
-        first.parse().map_err(|_| invalid(scheme, format!("bad port `{}`", self.port_spec)))
+        first.parse().map_err(|_| invalid(scheme, "bad port"))
     }
 
     /// Case-insensitive query lookup over several aliases; empty values count as absent.

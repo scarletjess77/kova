@@ -1593,9 +1593,9 @@ fn rule_field(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.contains(',') && !name.contains(char::is_control)
 }
 
-fn rule_server_name(name: &str) -> bool {
+pub(crate) fn rule_server_name(name: &str) -> bool {
     rule_field(name)
-        && ![PROXY, AUTO, FALLBACK, "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", ANTI_DPI_PROXY]
+        && ![PROXY, AUTO, FALLBACK, "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE", "GLOBAL", ANTI_DPI_PROXY]
             .iter().any(|reserved| reserved.eq_ignore_ascii_case(name))
         && !name.starts_with(COUNTRY)
         && !name.ends_with(" · fastest")

@@ -12,6 +12,7 @@ pub mod geodata;
 pub mod gen_xray;
 pub mod links;
 pub mod lookup;
+mod mieru;
 pub mod model;
 pub mod options;
 pub mod rule_target;

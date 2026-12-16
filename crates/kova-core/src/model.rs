@@ -339,6 +339,10 @@ impl Node {
                 }
             }
             Protocol::Wireguard { .. } => parts.push("UDP".into()),
+            Protocol::Other { kind, raw } if kind == "mieru" => {
+                let udp = raw.get("transport").and_then(serde_json::Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("UDP"));
+                parts.push(if udp { "UDP" } else { "TCP" }.into());
+            }
             Protocol::Shadowsocks { method, plugin, .. } => {
                 parts.push(method.clone());
                 if let Some(p) = plugin {
@@ -376,18 +380,21 @@ fn capitalise(s: &str) -> String {
 /// Make node names unique within a list, appending ` 2`, ` 3`, ... to repeats.
 /// Cores address nodes by name, so duplicates would silently shadow each other.
 pub fn dedupe_names(nodes: &mut [Node]) {
-    let mut used = std::collections::HashSet::new();
+    // Remember the next suffix so repeated bindings across links take linear time.
+    let mut used = std::collections::HashMap::<&str, usize>::new();
     for n in nodes.iter_mut() {
         if n.name.trim().is_empty() {
             n.name = format!("{}:{}", n.server, n.port);
         }
-        if used.contains(&n.name) {
-            let mut i = 2;
-            while used.contains(&format!("{} {i}", n.name)) {
+        if let Some(mut i) = used.get(n.name.as_str()).copied() {
+            while used.contains_key(format!("{} {i}", n.name).as_str()) {
                 i += 1;
+            }
+            if let Some(next) = used.get_mut(n.name.as_str()) {
+                *next = i + 1;
             }
             n.name = format!("{} {i}", n.name);
         }
-        used.insert(n.name.clone());
+        used.insert(&n.name, 2);
     }
 }

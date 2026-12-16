@@ -1,4 +1,16 @@
+import type { Profile } from './api';
 import { t, tn } from './i18n.svelte';
+
+/** Capped link imports replace the last warning with the number left out. */
+export function warningCount({ format, warnings }: Pick<Profile, 'format' | 'warnings'>): number {
+  if (format !== 'links' || warnings.length < 20) return warnings.length;
+  const summary = /^\+([1-9]\d*) more skipped lines$/.exec(warnings[warnings.length - 1]);
+  if (!summary) return warnings.length;
+  const omitted = Number(summary[1]);
+  if (!Number.isSafeInteger(omitted) || omitted < 2) return warnings.length;
+  const total = warnings.length - 1 + omitted;
+  return Number.isSafeInteger(total) ? total : warnings.length;
+}
 
 export function fmtBytes(b: number): string {
   const u = ['B', 'KB', 'MB', 'GB', 'TB'];

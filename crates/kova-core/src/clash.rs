@@ -91,7 +91,11 @@ pub fn from_clash(p: &Value) -> Result<Node, String> {
     let name = s(p, "name").ok_or("proxy without a name")?;
     let kind = s(p, "type").ok_or_else(|| format!("{name}: missing type"))?.to_ascii_lowercase();
     let server = s(p, "server").unwrap_or_default();
-    let port: u16 = s(p, "port").and_then(|x| x.parse().ok()).unwrap_or(0);
+    let mut port: u16 = s(p, "port").and_then(|x| x.parse().ok()).unwrap_or(0);
+    // Mihomo uses the first port as the endpoint address, but still needs the range verbatim.
+    if kind == "mieru" && port == 0 {
+        port = p.get("port-range").and_then(Value::as_str).and_then(crate::mieru::range_start).unwrap_or(0);
+    }
     let udp = p.get("udp").map(|_| b(p, "udp")).unwrap_or(true);
     let need = |k: &str| s(p, k).ok_or_else(|| format!("{name}: missing `{k}`"));
     let (protocol, transport, tls) = match kind.as_str() {

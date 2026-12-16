@@ -159,7 +159,9 @@ The dialog has tabs:
 - **Another device**: shows a QR code and an address on your local network. A phone on the same Wi-Fi opens the page, pastes the subscription, and Kova adds it. The page works once and for 10 minutes. It is the default tab on Android TV.
 - **Name** (optional): taken from the subscription if empty.
 
-It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 subscriptions, and share links of `vless`, `vmess`, `trojan`, `ss`, `hysteria2` (`hy2`), `tuic`, `wireguard`, `anytls`, `socks` and `naive+https`. Kova also opens `kova://` links, which fill in this dialog; you still press **Import**.
+It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 subscriptions, and share links of `vless`, `vmess`, `trojan`, `ss`, `hysteria2` (`hy2`), `tuic`, `mierus`, `wireguard`, `anytls`, `socks` and `naive+https`. Kova also opens `kova://` links, which fill in this dialog; you still press **Import**.
+
+Mieru import supports only simple `mierus://` links for Mihomo. Include a username, password and `profile`. Kova pairs each `port` with the `protocol` in the same position and creates one server per pair. For example, `port=443&port=8000-8010&protocol=TCP&protocol=UDP` creates two servers, one using TCP on port 443 and one using UDP on ports 8000–8010. Kova allows up to 64 port/transport pairs per link and 65,535 ports across all Mieru links in one import. Each port in a range counts separately, and repeated ports count again. Kova skips the entire link if adding it would exceed either limit. Omit `mtu` or set it to `0` or `1400`. Other MTU values and full `mieru://` links are unsupported.
 
 A subscription must be at most 20 MB. When it comes from a link, Kova takes the name and update interval from the provider if given (default 12 hours).
 
