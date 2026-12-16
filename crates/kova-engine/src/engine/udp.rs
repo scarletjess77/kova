@@ -15,6 +15,11 @@ use crate::node_diagnosis::{self, DiagnosisStatus, NodeDiagnosis};
 use crate::process::LineSink;
 use crate::udp_probe::{self, REPLY_TIMEOUT_MS, STUN_ENDPOINT, STUN_HOST, STUN_PORT, UdpTest, UdpTestStatus};
 
+mod speed;
+
+pub(super) use speed::SpeedRuns;
+use crate::NodeSpeed;
+
 const START_LIMIT: Duration = Duration::from_secs(4);
 const DNS_LIMIT: Duration = Duration::from_secs(3);
 const USER: &str = kova_core::options::LOCAL_USER;
@@ -44,7 +49,7 @@ impl Interruption {
 }
 
 enum Server {
-    Clash { profile: String, name: String },
+    Clash { profile: Arc<str>, name: String },
     Generated { node: Box<Node>, core: CoreKind, approved_authorities: bool },
 }
 
@@ -204,7 +209,7 @@ impl Engine {
             if runs_clash_config(&profile) {
                 // A provider-only server has no inline entry. Do not fetch any provider
                 // or let the helper silently select a group member.
-                return Ok(Some(Server::Clash { profile: body, name: name.into() }));
+                return Ok(Some(Server::Clash { profile: body.into(), name: name.into() }));
             }
             let approved = self.approved_xray_body(&profile, &body);
             (nodes_for_profile(&body, approved)?, effective_core(profile.core), approved)
@@ -214,20 +219,26 @@ impl Engine {
         if matching.next().is_some() {
             return Ok(None);
         }
+        Ok(Server::generated(node, pref, approved_authorities, udp))
+    }
+}
+
+impl Server {
+    fn generated(node: Node, pref: CorePreference, approved_authorities: bool, udp: bool) -> Option<Self> {
         if matches!(node.protocol, Protocol::Http { .. } | Protocol::Naive { .. }) {
-            return Ok(None);
+            return None;
         }
         let plan = compat::plan(std::slice::from_ref(&node), pref);
         if !plan.dropped.is_empty() || !plan.shoes.is_empty() {
-            return Ok(None);
+            return None;
         }
         let core = if plan.needs_sidecar() { CoreKind::Xray } else { plan.front };
         // Xray's outbound generator cannot carry over Mihomo's UDP opt-out or reproduce
         // a per-launch insecure TLS pin without an extra network probe.
         if core == CoreKind::Xray && (udp && !node.udp || node.tls.as_ref().is_some_and(|tls| tls.insecure && tls.pin.is_none() && tls.reality.is_none())) {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Server::Generated { node: Box::new(node), core, approved_authorities }))
+        Some(Self::Generated { node: Box::new(node), core, approved_authorities })
     }
 }
 
@@ -442,10 +453,27 @@ async fn explain_empty(mut result: NodeDiagnosis, mut evidence: mpsc::Receiver<D
 
 async fn run_diagnosis(
     server: &Server, bin: &Path, runtime: &Path, target: IpAddr,
-    mut interruption: watch::Receiver<Interruption>, mut cancelled: oneshot::Receiver<()>,
+    interruption: watch::Receiver<Interruption>, mut cancelled: oneshot::Receiver<()>,
 ) -> Result<NodeDiagnosis> {
-    let unavailable = NodeDiagnosis::empty(DiagnosisStatus::Unavailable);
-    let proxy = test_port()?;
+    let result = run_tcp_probe(server, bin, runtime, target, interruption, &mut cancelled, TcpProbe::Diagnosis).await?;
+    Ok(NodeDiagnosis { status: result.status, bytes: result.bytes })
+}
+
+enum TcpProbe {
+    Diagnosis,
+    Speed,
+}
+
+async fn run_tcp_probe(
+    server: &Server, bin: &Path, runtime: &Path, target: IpAddr,
+    mut interruption: watch::Receiver<Interruption>, cancelled: &mut oneshot::Receiver<()>, probe: TcpProbe,
+) -> Result<NodeSpeed> {
+    let unavailable = NodeSpeed::empty(DiagnosisStatus::Unavailable);
+    let proxy = match test_port() {
+        Ok(proxy) => proxy,
+        Err(_) if matches!(probe, TcpProbe::Speed) => return Ok(unavailable),
+        Err(err) => return Err(err),
+    };
     let password = uuid::Uuid::new_v4().simple().to_string();
     let Some(config) = server.diagnosis_config(proxy, &password, target) else { return Ok(unavailable) };
     if interruption.has_changed().unwrap_or(true) || !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
@@ -453,18 +481,32 @@ async fn run_diagnosis(
     }
 
     let (tx, evidence) = mpsc::channel(1);
-    let (mut core, ready, _scratch) = start_test_core(server.core(), bin, runtime, proxy, &config, Some(tx))?;
+    // A setup failure before spawn affects only this server. A failed reap below
+    // must stop the batch because the previous child may still be running.
+    let (mut core, ready, _scratch) = match start_test_core(server.core(), bin, runtime, proxy, &config, Some(tx)) {
+        Ok(started) => started,
+        Err(_) if matches!(probe, TcpProbe::Speed) => return Ok(unavailable),
+        Err(err) => return Err(err),
+    };
     let result = tokio::select! {
         biased;
         _ = interruption.changed() => unavailable,
-        _ = &mut cancelled => unavailable,
+        _ = cancelled => unavailable,
         result = async {
             let Ok(tcp) = listener_ready(&mut core, proxy, &ready).await else { return unavailable };
-            let result = node_diagnosis::download(tcp, proxy, &password, target).await;
+            let mut result = match probe {
+                TcpProbe::Diagnosis => {
+                    let result = node_diagnosis::download(tcp, proxy, &password, target).await;
+                    NodeSpeed { status: result.status, bytes: result.bytes, mbps: None }
+                }
+                TcpProbe::Speed => node_diagnosis::speed(tcp, proxy, &password, target).await,
+            };
             if core.exited().is_some() {
                 return unavailable;
             }
-            explain_empty(result, evidence).await
+            let summary = NodeDiagnosis { status: result.status, bytes: result.bytes };
+            result.status = explain_empty(summary, evidence).await.status;
+            result
         } => result,
     };
     core.kill_and_reap().await?;
@@ -656,7 +698,7 @@ mod tests {
         let port = socket.local_addr().unwrap().port();
         let server = Server::Clash {
             name: "Test".into(),
-            profile: format!("proxies: [{{name: Test, type: socks5, server: 127.0.0.1, port: {port}}}]"),
+            profile: format!("proxies: [{{name: Test, type: socks5, server: 127.0.0.1, port: {port}}}]").into(),
         };
         let bin = cores::binary_path(&cache, server.core());
         let (_stop, interruption) = watch::channel(Interruption::Stopped);

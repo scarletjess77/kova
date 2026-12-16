@@ -126,7 +126,7 @@ pub async fn start(app: AppHandle, engine: Arc<Engine>, ru: bool) -> Result<Rece
         let session = token.clone();
         let report: Report = Arc::new(move |result| match result {
             ProfileImport::Added(profile) => {
-                let _ = notify.emit("engine", &kova_engine::Event::Profiles);
+                let _ = notify.emit("engine", &kova_engine::Event::Profiles { changed_id: Some(profile.id) });
                 let _ = notify.emit("toast", format!("{} {}", if ru { "Добавлено с другого устройства:" } else { "Added from another device:" }, profile.name));
                 let _ = notify.emit("receive-added", session.as_str());
             }

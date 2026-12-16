@@ -215,6 +215,8 @@ export interface NodeDiagnosis {
   bytes: number;
 }
 
+export interface NodeSpeed extends NodeDiagnosis { mbps: number | null }
+
 export const UDP_TEST_ENDPOINT = 'stun.cloudflare.com:3478';
 export interface UdpTest {
   endpoint: string;
@@ -252,8 +254,9 @@ export type EngineEvent =
   | { type: 'traffic'; up: number; down: number; up_total: number; down_total: number }
   | { type: 'log'; source: string; level: string; message: string }
   | { type: 'memory'; bytes: number }
-  | { type: 'profiles' }
+  | { type: 'profiles'; changed_id?: string | null }
   | { type: 'geodata' }
+  | { type: 'node_speed'; run_id: string; index: number; result: NodeSpeed }
   | { type: 'delays'; delays: Record<string, number | null> }
   | { type: 'learned'; domain: string; route: Route; reason: string }
   | { type: 'notice'; text: string }
@@ -284,6 +287,9 @@ export const api = {
   ruleServers: () => invoke<Record<string, string>>('rule_servers'),
   nodeDetails: (id: string, name: string) => invoke<NodeDetails>('node_details', { id, name }),
   diagnoseNode: (profileId: string, name: string) => invoke<NodeDiagnosis>('diagnose_node', { profileId, name }),
+  testNodeSpeeds: (profileId: string, names: string[], runId: string) =>
+    invoke<{ cancelled: boolean; results: NodeSpeed[] }>('test_node_speeds', { profileId, names, runId }),
+  cancelNodeSpeeds: (runId: string) => invoke<void>('cancel_node_speeds', { runId }),
   testNodeUdp: (id: string, name: string) => invoke<UdpTest>('test_node_udp', { id, name }),
   getProxies: () => invoke<ProxySnapshot>('get_proxies'),
   selectProxy: (group: string, name: string) => invoke<void>('select_proxy', { group, name }),

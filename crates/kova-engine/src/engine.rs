@@ -39,16 +39,24 @@ pub enum Event {
     Traffic { up: u64, down: u64, up_total: u64, down_total: u64 },
     Log { source: String, level: String, message: String },
     Memory { bytes: u64 },
-    Profiles,
+    Profiles { #[serde(skip_serializing_if = "Option::is_none")] changed_id: Option<String> },
     /// A routing-data update succeeded or failed (see [`Engine::geodata_info`]).
     Geodata,
     Delays { delays: HashMap<String, Option<u32>> },
+    #[serde(rename = "node_speed")]
+    NodeSpeed { run_id: String, index: usize, result: crate::NodeSpeed },
     /// Smart routing learned a site.
     Learned { domain: String, route: kova_core::smart::Route, reason: String },
     /// Smart routing suggests an exception to a rule the user owns.
     Suggested { domain: String, route: kova_core::smart::Route, rule: String, origin: kova_core::smart::Origin },
     /// Something the user should hear about once, in plain words.
     Notice { text: String },
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpeedBatch {
+    pub cancelled: bool,
+    pub results: Vec<crate::NodeSpeed>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -660,6 +668,7 @@ pub struct Engine {
     update_failures: std::sync::Mutex<HashMap<String, (u32, i64)>>,
     /// Numbers latency tests, so a newer one replaces an older one still running.
     delay_run: std::sync::atomic::AtomicU64,
+    speed_runs: std::sync::Mutex<udp::SpeedRuns>,
     udp_test: Arc<Mutex<()>>,
     udp_interrupt: watch::Sender<udp::Interruption>,
     /// Android: the DNS servers of the network the phone is on (see `set_network_dns`).
@@ -1117,6 +1126,7 @@ impl Engine {
             pending_updates: Default::default(),
             update_failures: Default::default(),
             delay_run: Default::default(),
+            speed_runs: Default::default(),
             udp_test: Arc::new(Mutex::new(())),
             udp_interrupt: watch::channel(udp::Interruption::Stopped).0,
             network_dns: Default::default(),
@@ -1136,7 +1146,11 @@ impl Engine {
 
     /// Android: hand over the VPN interface to run the core on (see `tun_fd`).
     pub fn set_tun_fd(&self, fd: Option<i32>) {
-        *self.tun_fd.lock().unwrap() = fd;
+        let mut current = self.tun_fd.lock().unwrap();
+        if fd.is_some() {
+            self.interrupt_node_speeds(None);
+        }
+        *current = fd;
     }
 
     pub fn has_tun_fd(&self) -> bool {
@@ -1159,6 +1173,9 @@ impl Engine {
     fn set_status(&self, f: impl FnOnce(&mut Status)) {
         let mut s = self.status.write().unwrap();
         f(&mut s);
+        if s.tun_active || s.draining.is_some() {
+            self.interrupt_node_speeds(None);
+        }
         if !s.running {
             s.connection_run_id = None;
             s.system_proxy_active = false;
@@ -1188,6 +1205,11 @@ impl Engine {
         new.save(&self.paths)?;
         if new.kill_switch && !s.kill_switch {
             self.udp_interrupt.send_replace(udp::Interruption::KillSwitch);
+        }
+        if new.active_profile != s.active_profile || new.core.anti_dpi != s.core.anti_dpi || new.core.tun.enabled != s.core.tun.enabled {
+            self.interrupt_node_speeds(None);
+        } else if new.combined_skip != s.combined_skip {
+            self.interrupt_node_speeds(Some(COMBINED));
         }
         Ok(std::mem::replace(&mut *s, new))
     }
@@ -1434,7 +1456,7 @@ impl Engine {
         } else if core_changed {
             // Rules and groups alone are loaded into the running core, so open
             // connections stay; anything else starts it over.
-            loaded = !combined_changed && self.reload_live(epoch, Update::Settings).await;
+            loaded = !combined_changed && self.reload_live(epoch, Update::Settings, None).await;
             if !loaded && self.stop_epoch() == epoch {
                 self.restart_at(epoch).await?;
             }
@@ -1547,9 +1569,13 @@ impl Engine {
         self.profiles.read().unwrap().profiles.clone()
     }
 
-    fn save_profiles(&self) -> Result<()> {
+    fn profiles_changed(&self, changed_id: Option<&str>) {
+        self.emit(Event::Profiles { changed_id: changed_id.map(str::to_owned) });
+    }
+
+    fn save_profiles(&self, changed_id: Option<&str>) -> Result<()> {
         self.profiles.read().unwrap().save(&self.paths)?;
-        self.emit(Event::Profiles);
+        self.profiles_changed(changed_id);
         Ok(())
     }
 
@@ -1683,13 +1709,14 @@ impl Engine {
         }
         {
             let mut profiles = self.profiles.write().unwrap();
+            self.interrupt_node_speeds(Some(id));
             profiles.profiles.push(profile.clone());
             if let Some(generation) = history_generation {
                 self.history.record_usage(generation, id, profile.updated_at, profile.usage.as_ref());
             }
         }
         let first = self.settings().active_profile.is_none();
-        self.save_profiles()?;
+        self.save_profiles(Some(id))?;
         if first {
             self.set_active_profile(id).await?;
         }
@@ -1723,6 +1750,7 @@ impl Engine {
                 let f = failures.entry(id.to_string()).or_default();
                 *f = (f.0.saturating_add(1), now());
             })?;
+            self.interrupt_node_speeds(Some(id));
             self.paths.write_body(id, &sub.body)?;
             e.format = parsed.format;
             e.node_count = parsed.nodes.len();
@@ -1737,7 +1765,7 @@ impl Engine {
             self.update_failures.lock().unwrap().remove(id);
             e.clone()
         };
-        self.save_profiles()?;
+        self.save_profiles(Some(id))?;
         self.reload_if_changed(id).await?;
         Ok(updated)
     }
@@ -1822,6 +1850,7 @@ impl Engine {
         {
             let mut idx = self.profiles.write().unwrap();
             self.pending_updates.lock().unwrap().remove(id);
+            self.interrupt_node_speeds(Some(id));
             idx.profiles.retain(|p| p.id != id);
             self.history.forget_provider(id);
         }
@@ -1838,7 +1867,7 @@ impl Engine {
             }
             Ok(())
         })?;
-        self.save_profiles()?;
+        self.save_profiles(Some(id))?;
         if old.active_profile.as_deref() == Some(id) && self.status().running {
             if next.is_some() { self.restart().await? } else { self.stop().await? }
         }
@@ -1854,7 +1883,7 @@ impl Engine {
             s.xray_selection = None;
             Ok(())
         })?;
-        self.emit(Event::Profiles);
+        self.profiles_changed(None);
         if self.status().running {
             self.restart().await?;
         }
@@ -1910,6 +1939,7 @@ impl Engine {
                 *idx.get_mut(id).expect("profile still locked") = previous;
                 return Err(error);
             }
+            self.interrupt_node_speeds(Some(id));
             self.pending_updates.lock().unwrap().remove(id);
             if updated.source != previous.source {
                 self.history.forget_provider(id);
@@ -1918,7 +1948,7 @@ impl Engine {
             self.update_failures.lock().unwrap().remove(id);
             updated
         };
-        self.emit(Event::Profiles);
+        self.profiles_changed(Some(id));
         if core_changed {
             self.reload_if_active(id).await?;
         }
@@ -1940,6 +1970,7 @@ impl Engine {
         {
             let mut idx = self.profiles.write().unwrap();
             let p = idx.get_mut(id).ok_or_else(|| Error::Other("profile not found".into()))?;
+            self.interrupt_node_speeds(Some(id));
             if !self.paths.read_body(id).is_ok_and(|body| body == text) {
                 self.paths.clear_xray_approval(id)?;
             }
@@ -1950,7 +1981,7 @@ impl Engine {
             p.warnings = parsed.warnings;
             p.updated_at = now();
         }
-        self.save_profiles()?;
+        self.save_profiles(Some(id))?;
         self.reload_if_active(id).await
     }
 
@@ -1997,6 +2028,7 @@ impl Engine {
             });
             if let Some(p) = here {
                 if approve_xray && !self.paths.has_xray_approval(&p.id, incoming) {
+                    self.interrupt_node_speeds(Some(&p.id));
                     self.paths.approve_xray_body(&p.id, incoming)?;
                     if self.settings().active_profile.as_deref() == Some(p.id.as_str()) {
                         approved_active = Some(p.id.clone());
@@ -2014,10 +2046,12 @@ impl Engine {
             let mut p = bp.profile;
             let old = std::mem::replace(&mut p.id, id.clone());
             ids.insert(old, id);
-            self.profiles.write().unwrap().profiles.push(p);
+            let mut profiles = self.profiles.write().unwrap();
+            self.interrupt_node_speeds(Some(COMBINED));
+            profiles.profiles.push(p);
             added += 1;
         }
-        self.save_profiles()?;
+        self.save_profiles(None)?;
         if with_settings {
             let here = self.settings();
             let mut s = b.settings;
@@ -2281,7 +2315,7 @@ impl Engine {
             return Ok(());
         }
         let loaded = match fresh {
-            Some(fresh) => self.reload_live(epoch, Update::Profile { run, fresh }).await,
+            Some(fresh) => self.reload_live(epoch, Update::Profile { run, fresh }, Some(id)).await,
             None => false,
         };
         if !loaded && self.stop_epoch() == epoch {
@@ -2351,7 +2385,7 @@ impl Engine {
     /// made that way, or trying failed, and the caller reconnects (which gives the core
     /// exactly what the settings say, also after a half-done attempt). `true` also after
     /// a disconnect since `epoch`: there is nothing left to do.
-    async fn reload_live(&self, epoch: u64, update: Update) -> bool {
+    async fn reload_live(&self, epoch: u64, update: Update, changed_id: Option<&str>) -> bool {
         // Held throughout, so no connect, restart or other reload comes between.
         let mut run = self.run.lock().await;
         let mut cancel = self.stops.subscribe();
@@ -2446,7 +2480,7 @@ impl Engine {
         });
         self.emit(Event::Log { source: "kova".into(), level: "info".into(), message: "the change was applied without reconnecting".into() });
         // The groups and servers may be others now.
-        self.emit(Event::Profiles);
+        self.profiles_changed(changed_id);
         true
     }
 

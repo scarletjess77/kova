@@ -123,6 +123,7 @@ Lists the groups and servers of the active profile.
   - **Which cores run it** (default on): shows Mihomo and Xray dots and "via Xray bridge" when the server is bridged.
   - **Server address** (new in 0.3.0, default off): shows `host:port` on each server.
 - **Test latency**: tests every server of the selected group, through each server, using the **Latency test address** from Settings, Servers.
+- **Speed test** compares download speeds (Mbit/s) even when latency is similar. Choose 1–10 saved servers from the active profile or **All profiles**, check the estimated data use and press **Start test**. Kova downloads from `speed.cloudflare.com` through each server in turn (up to 10 MB and 8 seconds per download, up to 100 MB total plus protocol overhead). Click **Speed** to sort. **Cancel** keeps completed results visible. As with **Check connection**, testing is unavailable while TUN is active, **Anti-DPI** is on or **Kill switch** protects the connection.
 - **Groups** on the left (or the top on a narrow screen). Each shows its type chip and the server it ends on. Choosing another server ends only the connections that go through that group; connections that go direct stay open (with the Xray core a switch restarts it and ends every connection).
   - **select**: you choose the member. Click a server to pin it.
   - **url-test** (shown as **Fastest server**): re-tests every few minutes and moves to the fastest member. See **Switch to a faster server**.

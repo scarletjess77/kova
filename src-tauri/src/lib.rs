@@ -308,6 +308,16 @@ async fn diagnose_node(engine: Eng<'_>, profile_id: String, name: String) -> R<k
 }
 
 #[tauri::command]
+async fn test_node_speeds(engine: Eng<'_>, profile_id: String, names: Vec<String>, run_id: String) -> R<kova_engine::engine::SpeedBatch> {
+    Ok(engine.test_node_speeds(&profile_id, names, run_id).await)
+}
+
+#[tauri::command]
+fn cancel_node_speeds(engine: Eng, run_id: String) {
+    engine.cancel_node_speeds(&run_id);
+}
+
+#[tauri::command]
 async fn test_node_udp(engine: Eng<'_>, id: String, name: String) -> R<kova_engine::udp_probe::UdpTest> {
     engine.test_node_udp(&id, &name).await
 }
@@ -1117,7 +1127,7 @@ fn forward_events(app: AppHandle, engine: Arc<Engine>) {
                         continue;
                     }
                     // The tray lists the profiles and the servers, and shows the status.
-                    let is_status = matches!(ev, Event::Status(_) | Event::Profiles);
+                    let is_status = matches!(ev, Event::Status(_) | Event::Profiles { .. });
                     let _ = app.emit("engine", &ev);
                     if is_status {
                         refresh_ui(&app);
@@ -1353,6 +1363,8 @@ pub fn run() {
             rule_servers,
             node_details,
             diagnose_node,
+            test_node_speeds,
+            cancel_node_speeds,
             test_node_udp,
             get_proxies,
             select_proxy,

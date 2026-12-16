@@ -28,9 +28,9 @@
   let udpBlocked = $derived(udpBusy && !udpTest);
   let udpResult = $derived(udpTest?.kind === 'result' ? udpTest.result : null);
   let checking = $state(false);
-  let restriction = $state<'tun' | 'kill' | 'dpi' | null>(null);
+  let restriction = $state<string | null>(null);
   let diagnosis = $state.raw<NodeDiagnosis | null>(null);
-  let testBusy = $derived(udpBusy || app.diagnosingNode);
+  let testBusy = $derived(udpBusy || app.diagnosingNode || !!app.nodeSpeedRun);
   // Rows whose secret is showing.
   let shown = $state<number[]>([]);
 
@@ -57,11 +57,7 @@
   async function checkConnection() {
     if (!details || testBusy) return;
     const generation = app.profileConfigGeneration;
-    const { tun_active, running, busy } = app.status;
-    const settings = app.settings;
-    if (tun_active || (!app.mobile && busy && settings?.core.tun.enabled)) restriction = 'tun';
-    else if (settings?.kill_switch && (running || busy)) restriction = 'kill';
-    else restriction = settings?.core.anti_dpi ? 'dpi' : null;
+    restriction = app.nodeTestRestriction;
     app.diagnosingNode = true;
     checking = true;
     diagnosis = null;
@@ -84,11 +80,7 @@
       case 'stalled': return t('Download stalled');
       case 'timeout': return t('Connection check timed out');
       case 'failed': return t('Connection check failed');
-      default:
-        if (restriction === 'tun') return t('Check unavailable while TUN mode is active.');
-        if (restriction === 'kill') return t('Check unavailable while the kill switch protects the connection.');
-        if (restriction === 'dpi') return t('Check unavailable while Anti-DPI is on.');
-        return t('Connection check unavailable');
+      default: return restriction ?? t('Connection check unavailable');
     }
   }
 
@@ -134,7 +126,9 @@
         <button class="btn" class:busy={checking} aria-disabled={testBusy} aria-describedby={udpBusy ? 'node-check-endpoint node-udp-status' : 'node-check-endpoint node-check-status'} onclick={checkConnection}><Icon name="link" />{t('Check connection')}</button>
       </div>
       <div role="status" id="node-check-status">
-        {#if app.diagnosingNode}
+        {#if app.nodeSpeedRun}
+          <p class="udp-status muted">{t('A speed test is already running')}</p>
+        {:else if app.diagnosingNode}
           <p class="udp-status muted">{checking ? t('Checking…') : t('A connection check is already running')}</p>
         {:else if diagnosis}
           <p class="udp-status">

@@ -261,6 +261,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Server address</strong> (new in 0.3.0, default off): shows <code>host:port</code> on each server.</li>
 </ul></li>
 <li><strong>Test latency</strong>: tests every server of the selected group, through each server, using the <strong>Latency test address</strong> from Settings, Servers.</li>
+<li><strong>Speed test</strong> compares download speeds (Mbit/s) even when latency is similar. Choose 1–10 saved servers from the active profile or <strong>All profiles</strong>, check the estimated data use and press <strong>Start test</strong>. Kova downloads from <code>speed.cloudflare.com</code> through each server in turn (up to 10 MB and 8 seconds per download, up to 100 MB total plus protocol overhead). Click <strong>Speed</strong> to sort. <strong>Cancel</strong> keeps completed results visible. As with <strong>Check connection</strong>, testing is unavailable while TUN is active, <strong>Anti-DPI</strong> is on or <strong>Kill switch</strong> protects the connection.</li>
 <li><strong>Groups</strong> on the left (or the top on a narrow screen). Each shows its type chip and the server it ends on. Choosing another server ends only the connections that go through that group; connections that go direct stay open (with the Xray core a switch restarts it and ends every connection).
 <ul>
 <li><strong>select</strong>: you choose the member. Click a server to pin it.</li>
@@ -695,6 +696,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Адрес сервера</strong> (новое в 0.3.0, по умолчанию выключен): показывает <code>host:port</code> у каждого сервера.</li>
 </ul></li>
 <li><strong>Проверить задержку</strong>: проверяет каждый сервер выбранной группы через сам сервер по адресу из поля <strong>Адрес для проверки задержки</strong> (раздел «Настройки», «Серверы»).</li>
+<li><strong>Тест скорости</strong> помогает сравнить скорость скачивания (Мбит/с) при схожей задержке. Выберите от 1 до 10 сохранённых серверов из активного профиля или списка <strong>Все профили</strong>, проверьте ожидаемый расход трафика и нажмите <strong>Начать тест</strong>. Kova скачивает данные с <code>speed.cloudflare.com</code> через каждый сервер по очереди (до 10 МБ и 8 секунд загрузки на сервер, всего до 100 МБ плюс служебный трафик). Для сортировки нажмите <strong>Скорость</strong>. После нажатия кнопки <strong>Отмена</strong> готовые результаты остаются на экране. Как и проверка соединения, тест недоступен, пока работает TUN, включён <strong>Анти-DPI</strong> или действует <strong>Защита от утечек</strong> для текущего подключения.</li>
 <li><strong>Группы</strong> слева (или сверху на узком экране). У каждой показаны метка типа и сервер, на котором она сейчас заканчивается. Выбор другого сервера завершает только соединения, идущие через эту группу; соединения, идущие напрямую, остаются открытыми (с ядром Xray переключение перезапускает его и обрывает все соединения).
 <ul>
 <li><strong>select</strong>: участника выбираете вы. Нажмите на сервер, чтобы закрепить его.</li>
@@ -1129,6 +1131,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>آدرس سرور</strong> (جدید در 0.3.0، به‌طور پیش‌فرض خاموش): <code>host:port</code> را روی هر سرور نشان می‌دهد.</li>
 </ul></li>
 <li><strong>آزمون تأخیر</strong>: همهٔ سرورهای گروه انتخاب‌شده را، از طریق خود هر سرور، با <strong>نشانی آزمایش تأخیر</strong> از تنظیمات، سرورها آزمایش می‌کند.</li>
+<li><strong>آزمون سرعت</strong> سرعت دانلود (مگابیت بر ثانیه) را حتی برای سرورهایی با تأخیر مشابه مقایسه می‌کند. از پروفایل فعال یا فهرست <strong>همهٔ پروفایل‌ها</strong> ۱ تا ۱۰ سرور ذخیره‌شده را انتخاب کنید، برآورد مصرف داده را ببینید و <strong>شروع آزمون</strong> را بزنید. Kova به‌ترتیب از طریق هر سرور از <code>speed.cloudflare.com</code> دانلود می‌کند (حداکثر ۱۰ مگابایت و ۸ ثانیه برای هر دانلود، در مجموع تا ۱۰۰ مگابایت به‌علاوهٔ سربار پروتکل). برای مرتب‌سازی، <strong>سرعت</strong> را بزنید. با زدن <strong>لغو</strong> نتایج قبلی روی صفحه می‌مانند. مانند <strong>بررسی اتصال</strong>، هنگام فعال بودن TUN یا <strong>ضد DPI</strong> یا وقتی <strong>کلید قطع اضطراری</strong> از اتصال محافظت می‌کند، آزمون در دسترس نیست.</li>
 <li><strong>گروه‌ها</strong> در سمت چپ (یا در صفحهٔ باریک، بالا). هر کدام برچسب نوع و سروری را که به آن می‌رسد نشان می‌دهد. انتخاب سرور دیگر فقط اتصال‌هایی را که از آن گروه می‌گذرند پایان می‌دهد؛ اتصال‌های مستقیم باز می‌مانند (با هستهٔ Xray، تعویض آن را دوباره راه‌اندازی می‌کند و همهٔ اتصال‌ها را قطع می‌کند).
 <ul>
 <li><strong>select</strong>: عضو را شما انتخاب می‌کنید. برای ثابت کردن، روی سرور کلیک کنید.</li>
@@ -1563,6 +1566,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>服务器地址</strong>（0.3.0 新增，默认关闭）：在每个服务器上显示 <code>host:port</code>。</li>
 </ul></li>
 <li><strong>测试延迟</strong>：使用“设置”→“服务器”中的 <strong>延迟测试地址</strong>，经由每台服务器测试所选分组中的所有服务器。</li>
+<li><strong>测速</strong>可帮你在延迟相近时比较下载速度（Mbit/s）。从当前配置或<strong>所有配置</strong>的合并列表中选择 1 到 10 台已保存的服务器，查看预计流量后点击<strong>开始测试</strong>。Kova 依次通过每台服务器从 <code>speed.cloudflare.com</code> 下载数据（每次下载最多 10 MB，最长 8 秒，合计最多 100 MB，另计协议开销）。点击<strong>速度</strong>可排序，点击<strong>取消</strong>会保留已有结果。与<strong>检查连接</strong>一样，TUN 正在运行、<strong>抗 DPI</strong>已开启或<strong>断网保护</strong>正在保护连接时，无法测速。</li>
 <li><strong>分组</strong> 在左侧（窄屏时在顶部）。每个分组显示类型标签和它最终落到的服务器。选择另一台服务器只结束经过该分组的连接；直连的连接保持打开（使用 Xray 内核时，切换会重启它并结束所有连接）。
 <ul>
 <li><strong>select</strong>：由你选择成员。点击服务器即可固定。</li>

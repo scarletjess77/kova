@@ -6,6 +6,7 @@
   import Icon from '../components/Icon.svelte';
   import Latency from '../components/Latency.svelte';
   import NodeModal from '../components/NodeModal.svelte';
+  import NodeSpeedModal from '../components/NodeSpeedModal.svelte';
 
   const KIND: Record<string, string> = { Selector: 'select', URLTest: 'url-test', Fallback: 'fallback', LoadBalance: 'load-balance', Relay: 'relay' };
   let NOTE = $derived<Record<string, string>>({
@@ -54,6 +55,7 @@
   $effect(() => { try { localStorage.setItem('kova.proxyFav', favOnly ? '1' : '0'); } catch { /* shows all next time */ } });
   // The server that opens in the details window.
   let detailsOf = $state<string | null>(null);
+  let speedOpen = $state(false);
   /** `host:port`, with an IPv6 host in brackets. */
   const address = (host: string, port: number) => `${host.includes(':') && !host.startsWith('[') ? `[${host}]` : host}:${port}`;
 
@@ -127,6 +129,7 @@
         </div>
       {/if}
     </div>
+    <button id="node-speed-open" class="btn" onclick={() => (speedOpen = true)} disabled={!app.settings?.active_profile}><Icon name="down" />{t('Speed test')}</button>
     <button class="btn primary" onclick={testGroup} disabled={!group || app.testing.size > 0}><Icon name="bolt" />{t('Test latency')}</button>
   </div>
 </div>
@@ -199,6 +202,7 @@
   </div>
 {/if}
 
+{#if speedOpen}<NodeSpeedModal onclose={() => (speedOpen = false)} />{/if}
 {#if detailsOf}<NodeModal name={detailsOf} onclose={() => (detailsOf = null)} />{/if}
 
 <style>

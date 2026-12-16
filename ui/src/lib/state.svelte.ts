@@ -3,7 +3,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { friendly } from './errors';
 import { enableTvNavigation } from './tvnav';
-import { api, COMBINED, errText, type CoreStatus, type EngineEvent, type NodeView, type Profile, type ProxySnapshot, type Rule, type RuleHits, type Settings, type Status, type UpdateInfo, type DeviceInfo, type UdpTest } from './api';
+import { api, COMBINED, errText, type CoreStatus, type EngineEvent, type NodeSpeed, type NodeView, type Profile, type ProxySnapshot, type Rule, type RuleHits, type Settings, type Status, type UpdateInfo, type DeviceInfo, type UdpTest } from './api';
 import { canRouteProgram, currentProgramProtection, programKey, routeProgram, rulesForProgram, type ProgramTarget } from './connection-programs';
 import { sameRules } from './rulelist';
 import { i18n, isRtl, resolveLang, t, tn } from './i18n.svelte';
@@ -112,10 +112,12 @@ class AppState {
   delays = $state<Record<string, number | null>>({});
   testing = $state<Set<string>>(new Set());
   private delayRun = 0;
-  /** Profile events carry no id, so any of them can change the server behind a name. */
+  /** Details and UDP invalidate on every profile event. Speed tests track only their source. */
   profileConfigGeneration = $state(0);
+  nodeSpeedGeneration = $state(0);
   /** Keep the test slot until the command settles, even if its dialog closes. */
   diagnosingNode = $state(false);
+  nodeSpeedRun = $state.raw<{ id: string; record: (index: number, result: NodeSpeed) => void } | null>(null);
   /** One UDP test across dialog openings. Starting another replaces the previous result. */
   udpTest = $state.raw<UdpTestState | null>(null);
 
@@ -454,13 +456,22 @@ class AppState {
         this.logs.push({ id: this.logSeq++, time: new Date().toTimeString().slice(0, 8), source: e.source, level: normaliseLevel(e.level), message: e.message });
         if (this.logs.length > MAX_LOGS) this.logs.splice(0, this.logs.length - MAX_LOGS);
         break;
-      case 'profiles':
+      case 'profiles': {
+        const active = this.settings?.active_profile;
+        const id = e.changed_id;
+        if (id == null || id === active || (active === COMBINED && !this.settings?.combined_skip?.includes(id))) {
+          this.nodeSpeedGeneration++;
+        }
         this.invalidateProfileConfig();
         void api.getState().then((s) => { this.profiles = s.profiles; this.settings = s.settings; });
         void this.refreshProxies();
         break;
+      }
       case 'geodata':
         this.geodataVersion++;
+        break;
+      case 'node_speed':
+        if (this.nodeSpeedRun?.id === e.run_id) this.nodeSpeedRun.record(e.index, e.result);
         break;
       case 'delays': {
         // Results stream in while a test runs: each server stops showing "…" as it answers.
@@ -809,8 +820,16 @@ class AppState {
     if (this.udpTest?.kind !== 'pending') this.udpTest = null;
   }
 
+  get nodeTestRestriction() {
+    const { tun_active, running, busy } = this.status;
+    if (tun_active || (!this.mobile && busy && this.settings?.core.tun.enabled)) return t('Check unavailable while TUN mode is active.');
+    if (this.settings?.kill_switch && (running || busy)) return t('Check unavailable while the kill switch protects the connection.');
+    if (this.settings?.core.anti_dpi) return t('Check unavailable while Anti-DPI is on.');
+    return null;
+  }
+
   async testNodeUdp(profileId: string, name: string, detailsKey: string) {
-    if (this.diagnosingNode || this.udpTest?.kind === 'pending') return;
+    if (this.nodeSpeedRun || this.diagnosingNode || this.udpTest?.kind === 'pending') return;
     const target = { profileId, name, generation: this.profileConfigGeneration, detailsKey };
     this.udpTest = { ...target, kind: 'pending' };
     let outcome: UdpTestState;
