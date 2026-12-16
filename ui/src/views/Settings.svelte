@@ -245,8 +245,8 @@
   let svcBusy = $state<'install' | 'remove' | null>(null);
   const loadSvc = async () => { svc = (await app.run(() => api.serviceStatus())) ?? svc; };
   $effect(() => { void loadSvc(); });
-  // A stopped service that Kova may start is as it should be: nothing to repair.
-  let svcOutdated = $derived(!!svc && (svc.running || svc.ready) && svc.outdated);
+  let svcMismatch = $derived(app.platform === 'windows' && svc?.installed && (svc.outdated || svc.core_outdated));
+  let rightsOutdated = $derived(app.platform === 'linux' && !!svc && (svc.running || svc.ready) && svc.outdated);
   async function installSvc() {
     svcBusy = 'install';
     const linux = app.platform === 'linux';
@@ -613,22 +613,29 @@
               {#if app.platform === 'linux'}
                 <div class="t">{t('Network rights for TUN')}</div>
                 <div class="d">
-                  {#if svc.installed}{t('Given')}{svcOutdated ? ` · ${t('Mihomo was updated since; give them again')}` : ''}
+                  {#if svc.installed}{t('Given')}{rightsOutdated ? ` · ${t('Mihomo was updated since; give them again')}` : ''}
                   {:else}{t('Not given yet. Giving them asks for your password once.')}{/if}
                 </div>
               {:else}
                 <div class="t">{t('Kova service')}</div>
                 <div class="d">
-                  {#if svc.running}{t('Running · version {version}', { version: svc.version ?? '' })}{svc.core_version ? ` · Mihomo ${svc.core_version}` : ''}{svcOutdated ? ` · ${t('from another Kova build, update it')}` : ''}
-                  {:else if svc.ready}{t('Installed. Starts when TUN mode needs it')}{svcOutdated ? ` · ${t('from another Kova build, update it')}` : ''}
+                  {#if svc.running}{t('Running · version {version}', { version: svc.version ?? '' })}{svc.core_version ? ` · Mihomo ${svc.core_version}` : ''}
+                  {:else if svc.ready}{t('Installed. Starts when TUN mode needs it')}
                   {:else if svc.installed}{t('Installed but not running')}
                   {:else}{t('Not installed. Installing asks for administrator approval once.')}{/if}
                 </div>
+                {#if svcMismatch}
+                  <div class="d" id="svc-mismatch">
+                    {#if svc.outdated}<span class="warn-text">{t('The service is from a different Kova build.')}</span>{/if}
+                    {#if svc.core_outdated}<span class="warn-text">{t('The service’s Mihomo core is missing or differs from the one bundled with Kova.')}</span>{/if}
+                    {t('Repair may interrupt an active TUN connection while Kova reconnects.')}
+                  </div>
+                {/if}
               {/if}
             </div>
             <div class="actions">
-              {#if !svc.installed || !(svc.running || svc.ready) || svcOutdated}
-                <button class="btn primary" class:busy={svcBusy === 'install'} disabled={svcBusy !== null} onclick={installSvc}>
+              {#if !svc.installed || !(svc.running || svc.ready) || rightsOutdated || svcMismatch}
+                <button class="btn primary" class:busy={svcBusy === 'install'} disabled={svcBusy !== null} aria-describedby={svcMismatch ? 'svc-mismatch' : undefined} onclick={installSvc}>
                   {#if svcBusy === 'install'}<Icon name="refresh" />{t('Waiting for approval…')}{:else if app.platform === 'linux'}{svc.installed ? t('Give again') : t('Give rights')}{:else}{svc.installed ? t('Repair or update') : t('Install')}{/if}</button>
               {/if}
               {#if svc.installed}

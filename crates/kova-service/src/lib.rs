@@ -32,6 +32,8 @@
 #[cfg(windows)]
 mod access;
 #[cfg(any(windows, test))]
+mod bundled;
+#[cfg(any(windows, test))]
 mod gate;
 #[cfg(windows)]
 mod imp;

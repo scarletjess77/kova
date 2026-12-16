@@ -474,7 +474,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Network stack</strong>: <strong>Mixed</strong> (default), <strong>System</strong>, <strong>gVisor</strong>.</li>
 <li><strong>Set up routes automatically</strong> (default on).</li>
 <li><strong>Strict route</strong> (default on): stops DNS and traffic from leaking around the tunnel.</li>
-<li><strong>Kova service</strong> (Windows): shows whether it is running and its version, or that it starts when TUN mode needs it. <strong>Install</strong> installs it (administrator approval once). <strong>Repair or update</strong> re-installs it when it comes from another Kova build, or when it is not running and Kova can’t start it. <strong>Remove</strong> uninstalls it.</li>
+<li><strong>Kova service</strong> (Windows): shows whether it is running and its version, or that it starts when TUN mode needs it. <strong>Install</strong> installs it (administrator approval once). <strong>Repair or update</strong> re-installs it when it comes from another Kova build, or when it is not running and Kova can’t start it. <strong>Remove</strong> uninstalls it. For installs in Program Files, upgrades and repairs copy Mihomo from the installer to the service folder if the service’s copy is missing or different. Settings offers repair in either case, even when the service is stopped. Updating Mihomo under <strong>Cores</strong> changes only the app’s copy. Repair may interrupt an active TUN connection.</li>
 <li>Linux: <strong>Give rights</strong> grants network rights to Kova's copy of Mihomo once (asks for your password). <strong>Give again</strong> after a Mihomo update.</li>
 <li>macOS: TUN needs Kova started with <code>sudo</code>. The system proxy works without it.</li>
 </ul>
@@ -909,7 +909,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Сетевой стек</strong>: <strong>Смешанный</strong> (по умолчанию), <strong>Системный</strong>, <strong>gVisor</strong>.</li>
 <li><strong>Настраивать маршруты автоматически</strong> (по умолчанию включено).</li>
 <li><strong>Строгая маршрутизация</strong> (по умолчанию включена): не даёт DNS и трафику утекать в обход туннеля.</li>
-<li><strong>Служба Kova</strong> (Windows): показывает, запущена ли она, и её версию или что она запустится, когда понадобится режиму TUN. <strong>Установить</strong> устанавливает её (один раз с подтверждением администратора). <strong>Исправить или обновить</strong> переустанавливает, когда служба принадлежит другой сборке Kova или не запущена и Kova не может её запустить. <strong>Удалить</strong> удаляет её.</li>
+<li><strong>Служба Kova</strong> (Windows): показывает, запущена ли она, и её версию или что она запустится, когда понадобится режиму TUN. <strong>Установить</strong> устанавливает её (один раз с подтверждением администратора). <strong>Исправить или обновить</strong> переустанавливает, когда служба принадлежит другой сборке Kova или не запущена и Kova не может её запустить. <strong>Удалить</strong> удаляет её. Если Kova установлена в Program Files, при обновлении приложения или исправлении службы Kova копирует Mihomo из установщика в папку службы, если файла там нет или он отличается. В обоих случаях в настройках доступна кнопка исправления, даже когда служба остановлена. Обновление Mihomo в разделе <strong>Ядра</strong> меняет только копию для приложения. Исправление может прервать активное подключение с TUN.</li>
 <li>Linux: <strong>Выдать права</strong> один раз даёт сетевые права копии Mihomo, принадлежащей Kova (попросит пароль). <strong>Выдать снова</strong> — после обновления Mihomo.</li>
 <li>macOS: для TUN нужно запускать Kova через <code>sudo</code>. Системный прокси работает и без этого.</li>
 </ul>
@@ -1344,7 +1344,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>پشتهٔ شبکه</strong>: <strong>ترکیبی</strong> (پیش‌فرض)، <strong>سیستم</strong>، <strong>gVisor</strong>.</li>
 <li><strong>تنظیم خودکار مسیرها</strong> (به‌طور پیش‌فرض روشن).</li>
 <li><strong>مسیر سخت‌گیرانه</strong> (به‌طور پیش‌فرض روشن): جلوی نشت DNS و ترافیک از کنار تونل را می‌گیرد.</li>
-<li><strong>سرویس Kova</strong> (ویندوز): نشان می‌دهد آیا در حال اجراست و نسخه‌اش چیست، یا اینکه وقتی حالت TUN به آن نیاز داشته باشد اجرا می‌شود. <strong>نصب</strong> آن را نصب می‌کند (یک بار تأیید مدیر). <strong>تعمیر یا به‌روزرسانی</strong> وقتی از نسخهٔ دیگری از Kova آمده باشد، یا اجرا نشود و Kova نتواند اجرایش کند، دوباره نصبش می‌کند. <strong>حذف</strong> آن را حذف نصب می‌کند.</li>
+<li><strong>سرویس Kova</strong> (ویندوز): نشان می‌دهد آیا در حال اجراست و نسخه‌اش چیست، یا اینکه وقتی حالت TUN به آن نیاز داشته باشد اجرا می‌شود. <strong>نصب</strong> آن را نصب می‌کند (یک بار تأیید مدیر). <strong>تعمیر یا به‌روزرسانی</strong> وقتی از نسخهٔ دیگری از Kova آمده باشد، یا اجرا نشود و Kova نتواند اجرایش کند، دوباره نصبش می‌کند. <strong>حذف</strong> آن را حذف نصب می‌کند. اگر Kova در Program Files نصب شده باشد، هنگام ارتقای Kova یا تعمیر سرویس، نسخهٔ اختصاصی Mihomo برای سرویس در صورت نبودن یا تفاوت با نسخهٔ داخل بستهٔ نصب، از همان بسته کپی می‌شود. در هر دو حالت، حتی اگر سرویس متوقف باشد، گزینهٔ تعمیر در تنظیمات نمایش داده می‌شود. به‌روزرسانی Mihomo در بخش <strong>هسته‌ها</strong> فقط نسخهٔ مورد استفادهٔ برنامه را تغییر می‌دهد. تعمیر ممکن است اتصال فعال TUN را قطع کند.</li>
 <li>در لینوکس: <strong>دادن دسترسی</strong> یک بار به نسخهٔ Mihomo متعلق به Kova دسترسی شبکه می‌دهد (رمز عبورتان را می‌پرسد). پس از به‌روزرسانی Mihomo، <strong>دادن دوباره</strong>.</li>
 <li>در macOS: برای TUN باید Kova با <code>sudo</code> شروع شود. پراکسی سیستم بدون آن کار می‌کند.</li>
 </ul>
@@ -1779,7 +1779,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>网络栈</strong>：<strong>混合</strong>（默认）、<strong>系统</strong>、<strong>gVisor</strong>。</li>
 <li><strong>自动设置路由</strong>（默认开启）。</li>
 <li><strong>严格路由</strong>（默认开启）：防止 DNS 和流量绕过隧道泄露。</li>
-<li><strong>Kova 服务</strong>（Windows）：显示它是否在运行及其版本，或者它会在 TUN 模式需要时启动。<strong>安装</strong> 安装它（需要一次管理员批准）。当它来自另一个版本构建的 Kova，或没有运行而 Kova 无法启动它时，<strong>修复或更新</strong> 重新安装。<strong>移除</strong> 卸载它。</li>
+<li><strong>Kova 服务</strong>（Windows）：显示它是否在运行及其版本，或者它会在 TUN 模式需要时启动。<strong>安装</strong> 安装它（需要一次管理员批准）。当它来自另一个版本构建的 Kova，或没有运行而 Kova 无法启动它时，<strong>修复或更新</strong> 重新安装。<strong>移除</strong> 卸载它。如果 Kova 安装在 Program Files 中，升级 Kova 或修复服务时会检查服务专用的 Mihomo。若文件缺失或与安装包中的文件不同，Kova 会从安装包中重新复制 Mihomo。这两种情况下，即使服务已停止，设置中也会显示修复选项。在 <strong>内核</strong> 中更新 Mihomo 只会更新应用使用的副本。修复可能会中断当前的 TUN 连接。</li>
 <li>Linux：<strong>授予权限</strong> 一次性给 Kova 的 Mihomo 副本授予网络权限（会要求输入密码）。Mihomo 更新后用 <strong>重新授予</strong>。</li>
 <li>macOS：TUN 需要用 <code>sudo</code> 启动 Kova。系统代理不需要。</li>
 </ul>

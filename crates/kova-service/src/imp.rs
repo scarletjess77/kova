@@ -985,6 +985,34 @@ fn current_installation() -> Result<(PathBuf, String), Failure> {
     Ok((exe, identity))
 }
 
+/// Setup and status must agree on which bundle can supply a SYSTEM executable.
+/// A protected custom app folder outside Program Files still uses the service's
+/// own pinned download. Never look in the user's core directory.
+fn bundled_cores(exe: &Path, program_files: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    // Compare normalized directory components, keeping the original verified path for I/O.
+    let root = program_files.canonicalize().ok()?;
+    dir.canonicalize().ok()?.starts_with(root).then(|| dir.join("cores"))
+}
+
+/// Compare the files even when the service is stopped. An absent bundle or a
+/// failed inspection gives no evidence that repair would change the core.
+pub fn core_outdated() -> bool {
+    let Ok((exe, _)) = current_installation() else { return false };
+    let Some(bundle) = bundled_cores(&exe, &program_files()) else { return false };
+    let source = cores::binary_path(&bundle, CoreKind::Mihomo);
+    let installed = cores::binary_path(&service_home().join("cores"), CoreKind::Mihomo);
+    if protected_path::file(&source).is_err() {
+        return false;
+    }
+    if let Err(e) = protected_path::file(&installed)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return false;
+    }
+    crate::bundled::replacement(&source, &installed).is_ok_and(|file| file.is_some())
+}
+
 /// Let signed-in users start the service, then have Windows start it only when asked.
 /// In that order, so a service nobody could start is never left on demand.
 fn on_demand(manager: &ServiceManager, svc: &windows_service::service::Service, mut info: ServiceInfo) -> Result<(), String> {
@@ -1066,21 +1094,17 @@ pub fn install() -> Result<(), Failure> {
     let allowlist = home.join(ENROLLMENT);
     std::fs::write(&allowlist, enrollment).map_err(|e| Failure(EXIT_COPY, format!("could not write {}: {e}", allowlist.display())))?;
     protected_path::file(&allowlist).map_err(unsafe_path)?;
-    // Mihomo and the routing data that came with the installer, so TUN works without
-    // GitHub, which is blocked in some countries. Only from Kova's own folder under
-    // Program Files, which ordinary programs can't change.
-    if let Some(bundled) = me.parent().map(|d| d.join("cores")).filter(|d| d.starts_with(program_files())) {
-        let cores = home.join("cores");
-        let wanted = |n: &str| n == cores::binary_name(CoreKind::Mihomo) || n.ends_with(".dat");
-        if let Ok(entries) = std::fs::read_dir(&bundled) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if wanted(&name) && !cores.join(&name).exists() {
-                    let _ = std::fs::create_dir_all(&cores);
-                    let _ = std::fs::copy(e.path(), cores.join(&name));
-                }
-            }
-        }
+    // The installation and service trees have been verified and the old
+    // service stopped. Check inherited protection before publishing a new core.
+    if let Some(bundle) = bundled_cores(&me, &program_files()) {
+        let dir = home.join("cores");
+        std::fs::create_dir_all(&dir).map_err(|e| Failure(EXIT_COPY, format!("could not create {}: {e}", dir.display())))?;
+        protected_path::directory(&dir).map_err(unsafe_path)?;
+        let source = cores::binary_path(&bundle, CoreKind::Mihomo);
+        let installed = cores::binary_path(&dir, CoreKind::Mihomo);
+        crate::bundled::refresh(&source, &installed, |stage| protected_path::file(stage).map(drop))
+            .map_err(|e| Failure(EXIT_COPY, format!("could not update the service's Mihomo: {e}")))?;
+        crate::bundled::seed_data(&bundle, &dir);
     }
 
     let info = service_info(ServiceStartType::AutoStart);
@@ -1283,6 +1307,24 @@ pub fn run_elevated(arg: &str) -> Result<i32, String> {
 mod tests {
     use super::*;
     use tokio::net::windows::named_pipe::ClientOptions;
+
+    #[test]
+    fn bundle_matches_program_files_by_directory_across_case_and_verbatim_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let program_files = root.path().join("Program Files");
+        let app = program_files.join("Kova");
+        let neighbor = root.path().join("Program Files Other").join("Kova");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&neighbor).unwrap();
+
+        let upper = root.path().join("PROGRAM FILES").join("Kova");
+        // Windows canonicalization returns a verbatim path, including the drive prefix.
+        let verbatim = app.canonicalize().unwrap();
+        for dir in [&upper, &verbatim] {
+            assert_eq!(bundled_cores(&dir.join("kova.exe"), &program_files), Some(dir.join("cores")));
+        }
+        assert!(bundled_cores(&neighbor.join("kova.exe"), &program_files).is_none());
+    }
 
     /// A pipe with this test as the client, and the service's view of it.
     async fn connected(name: &str) -> (NamedPipeServer, tokio::net::windows::named_pipe::NamedPipeClient) {

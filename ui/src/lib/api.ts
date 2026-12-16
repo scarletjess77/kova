@@ -17,7 +17,7 @@ export interface Probe {
   detail: string | null;
 }
 export interface SiteResult { url: string; via_kova: Probe | null; direct: Probe }
-export interface ServiceView { supported: boolean; installed: boolean; running: boolean; ready: boolean; version: string | null; app_version: string; core_version: string | null; outdated: boolean }
+export interface ServiceView { supported: boolean; installed: boolean; running: boolean; ready: boolean; version: string | null; app_version: string; core_version: string | null; outdated: boolean; core_outdated: boolean }
 export interface GeoMarker { source: string; verified: boolean; updated_at: number }
 export interface GeoInfo { installed: GeoMarker | null; files: { name: string; size: number; categories: number }[]; missing: string[]; update_failed: boolean }
 export type RuleKind = 'domain' | 'domain-suffix' | 'domain-keyword' | 'geosite' | 'geoip' | 'ip-cidr' | 'process-name' | 'match';

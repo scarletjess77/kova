@@ -203,6 +203,51 @@ jobs:
           $sevenZip = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
           & $sevenZip e $candidate 'kova.exe' "-o$payload" -y
           $candidateHash = Get-Sha256 (Join-Path $payload 'kova.exe')
+          $serviceCore = Join-Path $serviceDir 'cores\mihomo.exe'
+          $candidateCoreHash = Get-Sha256 'src-tauri/resources/cores/mihomo.exe'
+          $wait = [TimeSpan]::FromSeconds(20)
+          function Stop-VerifiedKovaService($controller) {
+            if ($controller.ServicesDependedOn -or $controller.DependentServices) {
+              throw 'KovaService has unexpected dependencies. Service control was skipped.'
+            }
+            if ($controller.Status -eq 'StartPending') {
+              $controller.WaitForStatus('Running', $wait)
+              $controller.Refresh()
+            }
+            if ($controller.Status -eq 'Running') { Stop-Service -InputObject $controller -NoWait }
+            $controller.WaitForStatus('Stopped', $wait)
+          }
+
+          # Even when both installers bundle the same Mihomo, skipping an existing file must fail.
+          function Set-MismatchedServiceCore([string]$Phase) {
+            $controller = Get-Service -Name KovaService
+            try {
+              Stop-VerifiedKovaService $controller
+            } finally {
+              $controller.Dispose()
+            }
+            if (-not (Test-Path -LiteralPath $serviceCore -PathType Leaf) -or
+                (Get-Item -LiteralPath $serviceCore).LinkType) {
+              throw "Expected an existing regular service Mihomo before $Phase."
+            }
+            $marker = [Text.Encoding]::ASCII.GetBytes("Kova smoke fixture before $Phase")
+            $markerHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($marker))
+            [IO.File]::WriteAllBytes($serviceCore, $marker)
+            $actual = Get-Sha256 $serviceCore
+            if ($actual -ne $markerHash -or $actual -eq $candidateCoreHash) {
+              throw "Expected a mismatched service Mihomo before $Phase."
+            }
+            Write-Host "Verified service Mihomo fixture before $Phase, SHA-256 $actual"
+          }
+
+          function Assert-ServiceCore([string]$Phase) {
+            $actual = Get-Sha256 $serviceCore
+            if ($actual -ne $candidateCoreHash) {
+              throw "Service Mihomo after $Phase was $actual, expected staged SHA-256 $candidateCoreHash."
+            }
+            Write-Host "Verified service Mihomo after $Phase, SHA-256 $actual"
+          }
+
           Invoke-Nsis "Install Kova $baselineVersion" $baseline
           Assert-Installed $baselineVersion
           if ((Get-Sha256 $appExe) -eq $candidateHash) { throw 'Baseline and candidate app bytes match.' }
@@ -213,6 +258,7 @@ jobs:
           $entry = Get-UninstallEntry
           New-ItemProperty -LiteralPath $entry.PSPath -Name KovaInstallerSmoke -Value $sentinelHash -PropertyType String | Out-Null
 
+          Set-MismatchedServiceCore 'upgrade'
           Invoke-Nsis "Upgrade in place to Kova $candidateVersion" $candidate
           Assert-Installed $candidateVersion -ExpectedHash $candidateHash -StartMode 'Manual'
           if ((Get-Sha256 $sentinel) -ne $sentinelHash -or
@@ -224,20 +270,18 @@ jobs:
               throw "Installed core payload differs from staging: $file"
             }
           }
+          Assert-ServiceCore 'upgrade'
+
+          Set-MismatchedServiceCore 'repair'
+          if ((Get-Sha256 $appExe) -ne $candidateHash) { throw 'Candidate app changed before service repair.' }
+          Invoke-Nsis "Repair Kova $candidateVersion service" $appExe '--service-install'
+          Assert-Installed $candidateVersion -ExpectedHash $candidateHash -StartMode 'Manual'
+          Assert-ServiceCore 'repair'
 
           Write-Host 'Exercise the on-demand KovaService through SCM'
           $controller = Get-Service -Name KovaService
           try {
-            if ($controller.ServicesDependedOn -or $controller.DependentServices) {
-              throw 'KovaService has unexpected dependencies. Service control was skipped.'
-            }
-            $wait = [TimeSpan]::FromSeconds(20)
-            if ($controller.Status -eq 'StartPending') {
-              $controller.WaitForStatus('Running', $wait)
-              $controller.Refresh()
-            }
-            if ($controller.Status -eq 'Running') { Stop-Service -InputObject $controller -NoWait }
-            $controller.WaitForStatus('Stopped', $wait)
+            Stop-VerifiedKovaService $controller
             sc.exe start KovaService
             $controller.WaitForStatus('Running', $wait)
             $running = Get-KovaService

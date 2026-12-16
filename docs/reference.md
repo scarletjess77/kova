@@ -373,7 +373,7 @@ The switch turns TUN on. **Reconnect.**
 - **Network stack**: **Mixed** (default), **System**, **gVisor**.
 - **Set up routes automatically** (default on).
 - **Strict route** (default on): stops DNS and traffic from leaking around the tunnel.
-- **Kova service** (Windows): shows whether it is running and its version, or that it starts when TUN mode needs it. **Install** installs it (administrator approval once). **Repair or update** re-installs it when it comes from another Kova build, or when it is not running and Kova can’t start it. **Remove** uninstalls it.
+- **Kova service** (Windows): shows whether it is running and its version, or that it starts when TUN mode needs it. **Install** installs it (administrator approval once). **Repair or update** re-installs it when it comes from another Kova build, or when it is not running and Kova can’t start it. **Remove** uninstalls it. For installs in Program Files, upgrades and repairs copy Mihomo from the installer to the service folder if the service’s copy is missing or different. Settings offers repair in either case, even when the service is stopped. Updating Mihomo under **Cores** changes only the app’s copy. Repair may interrupt an active TUN connection.
 - Linux: **Give rights** grants network rights to Kova's copy of Mihomo once (asks for your password). **Give again** after a Mihomo update.
 - macOS: TUN needs Kova started with `sudo`. The system proxy works without it.
 

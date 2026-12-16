@@ -395,6 +395,8 @@ struct ServiceView {
     /// The service is a different build from this app (compared by executable hash, so
     /// same-version rebuilds count too).
     outdated: bool,
+    /// The installed service's Mihomo is missing or differs from the installer bundle.
+    core_outdated: bool,
 }
 
 #[tauri::command]
@@ -405,7 +407,10 @@ async fn service_status(app: AppHandle) -> ServiceView {
     #[cfg(windows)]
     {
         // Looking never starts the service: it is started when something needs it.
-        let state = tokio::task::spawn_blocking(kova_service::query).await.ok().flatten();
+        let (state, core_outdated) = tokio::task::spawn_blocking(|| {
+            let state = kova_service::query();
+            (state, state.is_some() && kova_service::core_outdated())
+        }).await.unwrap_or_default();
         let hello = kova_engine::service::hello().await;
         let ready = hello.is_none() && state == Some(false) && tokio::task::spawn_blocking(kova_engine::service::may_start).await.unwrap_or(false);
         let own = tokio::task::spawn_blocking(kova_engine::service::own_exe_sha256).await.ok().flatten();
@@ -430,6 +435,7 @@ async fn service_status(app: AppHandle) -> ServiceView {
             app_version,
             core_version: hello.and_then(|h| h.core_version),
             outdated,
+            core_outdated,
         }
     }
     #[cfg(target_os = "linux")]
@@ -437,12 +443,12 @@ async fn service_status(app: AppHandle) -> ServiceView {
         let ours = kova_engine::cores::binary_path(&app.state::<Arc<Engine>>().paths.cores_dir(), kova_core::CoreKind::Mihomo);
         let granted = kova_engine::tun_linux::granted().is_some();
         let outdated = tokio::task::spawn_blocking(move || kova_engine::tun_linux::outdated(&ours)).await.unwrap_or(false);
-        ServiceView { supported: true, installed: granted, running: granted, ready: false, version: None, app_version, core_version: None, outdated }
+        ServiceView { supported: true, installed: granted, running: granted, ready: false, version: None, app_version, core_version: None, outdated, core_outdated: false }
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = &app;
-        ServiceView { supported: false, installed: false, running: false, ready: false, version: None, app_version, core_version: None, outdated: false }
+        ServiceView { supported: false, installed: false, running: false, ready: false, version: None, app_version, core_version: None, outdated: false, core_outdated: false }
     }
 }
 
