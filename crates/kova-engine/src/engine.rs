@@ -1952,7 +1952,7 @@ impl Engine {
     /// run, and with none, stays as it was for Mihomo to try. `sub_url` is the address of
     /// the Remote subscription the config came from (None for a local profile, the user's
     /// own config, where nothing is refused). The device id goes only to a provider on the
-    /// subscription's own host, and a provider that points to this computer (loopback and
+    /// subscription's own origin. A provider that points to this computer (loopback and
     /// the like) is refused unless the subscription itself is on that host (a converter
     /// running here): its file holds one server that can't connect, so the groups that
     /// use it have no way out around the proxy and Mihomo doesn't fetch the address.
@@ -1981,6 +1981,7 @@ impl Engine {
         }
         let ua = gen_mihomo::global_ua(body);
         let mut ready = Vec::new();
+        let sub_origin = sub_url.and_then(|s| reqwest::Url::parse(s).ok()).map(|u| u.origin());
         let sub_host = sub_url.and_then(url_host);
         let mut refused = Vec::new();
         for (name, url) in providers {
@@ -1989,7 +1990,8 @@ impl Engine {
                 self.refuse_provider(&name, &file, &mut ready, &mut refused);
                 continue;
             }
-            let device = if sub_host.is_some() && url_host(&url) == sub_host { self.settings().device_id } else { String::new() };
+            let same_origin = sub_origin.as_ref().is_some_and(|origin| reqwest::Url::parse(&url).is_ok_and(|u| u.origin() == *origin));
+            let device = if same_origin { self.settings().device_id } else { String::new() };
             // A local profile is the user's own config: no limits. Otherwise every address
             // is checked, and a name that leads to this computer is refused.
             let allow = |u: &str| provider_allowed(u, sub_url);
@@ -4952,6 +4954,35 @@ rules:
         // A converter on this computer, and the user's own file, keep theirs.
         for sub in [Some("http://127.0.0.1:25500/sub"), None] {
             assert_eq!(e.localize_providers(body, &home, super::ProviderRoute::Connect { via_proxy: false }, sub).await.0, body);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_provider_on_the_subscription_origin_gets_the_device_id() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap();
+        let body = format!("proxy-providers:\n  Mine: {{type: http, url: 'http://{host}/p', interval: 3600}}\n");
+        for (sub, expected) in [
+            (format!("http://{host}/sub"), true),
+            (format!("https://{host}/sub"), false),
+            (format!("http://127.0.0.1:{}/sub", host.port() ^ 1), false),
+        ] {
+            let serve = async {
+                let (mut stream, _) = tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                let mut sent = false;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() { break; }
+                    sent |= line.to_ascii_lowercase().starts_with("x-hwid:");
+                }
+                stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+                sent
+            };
+            let (sent, _) = tokio::join!(serve, e.localize_providers(&body, dir.path(), super::ProviderRoute::Compare, Some(&sub)));
+            assert_eq!(sent, expected, "{sub}");
         }
     }
 
