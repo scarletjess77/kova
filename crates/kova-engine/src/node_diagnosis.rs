@@ -1,6 +1,6 @@
-//! A single bounded HTTPS transfer through the isolated test core.
+//! Bounded HTTPS transfers through authenticated loopback SOCKS listeners.
 
-use std::net::{IpAddr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -110,14 +110,17 @@ fn tls_connector() -> Option<tokio_rustls::TlsConnector> {
     Some(tokio_rustls::TlsConnector::from(std::sync::Arc::new(verified.with_no_client_auth())))
 }
 
-async fn connect(mut tcp: TcpStream, proxy: SocketAddrV4, password: &str, target: IpAddr)
+async fn login(mut tcp: TcpStream, proxy: SocketAddrV4, password: &str) -> std::io::Result<TcpStream> {
+    udp_probe::validate_listener(&tcp, proxy)?;
+    udp_probe::authenticate(&mut tcp, kova_core::options::LOCAL_USER, password).await?;
+    Ok(tcp)
+}
+
+async fn connect(mut tcp: TcpStream, request: &[u8])
     -> Result<tokio_rustls::client::TlsStream<TcpStream>, DiagnosisStatus>
 {
     use DiagnosisStatus::{Failed, Handshake, Refused, Unavailable};
-    udp_probe::validate_listener(&tcp, proxy).map_err(|_| Unavailable)?;
-    udp_probe::authenticate(&mut tcp, kova_core::options::LOCAL_USER, password).await.map_err(|_| Unavailable)?;
-    let request = udp_probe::socks_request([5, 1, 0], SocketAddr::new(target, 443));
-    tcp.write_all(&request).await.map_err(|_| Failed)?;
+    tcp.write_all(request).await.map_err(|_| Failed)?;
     let mut head = [0; 4];
     tcp.read_exact(&mut head).await.map_err(|_| Failed)?;
     let len = match head {
@@ -139,6 +142,40 @@ async fn connect(mut tcp: TcpStream, proxy: SocketAddrV4, password: &str, target
     })
 }
 
+/// Check a 32 KiB download through the per-run mixed listener pinned to Mihomo's main proxy.
+/// Returns Some(true) on success, Some(false) on upstream failure, and None when local
+/// setup fails and the caller should skip this sample.
+pub(crate) async fn check_stall(port: u16, password: &str) -> Option<bool> {
+    check_stall_until(port, password, Instant::now() + Duration::from_secs(10)).await
+}
+
+async fn check_stall_until(port: u16, password: &str, deadline: Instant) -> Option<bool> {
+    if port == 0 || password.is_empty() {
+        return None;
+    }
+    let proxy = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let local = async {
+        let tcp = TcpStream::connect(proxy).await?;
+        login(tcp, proxy, password).await
+    };
+    let tcp = timeout_at(deadline, local).await.ok()?.ok()?;
+
+    // Send the domain through SOCKS so even with TUN active no local lookup is needed.
+    let mut request = vec![5, 1, 0, 3, u8::try_from(HOST.len()).ok()?];
+    request.extend_from_slice(HOST.as_bytes());
+    request.extend_from_slice(&443u16.to_be_bytes());
+    let upstream = async {
+        let stream = match connect(tcp, &request).await {
+            Ok(stream) => stream,
+            Err(DiagnosisStatus::Unavailable) => return None,
+            Err(_) => return Some(false),
+        };
+        let result = transfer(stream, Transfer::Diagnosis { deadline }, Duration::from_secs(5)).await;
+        Some(result.status == DiagnosisStatus::Ok && result.bytes == LIMIT)
+    };
+    timeout_at(deadline, upstream).await.unwrap_or(Some(false))
+}
+
 pub(crate) async fn download(tcp: TcpStream, proxy: SocketAddrV4, password: &str, target: IpAddr) -> NodeDiagnosis {
     let probe = Transfer::Diagnosis { deadline: Instant::now() + Duration::from_secs(15) };
     let result = run(tcp, proxy, password, target, probe).await;
@@ -150,7 +187,12 @@ pub(crate) async fn speed(tcp: TcpStream, proxy: SocketAddrV4, password: &str, t
 }
 
 async fn run(tcp: TcpStream, proxy: SocketAddrV4, password: &str, target: IpAddr, probe: Transfer) -> NodeSpeed {
-    match timeout(Duration::from_secs(8), connect(tcp, proxy, password, target)).await {
+    let setup = async {
+        let tcp = login(tcp, proxy, password).await.map_err(|_| DiagnosisStatus::Unavailable)?;
+        let request = udp_probe::socks_request([5, 1, 0], SocketAddr::new(target, 443));
+        connect(tcp, &request).await
+    };
+    match timeout(Duration::from_secs(8), setup).await {
         Ok(Ok(stream)) => transfer(stream, probe, Duration::from_secs(5)).await,
         Ok(Err(status)) => NodeSpeed::empty(status),
         Err(_) => NodeSpeed::empty(DiagnosisStatus::Timeout),
@@ -247,7 +289,6 @@ async fn transfer(stream: impl AsyncRead + AsyncWrite + Unpin, probe: Transfer, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
     use tokio::net::TcpListener;
 
     #[test]
@@ -262,6 +303,80 @@ mod tests {
         }
         assert_eq!(dial_failure("SOCKS listener: connection refused"), None);
         assert_eq!(serde_json::to_value(NodeDiagnosis::empty(DiagnosisStatus::Dns)).unwrap(), serde_json::json!({"status":"dns","bytes":0}));
+    }
+
+    async fn accept_login(listener: TcpListener) -> TcpStream {
+        let (mut socket, peer) = listener.accept().await.unwrap();
+        assert!(peer.ip().is_loopback());
+        let mut greeting = [0; 3];
+        socket.read_exact(&mut greeting).await.unwrap();
+        assert_eq!(greeting, [5, 1, 2]);
+        socket.write_all(&[5, 2]).await.unwrap();
+        let mut auth = [0; 14];
+        socket.read_exact(&mut auth).await.unwrap();
+        assert_eq!(&auth, b"\x01\x04kova\x07fixture");
+        socket
+    }
+
+    async fn accept_domain_request(listener: TcpListener) -> TcpStream {
+        let mut socket = accept_login(listener).await;
+        socket.write_all(&[1, 0]).await.unwrap();
+        let expected = b"\x05\x01\x00\x03\x14speed.cloudflare.com\x01\xbb";
+        let mut request = [0; 27];
+        socket.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, expected);
+        socket
+    }
+
+    #[tokio::test]
+    async fn stall_check_skips_missing_listener_and_rejected_login() {
+        assert_eq!(check_stall(0, "fixture").await, None);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reject = async {
+            let mut socket = accept_login(listener).await;
+            socket.write_all(&[1, 1]).await.unwrap();
+            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(check_stall(port, "fixture"), reject)
+        }).await.unwrap();
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn stall_check_counts_upstream_refusal_after_domain_connect() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let refuse = async {
+            let mut socket = accept_domain_request(listener).await;
+            socket.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+        };
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(check_stall(port, "fixture"), refuse)
+        }).await.unwrap();
+        assert_eq!(result, Some(false));
+    }
+
+    #[tokio::test]
+    async fn stall_check_counts_a_tls_handshake_timeout_and_closes_the_tunnel() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stall = async {
+            let mut socket = accept_domain_request(listener).await;
+            socket.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 1]).await.unwrap();
+            // Never answer the ClientHello. The shared deadline must drop the stream.
+            let mut hello = Vec::new();
+            socket.read_to_end(&mut hello).await.unwrap();
+            assert_eq!(hello.first(), Some(&22));
+            assert!(hello.windows(HOST.len()).any(|s| s == HOST.as_bytes()));
+        };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let (result, ()) = timeout(Duration::from_secs(3), async {
+            tokio::join!(check_stall_until(port, "fixture", deadline), stall)
+        }).await.unwrap();
+        assert!(Instant::now() >= deadline);
+        assert_eq!(result, Some(false));
     }
 
     async fn pair() -> (TcpStream, TcpStream) {

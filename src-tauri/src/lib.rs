@@ -1058,15 +1058,30 @@ async fn background(app: AppHandle, engine: Arc<Engine>) {
     tauri::async_runtime::spawn({
         let (app, engine) = (app.clone(), engine.clone());
         async move {
+            use tokio::time::{Instant, sleep_until};
+
+            let mut last = Instant::now();
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                if !engine.status().running {
-                    continue;
+                // Check the option at 40 seconds so enabling it during the
+                // original one-minute sleep never costs a whole minute.
+                sleep_until(last + Duration::from_secs(40)).await;
+                if !engine.settings().core.switch_on_stall {
+                    sleep_until(last + Duration::from_secs(60)).await;
                 }
-                let l = i18n::lang(&engine.settings());
-                if let Some((from, to)) = engine.check_node().await {
+                let started = Instant::now();
+                if engine.status().running
+                    && let Some((from, to)) = engine.check_node().await
+                {
+                    let l = i18n::lang(&engine.settings());
                     let _ = app.emit("toast", tr(l, "{} stopped answering; switched to {}", &[&from, &to]));
                 }
+                // Count transfer time towards the period. After suspension or
+                // an overrun, skip missed ticks instead of sending a burst.
+                last = if engine.settings().core.switch_on_stall && started.elapsed() < Duration::from_secs(40) {
+                    started
+                } else {
+                    Instant::now()
+                };
             }
         }
     });

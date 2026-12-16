@@ -349,6 +349,12 @@
             <button class="switch" role="switch" aria-label={t('Allow connections from LAN')} aria-checked={s.core.allow_lan} onclick={() => toggle((x) => x.core.allow_lan, (x, v) => (x.core.allow_lan = v))}></button></div>
           <div class="row-sw"><div><div class="t">{t('Switch away from a dead node')}</div><div class="d">{t('When the chosen node stops answering, move to the fastest one that works and say so')}</div></div>
             <button class="switch" role="switch" aria-label={t('Switch away from a dead node')} aria-checked={s.auto_switch} onclick={() => toggle((x) => x.auto_switch, (x, v) => (x.auto_switch = v))}></button></div>
+          <div class="row-sw"><div><div class="t">{t('Switch servers when downloads stall')}</div>
+            <div class="d" id="stall-details">
+              {t('Switch if two HTTPS checks in a row fail on a manually selected Mihomo server.')}
+              {t('32 KiB from {endpoint} every 40 s (up to ~3 MB/h plus overhead).', { endpoint: 'speed.cloudflare.com' })}
+            </div></div>
+            <button class="switch" role="switch" aria-label={t('Switch servers when downloads stall')} aria-describedby="stall-details" aria-checked={s.core.switch_on_stall ?? false} onclick={() => toggle((x) => x.core.switch_on_stall, (x, v) => (x.core.switch_on_stall = v))}></button></div>
           <div class="row-sw"><div><div class="t">{t('Switch to a faster server')}</div><div class="d">{t('The Fastest server group stays on its current server unless another is faster by more than this. Lower follows the fastest closely, higher avoids switching.')}</div>
             {#if tol >= NEVER_SWITCH}<div class="d">{t('Never: the group stays on the server it picked until that server stops answering.')}</div>{/if}</div>
             <select class="input tol" aria-label={t('Switch to a faster server')} value={tol} onchange={(e) => set((x) => (x.core.auto_tolerance = Number(e.currentTarget.value)))}>
@@ -780,7 +786,7 @@
   {#snippet cardContacts()}
       <FoldCard id="contacts" title={t('What Kova connects to')} closed>
         <div class="contacts">
-          <p class="hint">{t('Besides your servers, Kova contacts only these, and the last four only when you use that feature:')}</p>
+          <p class="hint">{t('Besides your servers, Kova contacts these addresses for the features listed below.')}</p>
           <dl>
             <dt class="mono">github.com</dt><dd>{t('Kova updates, cores and routing data')}</dd>
             <dt>{t('Your subscription’s address')}</dt><dd>{t('Updating the profile. Kova sends a random device ID made for this install, which providers use to count devices')}</dd>
@@ -788,7 +794,7 @@
             <dt class="mono">ipwho.is, ipinfo.io</dt><dd>{t('The Exit point card')}</dd>
             <dt class="mono">ya.ru</dt><dd>{t('What’s wrong? (whether the network works)')}</dd>
             <dt class="mono">api.ipify.org</dt><dd>{t('Privacy check')}</dd>
-            <dt class="mono">speed.cloudflare.com</dt><dd>{t('Speed test')}</dd>
+            <dt class="mono" dir="ltr">speed.cloudflare.com</dt><dd>{t('Speed test, Check connection and optional download checks (every 40 s) with fallback latency tests on failure')}</dd>
             <dt>{t('Sites in Site check')}</dt><dd>{t('Site check')}</dd>
           </dl>
         </div>
@@ -812,6 +818,7 @@
 {/if}
 
 <style>
+  #stall-details { overflow-wrap: anywhere; }
   .contacts dl { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 6px 14px; margin: 8px 0 0; font-size: 12px; }
   .contacts dt { overflow-wrap: anywhere; }
   .contacts dd { margin: 0; color: var(--muted); }

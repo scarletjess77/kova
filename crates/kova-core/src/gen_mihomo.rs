@@ -237,32 +237,57 @@ fn apply_smart(doc: &mut Mapping, opts: &RuntimeOptions, main: &str) -> Vec<Stri
     ]
 }
 
-/// The name of [`ReadyTunnel`]'s listener, unless the profile has one of that name.
-const READY_LISTENER: &str = "kova-ready";
+/// Mihomo refuses duplicate listener names. Keep the profile's names intact.
+fn add_listener(doc: &mut Mapping, base: &str, make: impl FnOnce(&str) -> Value) {
+    if matches!(doc.get("listeners"), None | Some(Yaml::Null)) {
+        doc.insert("listeners".into(), Yaml::Sequence(Vec::new()));
+    }
+    // Leave a malformed list for Mihomo to refuse as before.
+    let Some(Yaml::Sequence(listeners)) = doc.get_mut("listeners") else { return };
+    let taken: HashSet<_> = listeners.iter().filter_map(|l| l.get("name")?.as_str()).collect();
+    let mut name = base.to_string();
+    let mut n = 1;
+    while taken.contains(name.as_str()) {
+        n += 1;
+        name = format!("{base}-{n}");
+    }
+    listeners.push(serde_yaml_ng::to_value(make(&name)).expect("json to yaml"));
+}
+
+/// Pin transfer checks to their selectors even when the profile's rules go direct.
+/// A missing proxy would let Mihomo route the check like ordinary traffic.
+fn apply_stall_listener(doc: &mut Mapping, opts: &RuntimeOptions, main: &str) {
+    let Some(port) = opts.stall_port else { return };
+    if !opts.switch_on_stall || port == 0 || main.trim().is_empty() || main.trim().eq_ignore_ascii_case("DIRECT") {
+        return;
+    }
+    let password = opts.stall_password.as_str();
+    if password.trim().is_empty() || password == opts.local_password || password == opts.secret {
+        return;
+    }
+    let mut add = |base: &str, port: u16, proxy: &str| {
+        add_listener(doc, base, |name| json!({
+            "name": name, "type": "mixed", "listen": "127.0.0.1", "port": port, "udp": false,
+            "proxy": proxy, "users": [{ "username": LOCAL_USER, "password": password }],
+        }));
+    };
+    add("kova-stall", port, main);
+    // Mode can change without a reload, and GLOBAL can select a server independently.
+    if main != "GLOBAL" && let Some(global) = opts.stall_global_port && global != 0 && global != port {
+        add("kova-stall-global", global, "GLOBAL");
+    }
+}
 
 /// The listener of [`RuntimeOptions::ready_tunnel`]. One of Mihomo's `listeners`, not of
 /// its `tunnels`: those are opened after the proxy port, so with this a port that is
 /// still closed once the proxy port is open will not open at all.
 fn apply_ready_tunnel(doc: &mut Mapping, opts: &RuntimeOptions) {
     let Some(tunnel) = opts.ready_tunnel else { return };
-    let mut listeners = match doc.get("listeners") {
-        Some(Yaml::Sequence(s)) => s.clone(),
-        None | Some(Yaml::Null) => Vec::new(),
-        // Not a list: Mihomo refuses the config, as it did.
-        Some(_) => return,
-    };
-    let taken = |name: &str| listeners.iter().any(|l| l.get("name").and_then(Yaml::as_str) == Some(name));
-    // Mihomo refuses two listeners of one name.
-    let mut name = READY_LISTENER.to_string();
-    let mut n = 1;
-    while taken(&name) {
-        n += 1;
-        name = format!("{READY_LISTENER}-{n}");
-    }
     // Takes no login, and needs none: it leads nowhere but to Kova's port.
-    let listener = json!({ "name": name, "type": "tunnel", "listen": "127.0.0.1", "port": tunnel.port, "network": ["tcp"], "target": format!("127.0.0.1:{}", tunnel.target), "proxy": "DIRECT" });
-    listeners.push(serde_yaml_ng::to_value(listener).expect("json to yaml"));
-    doc.insert(Yaml::String("listeners".into()), Yaml::Sequence(listeners));
+    add_listener(doc, "kova-ready", |name| json!({
+        "name": name, "type": "tunnel", "listen": "127.0.0.1", "port": tunnel.port,
+        "network": ["tcp"], "target": format!("127.0.0.1:{}", tunnel.target), "proxy": "DIRECT",
+    }));
 }
 
 /// Who each rule in the config belongs to, by the name Mihomo logs it under, for smart
@@ -389,6 +414,7 @@ pub fn from_nodes(nodes: &[Node], plan: &Plan, bridges: &Bridges, opts: &Runtime
     let mut doc: Mapping = serde_yaml_ng::from_value(serde_yaml_ng::to_value(doc).expect("json to yaml")).expect("an object");
     apply_anti_dpi(&mut doc, opts);
     rules.extend(apply_smart(&mut doc, opts, PROXY));
+    apply_stall_listener(&mut doc, opts, PROXY);
     apply_ready_tunnel(&mut doc, opts);
     rules.extend(opts.tail_rules().iter().map(|r| r.to_clash(PROXY)));
     doc.insert(Yaml::String("rules".into()), serde_yaml_ng::to_value(rules).expect("strings"));
@@ -922,6 +948,7 @@ pub fn merge_clash(raw: &str, opts: &RuntimeOptions) -> Result<String, GenError>
     if opts.without_geodata {
         without_geodata(&mut doc);
     }
+    apply_stall_listener(&mut doc, opts, &main);
     apply_ready_tunnel(&mut doc, opts);
     crate::yaml::to_string(&doc).map_err(|e| GenError::Yaml(e.to_string()))
 }
@@ -2658,6 +2685,110 @@ rules:\n  - DOMAIN-SUFFIX,corp.example,Work\n  - RULE-SET,mine,Sel\n  - GEOSITE,
         o.smart = None;
         let plain: Value = serde_yaml_ng::from_str(&from_nodes(&nodes, &p, &Bridges::new(), &o)).unwrap();
         assert!(plain["rule-providers"].is_null() && plain["listeners"].is_null());
+    }
+
+    #[test]
+    fn stall_checks_need_a_private_login_and_a_restart() {
+        let nodes = [parse_link("trojan://pw@b.example:443#TR").unwrap()];
+        let p = plan(&nodes, CorePreference::Auto);
+        let links = |o: &RuntimeOptions| from_nodes(&nodes, &p, &Bridges::new(), o);
+        let mut o = opts();
+        o.local_password = "shared".into();
+        o.secret = "0123456789abcdef0123".into();
+        let off = links(&o);
+        o.stall_port = Some(5005);
+        o.stall_password = "0123456789abcdef0123456789abcdef".into();
+        assert_eq!(links(&o), off);
+
+        o.switch_on_stall = true;
+        let on = links(&o);
+        assert!(!only_routing_differs(&off, &on, false));
+        let doc: Value = serde_yaml_ng::from_str(&on).unwrap();
+        assert_eq!(doc["listeners"], json!([{
+            "name": "kova-stall", "type": "mixed", "listen": "127.0.0.1", "port": 5005, "udp": false,
+            "proxy": PROXY, "users": [{ "username": LOCAL_USER, "password": o.stall_password }],
+        }]));
+        for port in [Some(0), o.stall_port] {
+            assert_eq!(links(&RuntimeOptions { stall_global_port: port, ..o.clone() }), on);
+        }
+
+        o.stall_global_port = Some(5006);
+        assert_eq!(links(&RuntimeOptions { switch_on_stall: false, ..o.clone() }), off);
+        let both = links(&o);
+        let service = sanitize_for_service(&both).unwrap();
+        for text in [&both, &service] {
+            let config: Value = serde_yaml_ng::from_str(text).unwrap();
+            assert_eq!(config["listeners"], json!([doc["listeners"][0], {
+                "name": "kova-stall-global", "type": "mixed", "listen": "127.0.0.1", "port": 5006, "udp": false,
+                "proxy": "GLOBAL", "users": [{ "username": LOCAL_USER, "password": o.stall_password }],
+            }]));
+        }
+        for port in [None, Some(0)] {
+            assert_eq!(links(&RuntimeOptions { stall_port: port, ..o.clone() }), off);
+        }
+        for password in ["", "  ", o.local_password.as_str(), o.secret.as_str()] {
+            assert_eq!(links(&RuntimeOptions { stall_password: password.into(), ..o.clone() }), off);
+        }
+    }
+
+    #[test]
+    fn stall_checks_use_the_clash_selector_even_without_kova_rules() {
+        let raw = "proxies:
+  - {name: A, type: trojan, server: a, port: 443, password: x}
+proxy-groups:
+  - {name: Sel, type: select, proxies: [A]}
+listeners:
+  - {name: kova-stall, type: socks, port: 7000}
+  - {Name: kova-stall-2, type: socks, port: 7001}
+  - {Name: kova-stall-global, type: socks, port: 7002}
+rules:
+  - MATCH,DIRECT
+";
+        let mut o = opts();
+        o.secret = "0123456789abcdef0123".into();
+        o.allow_lan = true;
+        o.tun.enabled = true;
+        o.switch_on_stall = true;
+        o.stall_port = Some(5005);
+        o.stall_global_port = Some(5006);
+        o.stall_password = "0123456789abcdef0123456789abcdef".into();
+        o.smart = Some(SmartRuntime { lists_url: "http://127.0.0.1:5000/t/".into(), direct_port: 5001, proxy_port: 5002, password: "pw".into(), scope: Default::default() });
+        for apply in [false, true] {
+            o.apply_rules_to_clash_profiles = apply;
+            let merged = merge_clash(raw, &o).unwrap();
+            let service = sanitize_for_service(&merged).unwrap();
+            for text in [&merged, &service] {
+                let doc: Value = serde_yaml_ng::from_str(text).unwrap();
+                let listeners = doc["listeners"].as_array().unwrap();
+                assert_eq!(listeners.len(), if apply { 7 } else { 5 });
+                assert_eq!(listeners[0]["name"], "kova-stall");
+                assert_eq!(listeners[1]["name"], "kova-stall-2");
+                assert_eq!(listeners[2]["name"], "kova-stall-global");
+                assert_eq!(listeners[listeners.len() - 2], json!({
+                    "name": "kova-stall-3", "type": "mixed", "listen": "127.0.0.1", "port": 5005, "udp": false,
+                    "proxy": "Sel", "users": [{ "username": LOCAL_USER, "password": o.stall_password }],
+                }));
+                assert_eq!(listeners.last().unwrap(), &json!({
+                    "name": "kova-stall-global-2", "type": "mixed", "listen": "127.0.0.1", "port": 5006, "udp": false,
+                    "proxy": "GLOBAL", "users": [{ "username": LOCAL_USER, "password": o.stall_password }],
+                }));
+                assert_eq!(doc["rules"].as_array().unwrap().last().unwrap(), "MATCH,DIRECT");
+            }
+        }
+        o.smart = None;
+        for target in ["''", "'  '", "DIRECT"] {
+            let merged = merge_clash(&raw.replace("Sel", target), &o).unwrap();
+            let doc: Value = serde_yaml_ng::from_str(&merged).unwrap();
+            assert_eq!(doc["listeners"].as_array().unwrap().len(), 3);
+        }
+
+        // Without a selector the main listener already targets GLOBAL.
+        let merged = merge_clash("proxies: []\n", &o).unwrap();
+        let doc: Value = serde_yaml_ng::from_str(&merged).unwrap();
+        assert_eq!(doc["listeners"].as_array().unwrap().len(), 1);
+        assert_eq!(doc["listeners"][0]["name"], "kova-stall");
+        assert_eq!(doc["listeners"][0]["port"], 5005);
+        assert_eq!(doc["listeners"][0]["proxy"], "GLOBAL");
     }
 
     /// The tunnel Kova looks through goes into every run's config, next to whatever the

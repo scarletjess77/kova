@@ -47,7 +47,8 @@ No accounts, ads or telemetry. Kova contacts other services only for these featu
 - **Exit point** on the dashboard: `ipwho.is` (or `ipinfo.io`).
 - **Latency tests and health checks:** `www.gstatic.com` (or the address set in Settings → Servers), through the servers.
 - **What's wrong?** diagnostics: `ya.ru`, to check that the network itself works.
-- **Privacy check:** `ipify.org`. **Speed test:** `speed.cloudflare.com`.
+- **Privacy check:** `ipify.org`.
+- **Speed test** and **Check connection** use `speed.cloudflare.com`. **Switch servers when downloads stall** (off by default) uses the same address for 32 KiB HTTPS downloads every 40 seconds through the manually selected Mihomo server (up to about 3 MB per hour plus overhead) and for additional latency tests through other servers on failure.
 - **Site check:** the sites in its list, only when it is run.
 - **Updates:** `github.com`, for Kova, the cores and the routing data.
 - **Subscription updates** carry a random device ID made once per install (not a hardware ID); providers with device limits count devices by it.

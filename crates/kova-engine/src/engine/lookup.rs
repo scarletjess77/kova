@@ -763,7 +763,7 @@ mod tests {
             }
         }
         assert_eq!(core.exited().is_some(), core_ends);
-        let run = Running { id: super::super::next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api: Some(Mihomo::new(api, "secret")), nodes: Vec::new(), clash: None, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
+        let run = Running { id: super::super::next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api: Some(Mihomo::new(api, "secret")), nodes: Vec::new(), clash: None, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), stall: None, tun_active: false, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
         *engine.run.lock().await = Some(run);
         engine.set_status(|s| {
             s.running = true;

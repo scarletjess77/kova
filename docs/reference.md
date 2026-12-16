@@ -310,6 +310,7 @@ Changes apply right away. A running connection restarts when needed. Each card c
 - **Skip the system proxy for** (desktop only): a list of addresses that bypass the system proxy. Default covers localhost, `127.*`, private ranges, `*.local` and `<local>`.
 - **Allow connections from LAN** (default off): shares the proxy with other devices. Kova shows the address and a password; other devices sign in as `kova`. With an Xray core the LAN uses two ports above the proxy port (HTTP and SOCKS5). **Risk:** anyone on your network with the password can use your connection.
 - **Switch away from a dead node** (default on): when the chosen node stops answering, moves to the fastest one that works and says so.
+- **Switch servers when downloads stall** (default off) works independently of **Switch away from a dead node**. Every 40 seconds Kova downloads 32 KiB over HTTPS from `speed.cloudflare.com` through the manually selected Mihomo server, even with TUN active. The check bypasses app routing rules and never uses DIRECT. After two consecutive failures, Kova tests other servers’ latency against `speed.cloudflare.com` and aims to switch to a working server within two minutes of the stall. The downloads use up to about 3 MB per hour plus overhead. Kova checks up to 16 alternatives per attempt against Cloudflare, using additional data. If none respond and the separate dead-node check also fails twice in a row, Kova can retry using the configured **Latency test address**. Changing this option may reconnect Kova.
 - **Switch to a faster server** (new in 0.3.0): default **if faster by 50 ms**; the options read **if faster by 10 ms**, **if faster by 25 ms**, **if faster by 50 ms**, **if faster by 100 ms**, **if faster by 200 ms**, **Never**. The **Fastest server** group stays on its server unless another is faster by more than this. **Never** keeps the server until it stops answering. Lower follows the fastest closely; higher avoids switching.
 - **IPv6** (default on). With it off, IPv6 traffic can go around TUN; the privacy check warns about that.
 - **Sniff domains** (default on): reads TLS and HTTP hostnames so domain rules also work for connections made by IP.
@@ -440,7 +441,7 @@ Besides your servers:
 | `ipwho.is`, `ipinfo.io` | The **Exit point** card |
 | `ya.ru` | **What's wrong?** |
 | `api.ipify.org` | **Privacy check** |
-| `speed.cloudflare.com` | **Speed test** |
+| `speed.cloudflare.com` | **Speed test**, **Check connection** and, when **Switch servers when downloads stall** is on, a 32 KiB download every 40 seconds and fallback latency tests on failure |
 | `stun.cloudflare.com:3478` | **Test UDP**, through the server whose configuration you opened |
 | The sites in **Site check** | Only when you run it |
 

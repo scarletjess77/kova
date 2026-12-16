@@ -28,6 +28,7 @@ mod drain;
 mod history;
 pub mod lookup;
 mod ready;
+mod switching;
 mod udp;
 
 pub use history::{TrafficExhaustionEstimate, TrafficHistoryDay, TrafficHistoryProgram, TrafficHistoryReport};
@@ -550,6 +551,8 @@ struct Running {
     metrics_port: u16,
     /// The group `GLOBAL` should point at in Global mode.
     main_group: String,
+    /// Authenticated probe listener, including on runs without live reload.
+    stall: Option<switching::Listeners>,
     tun_active: bool,
     warning: Option<String>,
     /// Kova's end of the tunnel the connect looked through (see [`ready`]), kept while
@@ -647,8 +650,12 @@ pub struct Engine {
     /// Android: the VPN interface the system opened for Kova. Mihomo reads and writes
     /// it directly; it stays open across core restarts and is closed on disconnect.
     tun_fd: std::sync::Mutex<Option<i32>>,
-    /// Checks in a row the chosen node failed; see [`Engine::check_node`].
-    node_failures: std::sync::atomic::AtomicU32,
+    /// Background checks never queue behind one another.
+    node_checks: Mutex<switching::History>,
+    /// Route changes can overlap as before. A background probe needs exclusive
+    /// access, and yields immediately to a pending change.
+    selecting: tokio::sync::RwLock<()>,
+    node_revision: watch::Sender<u64>,
     /// The screen is off (Android): background checks run less often.
     quiet: std::sync::atomic::AtomicBool,
     /// Android: the phone is on mobile data rather than Wi-Fi (see `mobile_server`).
@@ -1117,7 +1124,9 @@ impl Engine {
             asked: Default::default(),
             asking: Default::default(),
             tun_fd: std::sync::Mutex::new(None),
-            node_failures: Default::default(),
+            node_checks: Default::default(),
+            selecting: Default::default(),
+            node_revision: watch::channel(0).0,
             quiet: Default::default(),
             on_mobile: Default::default(),
             network_restarting: Default::default(),
@@ -1203,6 +1212,11 @@ impl Engine {
         let mut new = s.clone();
         change(&mut new)?;
         new.save(&self.paths)?;
+        if new.core != s.core || new.auto_switch != s.auto_switch || new.active_profile != s.active_profile
+            || new.mobile_server != s.mobile_server || new.combined_skip != s.combined_skip
+        {
+            self.invalidate_node_checks();
+        }
         if new.kill_switch && !s.kill_switch {
             self.udp_interrupt.send_replace(udp::Interruption::KillSwitch);
         }
@@ -1346,6 +1360,7 @@ impl Engine {
             _ = cancel.wait_for(|current| *current != epoch) => return Ok(false),
             result = async {
                 let api = r.api.clone()?;
+                let _choice = self.changing_selection().await;
                 api.set_mode(mode).await.ok()?;
                 Self::record_live_mode(r, mode);
                 // Probes in flight may have used the old mode, even if the
@@ -2393,6 +2408,7 @@ impl Engine {
             return true;
         }
         let Some(r) = run.as_mut() else { return false };
+        let _choice = self.changing_selection().await;
         let Some((mut next, nodes)) = self.next_config(r, update).await else { return false };
         // A Mihomo that has exited leaves its port to whoever takes it. (The service
         // looks at its own.)
@@ -2403,6 +2419,10 @@ impl Engine {
         }
         let (Some(api), Some(was)) = (r.api.clone(), r.live.as_deref()) else { return false };
         let main_group = if next.profile.format == Format::Clash { gen_mihomo::main_group_of(&next.body) } else { PROXY.to_string() };
+        // A change in the number of pinned listeners needs fresh ports.
+        if r.stall.is_some() && (r.main_group == "GLOBAL") != (main_group == "GLOBAL") {
+            return false;
+        }
         // The same config as the running one is not loaded again: loading closes the
         // connections through a proxy provider's servers.
         if next.config != was.config || next.files != was.files {
@@ -2879,6 +2899,7 @@ impl Engine {
                 // A disconnect from here on has taken the connection down (or will): leave
                 // it alone, and don't set the system proxy for it.
                 if let Some(api) = api.filter(|_| self.stop_epoch() == epoch) {
+                    let _choice = self.changing_selection().await;
                     // Mihomo's GLOBAL group starts on DIRECT, so Global mode would bypass the
                     // proxy. Point it at the main group; a choice the user made in GLOBAL is
                     // restored right after and wins.
@@ -3007,6 +3028,7 @@ impl Engine {
     async fn stop_locked(&self, mut run: tokio::sync::MutexGuard<'_, Option<Running>>) -> Result<()> {
         // Again under the lock: a dropped connection cleaned up meanwhile sets the hold.
         self.lift_hold();
+        self.invalidate_node_checks();
         let taken = run.take();
         self.set_status(|s| s.busy = true);
         let _udp = self.pause_udp(udp::Interruption::Stopped).await;
@@ -3065,6 +3087,7 @@ impl Engine {
         }
         // Nothing was running (a disconnect got there first): nothing to start over.
         let Some(r) = run.take() else { return Ok(()) };
+        self.invalidate_node_checks();
         r.shutdown().await;
         self.set_status(|s| s.running = false);
         drop(run);
@@ -3368,6 +3391,9 @@ impl Engine {
         let quiet = purpose == Purpose::Tester;
         // As the user has them, before this run's own values go in.
         let settings = opts.clone();
+        opts.stall_port = None;
+        opts.stall_global_port = None;
+        opts.stall_password.clear();
         opts.rule_profile = profile.id.clone();
         opts.own_profile = is_own(&profile);
         opts.approved_xray_authorities = self.approved_xray_body(&profile, &body);
@@ -3483,6 +3509,7 @@ impl Engine {
                 known: Default::default(),
                 metrics_port: opts.xray_metrics_port,
                 main_group: PROXY.into(),
+                stall: None,
                 tun_active: false,
                 warning,
                 probe: None,
@@ -3662,12 +3689,17 @@ impl Engine {
         }
         // To tell when Mihomo carries traffic. A latency test sends none through it. Its
         // port is none of those chosen above, which nothing listens on yet.
-        let chosen: Vec<u16> = [opts.mixed_port, opts.controller_port, opts.xray_metrics_port]
+        let mut chosen: Vec<u16> = [opts.mixed_port, opts.controller_port, opts.xray_metrics_port]
             .into_iter()
             .chain(bridges.values().copied())
             .chain(opts.anti_dpi_port)
             .chain(opts.smart.iter().flat_map(|s| [s.direct_port, s.proxy_port]))
             .collect();
+        let stall = if !quiet && opts.switch_on_stall {
+            Some(switching::Listeners::allocate(&mut opts, &main_group, &mut chosen)?)
+        } else {
+            None
+        };
         let probe = if quiet { None } else { ready::Probe::new(&chosen).await.map(Arc::new) };
         opts.ready_tunnel = probe.as_ref().map(|p| p.tunnel());
         let home = run_dir.join("mihomo");
@@ -3840,6 +3872,7 @@ impl Engine {
             known,
             metrics_port: 0,
             main_group,
+            stall,
             tun_active: opts.tun.enabled,
             warning,
             probe: probe.clone(),
@@ -4303,6 +4336,7 @@ impl Engine {
     }
 
     pub async fn select(&self, group: &str, name: &str) -> Result<()> {
+        let choice = self.changing_selection().await;
         let key = self.selection_key(group);
         self.change_settings(|s| {
             s.selections.insert(key, name.to_string());
@@ -4321,12 +4355,16 @@ impl Engine {
         match (api, front) {
             (Some(api), _) => {
                 api.select(group, name).await?;
+                drop(choice);
                 // Existing connections keep their old route; close those through this group
                 // so the switch is immediate. The others (a Direct rule's) are not affected.
                 let _ = api.close_via(group).await;
                 Ok(())
             }
-            (None, Some(CoreKind::Xray)) => self.restart().await,
+            (None, Some(CoreKind::Xray)) => {
+                drop(choice);
+                self.restart().await
+            }
             _ => Ok(()),
         }
     }
@@ -4511,6 +4549,7 @@ impl Engine {
     /// mobile data (when set), else the user's own choice. `network_changed`: the phone
     /// moved to another network, so every open connection has a dead path.
     async fn apply_network_choice(&self, network_changed: bool) {
+        let choice = self.changing_selection().await;
         let mobile = self.on_mobile.load(std::sync::atomic::Ordering::Relaxed);
         let (api, main) = {
             let run = self.run.lock().await;
@@ -4525,6 +4564,7 @@ impl Engine {
             None => (self.settings().selections.get(&self.selection_key(&main)).cloned().unwrap_or_else(|| AUTO.to_string()), false),
         };
         if api.select(&main, &target).await.is_ok() {
+            drop(choice);
             if network_changed {
                 // Connections made on the other network have a dead path, direct ones too;
                 // start them all over.
@@ -4574,60 +4614,6 @@ impl Engine {
             }
         }
         Some(name)
-    }
-
-    /// Called every minute or so while connected: when the node chosen in the main group
-    /// has failed two checks in a row, pick the fastest working node of that group and
-    /// say which. Groups that pick a node themselves (Auto, Fallback) are left alone, and
-    /// so is everything when no node answers, as then the network itself is down.
-    ///
-    /// The switch lasts for this connection only, like the one for mobile data: the
-    /// user's own choice stays saved, is used again on the next connect (and switched
-    /// away from again if it is still down), and is where Wi-Fi goes back to.
-    pub async fn check_node(&self) -> Option<(String, String)> {
-        use std::sync::atomic::Ordering;
-        if !self.settings().auto_switch || self.settings().core.mode == Mode::Direct {
-            return None;
-        }
-        let (api, main) = {
-            let run = self.run.lock().await;
-            let r = run.as_ref()?;
-            (r.api.clone()?, r.main_group.clone())
-        };
-        let snap = api.proxies().await.ok()?;
-        let group = snap.groups.iter().find(|g| g.name == main && g.kind == "Selector")?;
-        let is_node = |n: &str| snap.proxies.get(n).is_some_and(|p| !snap.groups.iter().any(|g| g.name == n) && !["Direct", "Reject", "RejectDrop", "Pass", "Compatible", "Dns"].contains(&p.kind.as_str()));
-        let chosen = group.now.clone();
-        if !is_node(&chosen) {
-            return None;
-        }
-        let test_url = self.settings().core.test_url().to_string();
-        if api.delay(&chosen, &test_url, 5000).await.ok().flatten().is_some() {
-            self.node_failures.store(0, Ordering::SeqCst);
-            return None;
-        }
-        if self.node_failures.fetch_add(1, Ordering::SeqCst) + 1 < 2 {
-            return None;
-        }
-        self.node_failures.store(0, Ordering::SeqCst);
-        let candidates: Vec<String> = group.all.iter().filter(|n| **n != chosen && is_node(n)).cloned().collect();
-        let tested: Vec<(String, Option<u32>)> = futures_util::stream::iter(candidates)
-            .map(|n| {
-                let api = api.clone();
-                let test_url = &test_url;
-                async move {
-                    let d = api.delay(&n, test_url, 5000).await.ok().flatten();
-                    (n, d)
-                }
-            })
-            .buffer_unordered(16)
-            .collect()
-            .await;
-        let (best, _) = tested.into_iter().filter_map(|(n, d)| d.map(|d| (n, d))).min_by_key(|(_, d)| *d)?;
-        api.select(&main, &best).await.ok()?;
-        // Connections stuck on the dead node would keep hanging; start them over.
-        let _ = api.close_via(&main).await;
-        Some((chosen, best))
     }
 
     /// Check one site through Kova (when connected) and directly. A site that opens only
@@ -5550,7 +5536,7 @@ mod update_tests {
             #[cfg(not(windows))]
             let (bin, args) = (std::path::PathBuf::from("/bin/sleep"), ["60"].as_slice());
             let core = CoreProcess::spawn("mihomo", &bin, args, &e.paths.runtime_dir(), &[], Arc::new(|_, _| {}))?;
-            let mut run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: tun && !unavailable, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
+            let mut run = Running { id: next_run_id(), front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api: None, nodes: Vec::new(), clash: None, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), stall: None, tun_active: tun && !unavailable, warning: None, probe: None, geodata: Default::default(), ended: false, unheard: false };
             with(&mut run);
             Ok((run, kova_core::compat::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }))
         };
@@ -5827,7 +5813,7 @@ mod update_tests {
         let core = CoreProcess::spawn("mihomo", &bin, args, &dir, &[], Arc::new(|_, _| {})).unwrap();
         let id = next_run_id();
         let geodata = crate::geodata::installed(&e.paths.cores_dir());
-        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api: None, nodes, clash, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), tun_active: false, warning: None, probe: None, geodata, ended: false, unheard: false });
+        *e.run.lock().await = Some(Running { id, front: Front::Local(core), front_kind: CoreKind::Mihomo, sidecar: None, shoes: None, protected_programs: Vec::new(), tasks: Vec::new(), api: None, nodes, clash, live: None, known: Default::default(), metrics_port: 0, main_group: "Proxy".into(), stall: None, tun_active: false, warning: None, probe: None, geodata, ended: false, unheard: false });
         id
     }
 

@@ -64,6 +64,8 @@ export interface RuntimeOptions {
   torrent: TorrentRoute | null;
   /** Milliseconds faster another server must be before the Fastest-server groups switch (0 to 1000). */
   auto_tolerance: number;
+  /** Opt in to checking downloads through the manually selected Mihomo server. */
+  switch_on_stall: boolean;
 }
 
 export type TorrentRoute = 'proxy' | 'direct' | 'block';

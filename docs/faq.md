@@ -8,7 +8,7 @@ Short answers about Kova. For every option see [reference.md](reference.md). For
 A free VPN client for Windows, macOS, Linux and Android (phones and TV). It runs the Mihomo and Xray cores for you. You add servers from your provider and press the power button. Kova does not sell servers.
 
 ### Is Kova free? Does it collect data?
-It is free (GPL-3.0-or-later). It has no accounts, ads or telemetry. It contacts only the addresses listed under **Settings → What Kova connects to**: GitHub for updates, your subscription address, and a few services for features you run yourself (exit address, privacy check, speed test, Site check). Subscription updates carry a random device ID made once per install, not a hardware ID.
+It is free (GPL-3.0-or-later). It has no accounts, ads or telemetry. It contacts only the addresses listed under **Settings → What Kova connects to**: GitHub for updates, your subscription address, and services for latency tests, exit address lookup, privacy checks, speed tests and Site check. If you enable **Switch servers when downloads stall**, Kova also contacts `speed.cloudflare.com` in the background for downloads and fallback latency tests. Subscription updates carry a random device ID made once per install, not a hardware ID.
 
 ### How do I start?
 Open **Profiles**, press **Add profile**, paste your subscription link or share links, press **Import**. Then press the power button on the **Dashboard**. On a first start the Dashboard asks **Where are you?** so local sites can go direct.
@@ -43,6 +43,8 @@ It switches only when another server is faster by more than a tolerance, 50 ms b
 
 ### What happens if my server stops working?
 With **Switch away from a dead node** (on by default) Kova moves to the fastest working server and tells you.
+
+If a server still answers latency tests but downloads stall, turn on **Switch servers when downloads stall** in **Settings → Network**. This separate option is off by default. Every 40 seconds Kova downloads 32 KiB over HTTPS from `speed.cloudflare.com` through the Mihomo server you chose manually. After two failed checks in a row, Kova looks for a working replacement. The downloads use up to about 3 MB per hour plus overhead. Failures also trigger latency tests through other servers to the same address.
 
 ### How do I choose a server?
 On the **Dashboard**, **Quick switch**, or on **Proxies** click a server in a select group. Star servers you use often (new in 0.3.0) and press **Favorites** to see only those.

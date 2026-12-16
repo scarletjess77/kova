@@ -417,6 +417,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Skip the system proxy for</strong> (desktop only): a list of addresses that bypass the system proxy. Default covers localhost, <code>127.*</code>, private ranges, <code>*.local</code> and <code>&lt;local&gt;</code>.</li>
 <li><strong>Allow connections from LAN</strong> (default off): shares the proxy with other devices. Kova shows the address and a password; other devices sign in as <code>kova</code>. With an Xray core the LAN uses two ports above the proxy port (HTTP and SOCKS5). <strong>Risk:</strong> anyone on your network with the password can use your connection.</li>
 <li><strong>Switch away from a dead node</strong> (default on): when the chosen node stops answering, moves to the fastest one that works and says so.</li>
+<li><strong>Switch servers when downloads stall</strong> (default off) works independently of <strong>Switch away from a dead node</strong>. Every 40 seconds Kova downloads 32 KiB over HTTPS from <code>speed.cloudflare.com</code> through the manually selected Mihomo server, even with TUN active. The check bypasses app routing rules and never uses DIRECT. After two consecutive failures, Kova tests other servers’ latency against <code>speed.cloudflare.com</code> and aims to switch to a working server within two minutes of the stall. The downloads use up to about 3 MB per hour plus overhead. Kova checks up to 16 alternatives per attempt against Cloudflare, using additional data. If none respond and the separate dead-node check also fails twice in a row, Kova can retry using the configured <strong>Latency test address</strong>. Changing this option may reconnect Kova.</li>
 <li><strong>Switch to a faster server</strong> (new in 0.3.0): default <strong>if faster by 50 ms</strong>; the options read <strong>if faster by 10 ms</strong>, <strong>if faster by 25 ms</strong>, <strong>if faster by 50 ms</strong>, <strong>if faster by 100 ms</strong>, <strong>if faster by 200 ms</strong>, <strong>Never</strong>. The <strong>Fastest server</strong> group stays on its server unless another is faster by more than this. <strong>Never</strong> keeps the server until it stops answering. Lower follows the fastest closely; higher avoids switching.</li>
 <li><strong>IPv6</strong> (default on). With it off, IPv6 traffic can go around TUN; the privacy check warns about that.</li>
 <li><strong>Sniff domains</strong> (default on): reads TLS and HTTP hostnames so domain rules also work for connections made by IP.</li>
@@ -524,7 +525,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <tr><td><code>ipwho.is</code>, <code>ipinfo.io</code></td><td>The <strong>Exit point</strong> card</td></tr>
 <tr><td><code>ya.ru</code></td><td><strong>What's wrong?</strong></td></tr>
 <tr><td><code>api.ipify.org</code></td><td><strong>Privacy check</strong></td></tr>
-<tr><td><code>speed.cloudflare.com</code></td><td><strong>Speed test</strong></td></tr>
+<tr><td><code>speed.cloudflare.com</code></td><td><strong>Speed test</strong>, <strong>Check connection</strong> and, when <strong>Switch servers when downloads stall</strong> is on, a 32 KiB download every 40 seconds and fallback latency tests on failure</td></tr>
 <tr><td><code>stun.cloudflare.com:3478</code></td><td><strong>Test UDP</strong>, through the server whose configuration you opened</td></tr>
 <tr><td>The sites in <strong>Site check</strong></td><td>Only when you run it</td></tr>
 </tbody>
@@ -852,6 +853,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>Не использовать системный прокси для</strong> (только на компьютере): список адресов, которые идут мимо системного прокси. По умолчанию это localhost, <code>127.*</code>, частные диапазоны, <code>*.local</code> и <code>&lt;local&gt;</code>.</li>
 <li><strong>Разрешить подключения из локальной сети</strong> (по умолчанию выключено): открывает прокси другим устройствам. Kova показывает адрес и пароль; другие устройства входят под именем <code>kova</code>. С ядром Xray локальная сеть использует два порта выше порта прокси (HTTP и SOCKS5). <strong>Риск:</strong> любой в вашей сети, кто знает пароль, может пользоваться вашим подключением.</li>
 <li><strong>Уходить с неработающего сервера</strong> (по умолчанию включено): когда выбранный сервер перестаёт отвечать, переходит на самый быстрый рабочий и сообщает об этом.</li>
+<li><strong>Переключаться при зависании загрузки</strong> (по умолчанию выключено) работает независимо от параметра <strong>Уходить с неработающего сервера</strong>. Каждые 40 секунд Kova скачивает 32 КиБ по HTTPS с <code>speed.cloudflare.com</code> через выбранный вручную сервер Mihomo, в том числе при активном TUN. Проверка обходит правила маршрутизации приложений и никогда не идёт через DIRECT. Если две проверки подряд не удались, Kova измеряет задержку до <code>speed.cloudflare.com</code> через другие серверы и старается перейти на рабочий сервер в течение двух минут с начала сбоя. На загрузки уходит до 3 МБ в час плюс служебный трафик. Проверки через Cloudflare расходуют дополнительный трафик и охватывают до 16 резервных серверов за попытку. Если ни один не отвечает и отдельная проверка текущего сервера тоже дважды подряд не удалась, Kova может повторить попытку с адресом из настройки <strong>Адрес для проверки задержки</strong>. При изменении этой настройки Kova может переподключиться.</li>
 <li><strong>Переключаться на более быстрый сервер</strong> (новое в 0.3.0): по умолчанию <strong>если быстрее на 50 мс</strong>; варианты: <strong>если быстрее на 10 мс</strong>, <strong>если быстрее на 25 мс</strong>, <strong>если быстрее на 50 мс</strong>, <strong>если быстрее на 100 мс</strong>, <strong>если быстрее на 200 мс</strong>, <strong>Никогда</strong>. Группа <strong>Самый быстрый сервер</strong> остаётся на своём сервере, пока другой не окажется быстрее более чем на это значение. <strong>Никогда</strong> держится за сервер, пока он не перестанет отвечать. Чем меньше значение, тем точнее группа следует за самым быстрым; чем больше, тем реже переключается.</li>
 <li><strong>IPv6</strong> (по умолчанию включён). Если выключить, трафик IPv6 может идти в обход TUN; проверка приватности об этом предупреждает.</li>
 <li><strong>Определять домены</strong> (по умолчанию включено): читает имена узлов из TLS и HTTP, чтобы правила по доменам работали и для соединений по IP-адресу.</li>
@@ -959,7 +961,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <tr><td><code>ipwho.is</code>, <code>ipinfo.io</code></td><td>Карточка <strong>Точка выхода</strong></td></tr>
 <tr><td><code>ya.ru</code></td><td><strong>Что не так?</strong></td></tr>
 <tr><td><code>api.ipify.org</code></td><td><strong>Проверка приватности</strong></td></tr>
-<tr><td><code>speed.cloudflare.com</code></td><td><strong>Тест скорости</strong></td></tr>
+<tr><td><code>speed.cloudflare.com</code></td><td><strong>Тест скорости</strong>, <strong>Проверить соединение</strong> и, если включено <strong>Переключаться при зависании загрузки</strong>, загрузка 32 КиБ каждые 40 секунд и проверка задержки резервных серверов при сбое</td></tr>
 <tr><td><code>stun.cloudflare.com:3478</code></td><td><strong>Проверить UDP</strong>, через сервер, конфигурацию которого вы открыли</td></tr>
 <tr><td>Сайты из <strong>Проверка сайтов</strong></td><td>Только когда вы запускаете проверку</td></tr>
 </tbody>
@@ -1287,6 +1289,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>عبور از پراکسی سیستم برای</strong> (فقط رایانه): فهرستی از نشانی‌هایی که از پراکسی سیستم نمی‌گذرند. پیش‌فرض localhost، <code>127.*</code>، بازه‌های خصوصی، <code>*.local</code> و <code>&lt;local&gt;</code> را پوشش می‌دهد.</li>
 <li><strong>اجازهٔ اتصال از شبکهٔ محلی</strong> (به‌طور پیش‌فرض خاموش): پراکسی را با دستگاه‌های دیگر به اشتراک می‌گذارد. Kova نشانی و یک رمز عبور نشان می‌دهد؛ دستگاه‌های دیگر با نام <code>kova</code> وارد می‌شوند. با هستهٔ Xray، شبکهٔ محلی از دو پورت بالاتر از پورت پراکسی (HTTP و SOCKS5) استفاده می‌کند. <strong>خطر:</strong> هر کسی در شبکهٔ شما که رمز را داشته باشد می‌تواند از اتصال شما استفاده کند.</li>
 <li><strong>رها کردن سرور ازکارافتاده</strong> (به‌طور پیش‌فرض روشن): وقتی سرور انتخاب‌شده دیگر پاسخ ندهد، به سریع‌ترین سرور سالم می‌رود و اعلام می‌کند.</li>
+<li><strong>تغییر سرور هنگام توقف دانلود</strong> (به‌طور پیش‌فرض خاموش) مستقل از <strong>رها کردن سرور ازکارافتاده</strong> کار می‌کند. حتی با TUN فعال، Kova هر ۴۰ ثانیه از طریق سرور Mihomo که دستی انتخاب کرده‌اید، ۳۲ کیبی‌بایت با HTTPS از <code>speed.cloudflare.com</code> دانلود می‌کند. این بررسی از قوانین مسیریابی برنامه‌ها پیروی نمی‌کند و هرگز از DIRECT استفاده نمی‌کند. اگر دو بررسی پیاپی ناموفق باشد، Kova تأخیر دسترسی به <code>speed.cloudflare.com</code> را از طریق سرورهای دیگر می‌سنجد و تلاش می‌کند ظرف دو دقیقه از شروع اختلال به سرور سالمی وصل شود. دانلودها در هر ساعت تا حدود ۳ مگابایت به‌علاوهٔ سربار مصرف می‌کنند. بررسی دسترسی به Cloudflare از طریق حداکثر ۱۶ سرور جایگزین در هر تلاش، دادهٔ بیشتری مصرف می‌کند. اگر هیچ‌کدام پاسخ ندهند و بررسی جداگانهٔ سرور فعلی هم دو بار پیاپی ناموفق باشد، Kova می‌تواند سرورهای جایگزین را دوباره با <strong>نشانی آزمایش تأخیر</strong> تنظیم‌شده بررسی کند. تغییر این گزینه ممکن است باعث اتصال مجدد Kova شود.</li>
 <li><strong>تغییر به سرور سریع‌تر</strong> (جدید در 0.3.0): پیش‌فرض <strong>اگر 50 ms سریع‌تر باشد</strong>؛ گزینه‌ها: <strong>اگر 10 ms سریع‌تر باشد</strong>، <strong>اگر 25 ms سریع‌تر باشد</strong>، <strong>اگر 50 ms سریع‌تر باشد</strong>، <strong>اگر 100 ms سریع‌تر باشد</strong>، <strong>اگر 200 ms سریع‌تر باشد</strong>، <strong>هرگز</strong>. گروه <strong>سریع‌ترین سرور</strong> روی سرور خودش می‌ماند مگر سرور دیگری بیش از این مقدار سریع‌تر باشد. <strong>هرگز</strong> سرور را تا وقتی پاسخ می‌دهد نگه می‌دارد. مقدار کمتر دقیق‌تر سریع‌ترین را دنبال می‌کند؛ مقدار بیشتر از تغییر پرهیز می‌کند.</li>
 <li><strong>IPv6</strong> (به‌طور پیش‌فرض روشن). وقتی خاموش باشد، ترافیک IPv6 ممکن است از کنار TUN برود؛ بررسی حریم خصوصی دربارهٔ آن هشدار می‌دهد.</li>
 <li><strong>شناسایی دامنه‌ها</strong> (به‌طور پیش‌فرض روشن): نام میزبان را از TLS و HTTP می‌خواند تا قوانین دامنه برای اتصال‌هایی که با IP برقرار می‌شوند هم کار کنند.</li>
@@ -1394,7 +1397,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <tr><td><code>ipwho.is</code>، <code>ipinfo.io</code></td><td>کارت <strong>نقطهٔ خروج</strong></td></tr>
 <tr><td><code>ya.ru</code></td><td><strong>مشکل چیست؟</strong></td></tr>
 <tr><td><code>api.ipify.org</code></td><td><strong>بررسی حریم خصوصی</strong></td></tr>
-<tr><td><code>speed.cloudflare.com</code></td><td><strong>آزمون سرعت</strong></td></tr>
+<tr><td><code>speed.cloudflare.com</code></td><td><strong>آزمون سرعت</strong>، <strong>بررسی اتصال</strong> و در صورت روشن بودن <strong>تغییر سرور هنگام توقف دانلود</strong>، دانلود ۳۲ کیبی‌بایت هر ۴۰ ثانیه و سنجش تأخیر سرورهای جایگزین در صورت شکست</td></tr>
 <tr><td><code>stun.cloudflare.com:3478</code></td><td><strong>آزمون UDP</strong>، از طریق سروری که پیکربندی آن را باز کرده‌اید</td></tr>
 <tr><td>سایت‌های <strong>بررسی سایت</strong></td><td>فقط وقتی خودتان اجرایش کنید</td></tr>
 </tbody>
@@ -1722,6 +1725,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <li><strong>以下地址不走系统代理</strong>（仅电脑）：绕过系统代理的地址列表。默认包含 localhost、<code>127.*</code>、私有网段、<code>*.local</code> 和 <code>&lt;local&gt;</code>。</li>
 <li><strong>允许局域网连接</strong>（默认关闭）：把代理共享给其他设备。Kova 显示地址和密码；其他设备以 <code>kova</code> 登录。使用 Xray 内核时，局域网使用代理端口之上的两个端口（HTTP 和 SOCKS5）。<strong>风险：</strong> 网络中任何知道密码的人都可以使用你的连接。</li>
 <li><strong>节点失效时自动切换</strong>（默认开启）：当所选节点不再响应时，切换到可用的最快节点并提示。</li>
+<li><strong>下载停滞时切换服务器</strong>（默认关闭）独立于<strong>节点失效时自动切换</strong>。Kova 每 40 秒通过手动选择的 Mihomo 服务器，以 HTTPS 从 <code>speed.cloudflare.com</code> 下载 32 KiB，启用 TUN 时也能检查。检查会绕过应用路由规则，且绝不使用 DIRECT。连续两次检查失败后，Kova 会通过其他服务器测试到 <code>speed.cloudflare.com</code> 的延迟，争取在下载停滞后两分钟内切换到可用的服务器。下载每小时最多消耗约 3 MB 流量，另计协议开销。Kova 每次最多通过 16 台备用服务器测试到 Cloudflare 的延迟，会额外消耗流量。如果都没有响应，且独立的节点失效检查也连续失败两次，Kova 仍可使用设置的<strong>延迟测试地址</strong>重试。更改此选项可能会让 Kova 重新连接。</li>
 <li><strong>切换到更快的服务器</strong>（0.3.0 新增）：默认 <strong>快 50 ms 以上时</strong>；选项为 <strong>快 10 ms 以上时</strong>、<strong>快 25 ms 以上时</strong>、<strong>快 50 ms 以上时</strong>、<strong>快 100 ms 以上时</strong>、<strong>快 200 ms 以上时</strong>、<strong>从不</strong>。<strong>最快的服务器</strong> 组会保持在当前服务器，除非另一个服务器快出的幅度超过此值。<strong>从不</strong> 会一直保持该服务器，直到它不再响应。值越小越贴近最快；值越大越少切换。</li>
 <li><strong>IPv6</strong>（默认开启）。关闭后，IPv6 流量可能绕过 TUN；隐私检查会对此发出警告。</li>
 <li><strong>嗅探域名</strong>（默认开启）：读取 TLS 和 HTTP 中的主机名，使域名规则对按 IP 建立的连接也生效。</li>
@@ -1829,7 +1833,7 @@ footer { border-top: 1px solid var(--line); color: var(--faint); font-size: 14px
 <tr><td><code>ipwho.is</code>、<code>ipinfo.io</code></td><td><strong>出口</strong> 卡片</td></tr>
 <tr><td><code>ya.ru</code></td><td><strong>出了什么问题？</strong></td></tr>
 <tr><td><code>api.ipify.org</code></td><td><strong>隐私检查</strong></td></tr>
-<tr><td><code>speed.cloudflare.com</code></td><td><strong>测速</strong></td></tr>
+<tr><td><code>speed.cloudflare.com</code></td><td><strong>测速</strong>、<strong>检查连接</strong>，以及开启<strong>下载停滞时切换服务器</strong>后每 40 秒下载 32 KiB，检查失败时还会测试备用服务器的延迟</td></tr>
 <tr><td><code>stun.cloudflare.com:3478</code></td><td><strong>测试 UDP</strong>，经由你打开其配置的服务器</td></tr>
 <tr><td><strong>网站检测</strong> 中的网站</td><td>仅在你运行时</td></tr>
 </tbody>

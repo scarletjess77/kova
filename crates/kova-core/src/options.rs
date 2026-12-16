@@ -584,6 +584,18 @@ pub struct RuntimeOptions {
     /// Where this run's smart routing lives. Set per run when it is on.
     #[serde(skip)]
     pub smart: Option<SmartRuntime>,
+    /// Switch away from a manually selected Mihomo server after two failed transfers.
+    /// Changing this adds or removes listeners, so it requires a restart.
+    pub switch_on_stall: bool,
+    /// Loopback port for this run's transfer checks, picked by the engine.
+    #[serde(skip)]
+    pub stall_port: Option<u16>,
+    /// Separate loopback port for checks through GLOBAL when the mode changes live.
+    #[serde(skip)]
+    pub stall_global_port: Option<u16>,
+    /// Fresh random password for [`LOCAL_USER`] on both stall listeners, supplied by the engine.
+    #[serde(skip)]
+    pub stall_password: String,
     /// Android: the VPN interface's file descriptor, which the core uses as its TUN
     /// device instead of creating one. Set per run.
     #[serde(skip)]
@@ -689,6 +701,10 @@ impl Default for RuntimeOptions {
             smart_profile_rules: false,
             smart_learn_direct: false,
             smart: None,
+            switch_on_stall: false,
+            stall_port: None,
+            stall_global_port: None,
+            stall_password: String::new(),
             tun_fd: None,
             without_geodata: false,
             own_profile: false,
@@ -1004,6 +1020,27 @@ mod tests {
     }
 
     #[test]
+    fn only_the_stall_switch_is_saved() {
+        let mut o: RuntimeOptions = serde_json::from_str(r#"{"stall_port":5005,"stall_global_port":5006,"stall_password":"old"}"#).unwrap();
+        assert!(!o.switch_on_stall);
+        assert!(o.stall_port.is_none() && o.stall_global_port.is_none() && o.stall_password.is_empty());
+
+        o.switch_on_stall = true;
+        o.stall_port = Some(5005);
+        o.stall_global_port = Some(5006);
+        o.stall_password = "per-run".into();
+        let saved = serde_json::to_value(&o).unwrap();
+        assert_eq!(saved["switch_on_stall"], true);
+        for key in ["stall_port", "stall_global_port", "stall_password"] {
+            assert!(saved.get(key).is_none());
+        }
+        let restored: RuntimeOptions = serde_json::from_value(saved).unwrap();
+        assert!(restored.switch_on_stall);
+        assert!(restored.stall_port.is_none() && restored.stall_global_port.is_none() && restored.stall_password.is_empty());
+        assert_eq!(o.with_routing_of(&RuntimeOptions::default()), o);
+    }
+
+    #[test]
     fn only_rule_and_group_settings_count_as_routing() {
         let old = RuntimeOptions::default();
         let rule = Rule::new(RuleKind::DomainSuffix, "example.com", PROXY);
@@ -1029,6 +1066,7 @@ mod tests {
             RuntimeOptions { dns: DnsOptions { fake_ip: false, ..old.dns.clone() }, ..old.clone() },
             RuntimeOptions { geodata: GeoSource::Runetfreedom, ..old.clone() },
             RuntimeOptions { smart_routing: true, ..old.clone() },
+            RuntimeOptions { switch_on_stall: true, ..old.clone() },
             RuntimeOptions { anti_dpi: true, ..old.clone() },
             RuntimeOptions { hidden_countries: vec!["RU".into()], ..old.clone() },
             RuntimeOptions { hidden_protocols: vec!["VMess".into()], ..old.clone() },
