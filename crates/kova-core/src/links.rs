@@ -1,5 +1,5 @@
 //! Share links: `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `tuic://`,
-//! `wireguard://`, `anytls://`, `socks://`, in both directions. Mieru and Sudoku simple links are import-only.
+//! `wireguard://`, `anytls://`, `socks://`, in both directions. Mieru, Sudoku and TrustTunnel links are import-only.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -28,19 +28,25 @@ fn invalid(scheme: &'static str, reason: impl Into<String>) -> LinkError {
 pub(crate) struct Budget {
     mieru: crate::mieru::Budget,
     sudoku_tables: usize,
+    trusttunnel_bytes: usize,
 }
 
 /// Parse one share link into a [`Node`].
 pub fn parse_link(s: &str) -> Result<Node, LinkError> {
-    let mut nodes = parse_line(s, &mut Budget::default())?;
+    let (mut nodes, _) = parse_line(s, &mut Budget::default())?;
     if nodes.len() != 1 {
+        if s.trim_start().split_once(':').is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("tt")) {
+            return Err(invalid("TrustTunnel", "multiple addresses require subscription import"));
+        }
         return Err(invalid("Mieru", "multiple bindings require subscription import"));
     }
     Ok(nodes.remove(0))
 }
 
-/// One subscription line can describe multiple Mieru port bindings.
-pub(crate) fn parse_line(s: &str, budget: &mut Budget) -> Result<Vec<Node>, LinkError> {
+/// A line can expand into multiple nodes with one warning for the whole line.
+pub(crate) type ParsedLine = (Vec<Node>, Option<&'static str>);
+
+pub(crate) fn parse_line(s: &str, budget: &mut Budget) -> Result<ParsedLine, LinkError> {
     let s = s.trim();
     let (scheme, rest) = s.split_once("://").ok_or(LinkError::NotALink)?;
     match scheme.to_ascii_lowercase().as_str() {
@@ -55,11 +61,12 @@ pub(crate) fn parse_line(s: &str, budget: &mut Budget) -> Result<Vec<Node>, Link
         "socks" | "socks5" => parse_socks(s),
         "naive+https" | "naive" => parse_naive(s),
         "sudoku" => crate::sudoku::parse(rest, &mut budget.sudoku_tables).map_err(|reason| invalid("Sudoku", reason)),
-        "mierus" => return crate::mieru::parse(rest, &mut budget.mieru).map_err(|reason| invalid("Mieru", reason)),
+        "tt" => return crate::trusttunnel::parse(rest, &mut budget.trusttunnel_bytes).map_err(|reason| invalid("TrustTunnel", reason)),
+        "mierus" => return crate::mieru::parse(rest, &mut budget.mieru).map(|nodes| (nodes, None)).map_err(|reason| invalid("Mieru", reason)),
         "mieru" => Err(invalid("Mieru", "full mieru:// profiles are unsupported. Use a simple mierus:// link")),
         other => Err(LinkError::Scheme(other.to_string())),
     }
-    .map(|node| vec![node])
+    .map(|node| (vec![node], None))
 }
 
 /// Rewrite only the query value that supplied the parsed XHTTP options.
@@ -67,7 +74,7 @@ pub(crate) fn without_certificate_authorities(line: &str) -> Option<(usize, Stri
     // These simple links cannot carry XHTTP settings. Avoid parsing them
     // again outside the subscription's shared import budget.
     let (scheme, _) = line.trim_start().split_once(':')?;
-    if scheme.eq_ignore_ascii_case("mierus") || scheme.eq_ignore_ascii_case("mieru") || scheme.eq_ignore_ascii_case("sudoku") {
+    if ["mierus", "mieru", "sudoku", "tt"].iter().any(|kind| scheme.eq_ignore_ascii_case(kind)) {
         return None;
     }
     let Transport::Xhttp { extra: Some(mut extra), .. } = parse_link(line).ok()?.transport else { return None };

@@ -2209,7 +2209,12 @@ async fn counted(port: u16) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsi
 
 /// After shared core setup, run the first imported endpoint over numeric loopback only.
 /// Additional endpoints are checked with -t only, never used for traffic.
-async fn check_tcp_link(mut listener: serde_json::Value, link: impl FnOnce(u16) -> String, check_import: impl FnOnce(&[serde_json::Value])) {
+async fn check_tcp_link(
+    mut listener: serde_json::Value,
+    tls_domain: Option<&str>,
+    link: impl FnOnce(u16) -> String,
+    check_import: impl FnOnce(&[serde_json::Value]),
+) {
     use serde_json::json;
     use std::sync::atomic::Ordering;
 
@@ -2228,6 +2233,19 @@ async fn check_tcp_link(mut listener: serde_json::Value, link: impl FnOnce(u16) 
     let target = target_server().await;
     let route = |via: &str| format!("AND,((NETWORK,TCP),(IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT,{target})),{via}");
     let server_dir = tempfile::tempdir().unwrap();
+    let certificate = tls_domain.map(|domain| {
+        let cert = std::process::Command::new(cores::binary_path(&cache, CoreKind::Xray))
+            .current_dir(server_dir.path())
+            .args(["tls", "cert", &format!("-domain={domain}"), "-json"])
+            .output().unwrap();
+        assert!(cert.status.success(), "Xray failed to generate the listener certificate");
+        let cert: serde_json::Value = serde_json::from_slice(&cert.stdout).unwrap();
+        let pem = |k: &str| cert[k].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>().join("\n") + "\n";
+        let certificate = pem("certificate");
+        listener["certificate"] = certificate.clone().into();
+        listener["private-key"] = pem("key").into();
+        certificate
+    });
     let port = tcp_port();
     listener["listen"] = "127.0.0.1".into();
     listener["port"] = port.into();
@@ -2255,12 +2273,21 @@ async fn check_tcp_link(mut listener: serde_json::Value, link: impl FnOnce(u16) 
         assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
     }
     let proxy = tcp_port();
-    let mut client = command(client_dir.path(), json!({
+    let mut config = json!({
         "mode": "rule",
         "listeners": [{ "name": "local-http", "type": "http", "listen": "127.0.0.1", "port": proxy }],
         "proxies": [tcp],
         "rules": [route(&parsed.nodes[0].name), "MATCH,REJECT"]
-    })).spawn().unwrap();
+    });
+    // Trust only this run's listener in the temporary client. The spelling is Mihomo's.
+    if let Some(cert) = &certificate {
+        config["tls"] = json!({ "custom-certifactes": [cert] });
+    }
+    let mut client = command(client_dir.path(), config);
+    if certificate.is_some() {
+        client.env("DISABLE_SYSTEM_CA", "true").env("DISABLE_EMBED_CA", "true");
+    }
+    let mut client = client.spawn().unwrap();
     listening(&mut client, &[proxy]).await;
     assert_eq!(connections.load(Ordering::SeqCst), 0);
     let http = reqwest::Client::builder()
@@ -2286,7 +2313,7 @@ async fn mierus_link_carries_http_over_tcp() {
     let link = |relay| format!(
         "mierus://k%6Fva:test%40{password}@127.0.0.1?profile=Example&port={relay}&port=8000-8010&protocol=TCP&protocol=UDP&mtu=1400"
     );
-    check_tcp_link(listener, link, |proxies| {
+    check_tcp_link(listener, None, link, |proxies| {
         let [tcp, udp] = proxies else { panic!("expected both Mieru endpoints") };
         for endpoint in proxies {
             assert_eq!(endpoint["type"], "mieru");
@@ -2323,7 +2350,7 @@ async fn sudoku_link_carries_http_over_tcp() {
         });
         format!("sudoku://{}", URL_SAFE_NO_PAD.encode(payload.to_string()))
     };
-    check_tcp_link(listener, link, |proxies| {
+    check_tcp_link(listener, None, link, |proxies| {
         let [tcp] = proxies else { panic!("expected one Sudoku endpoint") };
         assert_eq!(tcp["name"], "Sudoku");
         assert_eq!(tcp["type"], "sudoku");
@@ -2335,6 +2362,49 @@ async fn sudoku_link_carries_http_over_tcp() {
         assert_eq!(tcp["padding-max"], 15);
         assert_eq!(tcp["enable-pure-downlink"], true);
         assert_eq!(tcp["http-mask"], false);
+    }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads missing cores and runs pinned Xray and Mihomo"]
+async fn trusttunnel_link_carries_http_over_tcp() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::json;
+
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    let listener = json!({
+        "name": "local-trusttunnel", "type": "trusttunnel", "network": ["tcp"],
+        "users": [{ "username": "kova", "password": password }]
+    });
+    let link = |relay| {
+        let mut payload = Vec::new();
+        // All tags and lengths in this fixture fit in one-byte QUIC varints.
+        let mut field = |tag: u8, value: &[u8]| {
+            assert!(tag < 64 && value.len() < 64);
+            payload.extend([tag, value.len() as u8]);
+            payload.extend_from_slice(value);
+        };
+        field(0, &[1]); // version
+        field(1, b"localhost");
+        field(2, format!("127.0.0.1:{relay}").as_bytes());
+        field(3, b"cover.example");
+        field(5, b"kova");
+        field(6, password.as_bytes());
+        field(9, &[1]); // HTTP/2
+        field(12, b"Fixture");
+        format!("tt://?{}", URL_SAFE_NO_PAD.encode(payload))
+    };
+    check_tcp_link(listener, Some("localhost"), link, |proxies| {
+        let [tcp] = proxies else { panic!("expected one TrustTunnel endpoint") };
+        assert_eq!(tcp["name"], "Fixture");
+        assert_eq!(tcp["type"], "trusttunnel");
+        assert_eq!(tcp["username"], "kova");
+        assert_eq!(tcp["password"], password);
+        assert_eq!(tcp["sni"], "cover.example");
+        assert_eq!(tcp["name-cert-verify"], "localhost");
+        assert_eq!(tcp["quic"], false);
+        assert_eq!(tcp["udp"], true);
+        assert!(matches!(tcp.get("skip-cert-verify"), None | Some(serde_json::Value::Bool(false))));
     }).await;
 }
 

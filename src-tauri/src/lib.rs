@@ -278,8 +278,8 @@ async fn edit_profile(engine: Eng<'_>, id: String, patch: serde_json::Value) -> 
 }
 
 #[tauri::command]
-fn get_profile_content(engine: Eng, id: String) -> R<String> {
-    engine.profile_content(&id)
+fn get_profile_content(engine: Eng, id: String, for_share: Option<bool>) -> R<String> {
+    if for_share == Some(true) { engine.profile_content_for_share(&id) } else { engine.profile_content(&id) }
 }
 
 #[tauri::command]

@@ -1974,6 +1974,16 @@ impl Engine {
         Ok(self.paths.read_body(id)?)
     }
 
+    pub fn profile_content_for_share(&self, id: &str) -> Result<String> {
+        // Read the format and body under the same lock as profile edits.
+        let (format, body) = {
+            let profiles = self.profiles.read().unwrap();
+            let profile = profiles.get(id).ok_or_else(|| Error::Other("profile not found".into()))?;
+            (profile.format, self.profile_content(id)?)
+        };
+        Ok(if format == Format::Links { subscription::links_for_share(body) } else { body })
+    }
+
     /// Replace a profile's content after checking it parses (and, for Clash configs,
     /// that Mihomo accepts it).
     pub async fn save_profile_content(&self, id: &str, text: &str) -> Result<()> {

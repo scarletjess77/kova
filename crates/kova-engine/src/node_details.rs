@@ -123,7 +123,11 @@ pub fn details(n: &Node) -> NodeDetails {
         f.plain(label::TRANSPORT, n.transport_label());
     } else {
         f.plain(label::PORT, n.port.to_string());
-        transport(&mut f, &n.transport);
+        if matches!(&n.protocol, Protocol::Other { kind, .. } if kind == "trusttunnel") {
+            f.plain(label::TRANSPORT, n.transport_label());
+        } else {
+            transport(&mut f, &n.transport);
+        }
     }
     if let Some(tls) = &n.tls {
         security(&mut f, tls);
@@ -205,7 +209,16 @@ pub fn details(n: &Node) -> NodeDetails {
             if kind == "sudoku" && matches!(n.protocol, Protocol::Other { .. }) {
                 f.opt(label::CIPHER, r.get("aead-method").and_then(Value::as_str));
             }
-            let mut shown = r.clone();
+            let mut shown = if kind == "trusttunnel" && matches!(n.protocol, Protocol::Other { .. }) {
+                // Use canonical Mihomo keys so alternate spellings cannot evade masking.
+                let mut proxy = kova_core::clash::to_clash(n);
+                if let Some(user) = proxy.get_mut("username") {
+                    *user = MASK.into();
+                }
+                proxy
+            } else {
+                r.clone()
+            };
             mask(&mut shown);
             raw = serde_json::to_string_pretty(&shown).ok();
         }
@@ -399,6 +412,60 @@ mod tests {
         let d = details(&n);
         let extra = &get(&d, "Extra settings")[0].value;
         assert!(!extra.contains("dl-secret") && extra.contains(MASK) && extra.contains("100-1000"), "{extra}");
+    }
+
+    #[test]
+    fn native_trusttunnel_details_follow_runtime_key_precedence() {
+        let mut proxy = serde_json::json!({
+            "name": "Native", "type": "trusttunnel", "server": "h", "port": 443,
+            "Skip_Cert_Verify": true, "QUIC": true, "SNI": "alias.example",
+            "SKIP-CERT-VERIFY": false, "Quic": false
+        });
+        for (exact, transport, insecure, sni) in [
+            (false, "HTTP/3", "Yes", "alias.example"),
+            (true, "HTTP/2", "No", "exact.example"),
+        ] {
+            if exact {
+                proxy["skip-cert-verify"] = false.into();
+                proxy["quic"] = false.into();
+                proxy["sni"] = sni.into();
+            }
+            let node = kova_core::clash::from_clash(&proxy).unwrap();
+            let runtime = kova_core::clash::to_clash(&node);
+            assert_eq!(runtime["quic"], !exact);
+            assert_eq!(runtime["skip-cert-verify"], !exact);
+            assert_eq!(runtime["sni"], sni);
+            let d = details(&node);
+            assert_eq!(get(&d, "Transport")[0].value, transport);
+            assert_eq!(get(&d, "Allow insecure")[0].value, insecure);
+            assert_eq!(get(&d, "Server name (SNI)")[0].value, sni);
+        }
+    }
+
+    #[test]
+    fn trusttunnel_shows_transport_and_sni_and_masks_both_credentials() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let encoded = URL_SAFE_NO_PAD.encode(b"\x01\x03vpn\x02\x05h:443\x03\x05cover\x05\x05alice\x06\x06secret\x09\x01\x02");
+        let link = parse_link(&format!("TT://?{encoded}")).unwrap();
+        let native = kova_core::clash::from_clash(&serde_json::json!({
+            "name": "Native", "type": "trusttunnel", "server": "h", "port": 443, "sni": "vpn",
+            "UserName": "alice", "PassWord": "secret", "udp": true
+        })).unwrap();
+        for (node, transport, sni) in [(link, "HTTP/3", "cover"), (native, "HTTP/2", "vpn")] {
+            let d = details(&node);
+            assert_eq!(get(&d, "Transport")[0].value, transport);
+            assert_eq!(get(&d, "Server name (SNI)")[0].value, sni);
+            assert_eq!(get(&d, "Security")[0].value, "TLS");
+            assert_eq!(get(&d, "Allow insecure")[0].value, "No");
+            assert!(get(&d, "Share link").is_empty());
+            assert!(d.fields.iter().all(|f| !f.value.contains("secret") && !f.value.contains("alice")));
+            let shown = d.raw.unwrap();
+            assert!(!shown.contains("secret") && !shown.contains("alice"));
+            let proxy = serde_json::from_str::<Value>(&shown).unwrap();
+            assert_eq!(proxy["username"], MASK);
+            assert_eq!(proxy["password"], MASK);
+        }
     }
 
     #[test]

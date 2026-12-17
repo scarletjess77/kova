@@ -21,6 +21,7 @@ pub mod xray_json;
 pub mod smart;
 pub mod subscription;
 mod sudoku;
+mod trusttunnel;
 mod yaml;
 
 pub use compat::{CoreKind, CorePreference, Plan};

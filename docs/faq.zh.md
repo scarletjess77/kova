@@ -14,11 +14,13 @@
 打开 **配置**，点击 **添加配置**，粘贴订阅链接或分享链接，点击 **导入**。然后在 **仪表盘** 上按电源按钮。首次启动时，仪表盘会问 **你在哪里？**，以便本地网站直连。
 
 ### 怎么从其他应用导入？
-从那个应用复制订阅链接或分享链接，粘贴到 **添加配置 → 链接**（或使用 **剪贴板**）。Kova 能读取 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 列表，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`、`tuic`、`mierus`、`sudoku`、`wireguard`、`anytls`、`socks` 和 `naive+https` 链接。在手机上可使用 **二维码** 或 **其他设备**。
+从那个应用复制订阅链接或分享链接，粘贴到 **添加配置 → 链接**（或使用 **剪贴板**）。Kova 能读取 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 列表，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`、`tuic`、`mierus`、`sudoku`、`tt://?`、`wireguard`、`anytls`、`socks` 和 `naive+https` 链接。在手机上可使用 **二维码** 或 **其他设备**。
 
 导入 Mieru 时，请使用 `mierus://` 简易链接。Kova 会为每组端口（或端口范围）与传输协议（TCP 或 UDP）添加一台服务器。不支持 `mieru://` 完整链接或自定义 MTU。
 
 导入 Sudoku 时，请使用 `sudoku://` 短链接。此功能仅支持 Mihomo 内核。Kova 会忽略本地代理端口，也不支持导入完整的 Sudoku 客户端配置。若省略加密算法字段，或将其设为空字符串（`""`）或 `none`，Sudoku 本身不会加密流量。HTTPS 流量仍受加密保护。
+
+导入 TrustTunnel 时，请使用 Mihomo 内核。`tt://?` 链接必须包含主机名、至少一个带端口的地址、用户名和密码。Kova 会完整验证服务器证书。**这是一次性导入。** Kova 不会获取或刷新链接中附带的订阅。
 
 ### 我所在的地方 GitHub 被封锁了，还能用 Kova 吗？
 可以。安装包自带内核和标准路由数据。如果路由数据无法下载，Kova 会先在不使用相关规则的情况下连接，通过服务器下载数据，然后带着全部规则重启连接。配置也可以经代理获取（**通过代理更新**）。

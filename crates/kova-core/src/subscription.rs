@@ -37,7 +37,7 @@ impl Format {
 pub struct Parsed {
     pub format: Format,
     pub nodes: Vec<Node>,
-    /// Lines or entries that were skipped, with why.
+    /// Skipped entries and limitations of imported settings.
     pub warnings: Vec<String>,
 }
 
@@ -101,25 +101,40 @@ pub fn parse(body: &str) -> Result<Parsed, ParseError> {
     // Profiles and reports display at most 20 warnings, including the summary.
     const MAX_LINE_WARNINGS: usize = 20;
     let mut omitted = 0usize;
+    let mut has_import_warning = false;
     let mut budget = links::Budget::default();
     let mut lines = text.lines().map(str::trim).enumerate().filter(|(_, l)| !l.is_empty() && !l.starts_with('#')).peekable();
     while let Some((index, line)) = lines.next() {
+        let first = nodes.is_empty() && warnings.is_empty();
+        let mut warn = |message: &dyn std::fmt::Display| {
+            if warnings.len() < MAX_LINE_WARNINGS {
+                warnings.push(format!("Line {}: {message}", index + 1));
+            } else {
+                omitted += 1;
+            }
+        };
         match links::parse_line(line, &mut budget) {
-            Ok(entries) => nodes.extend(entries),
+            Ok((entries, warning)) => {
+                nodes.extend(entries);
+                if let Some(message) = warning {
+                    has_import_warning = true;
+                    warn(&message);
+                }
+            }
             Err(links::LinkError::Invalid { scheme, reason })
-                if matches!(scheme, "Mieru" | "Sudoku") && nodes.is_empty() && warnings.is_empty() && lines.peek().is_none() =>
+                if matches!(scheme, "Mieru" | "Sudoku" | "TrustTunnel") && first && lines.peek().is_none() =>
             {
                 return Err(ParseError::ShareLink { scheme, reason });
             }
-            Err(_) if warnings.len() >= MAX_LINE_WARNINGS => omitted += 1,
             // Even the first few characters or a malformed scheme can contain credentials.
-            Err(links::LinkError::Scheme(_)) => warnings.push(format!("Line {}: unsupported link type", index + 1)),
-            Err(e) => warnings.push(format!("Line {}: {e}", index + 1)),
+            Err(links::LinkError::Scheme(_)) => warn(&"unsupported link type"),
+            Err(e) => warn(&e),
         }
     }
     if omitted != 0 {
         warnings.pop();
-        warnings.push(format!("+{} more skipped lines", omitted + 1));
+        let what = if has_import_warning { "warnings" } else { "skipped lines" };
+        warnings.push(format!("+{} more {what}", omitted + 1));
     }
     finish(Format::Links, &mut nodes, warnings)
 }
@@ -172,6 +187,45 @@ pub fn without_xray_certificate_authorities(body: &str, format: Format) -> Optio
             Some((count, stripped))
         }
         _ => None,
+    }
+}
+
+/// Remove private TrustTunnel refresh URLs only from the copy sent to the share dialog.
+pub fn links_for_share(body: String) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let padding = |c: char| c.is_whitespace() || c == '\u{feff}';
+    let decoded = decoded_links(body.trim_start_matches(padding).trim_end());
+    let text = decoded.as_deref().unwrap_or(&body);
+    let mut shared = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start_matches(padding);
+        if trimmed.starts_with('#') && trimmed.as_bytes().windows(5).any(|s| s.eq_ignore_ascii_case(b"tt://")) {
+            continue;
+        }
+        // Only a leading scheme identifies a link. Other links may contain tt:// in their names.
+        if let Some((scheme, rest)) = line.split_once("://")
+            && scheme.trim_start_matches(padding).eq_ignore_ascii_case("tt")
+        {
+            // Never pass through an unparsed TrustTunnel payload.
+            if let Some(encoded) = rest.strip_prefix('?')
+                && let Some(clean) = crate::trusttunnel::for_share(encoded.trim_end())
+            {
+                shared.push_str(scheme);
+                shared.push_str("://?");
+                shared.push_str(&clean);
+                shared.push_str(&encoded[encoded.trim_end().len()..]);
+            }
+        } else {
+            shared.push_str(line);
+        }
+    }
+    if shared == text {
+        body
+    } else if decoded.is_some() {
+        STANDARD.encode(shared)
+    } else {
+        shared
     }
 }
 
@@ -298,6 +352,51 @@ pub fn decode_title(header: &str) -> String {
 mod tests {
     use super::*;
     use base64::Engine;
+
+    #[test]
+    fn sharing_strips_every_trusttunnel_subscription_and_keeps_other_fields() {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+        let endpoint = b"\x01\x0bvpn.example\x02\x0d192.0.2.1:443\x05\x01u\x06\x01p";
+        let name = b"\x0c\x04Home";
+        let url = b"https://user:key@sub.example/private";
+        let mut bytes = endpoint.to_vec();
+        // Nonminimal two- and eight-byte tags and four-byte lengths are legal.
+        for tag in [&[14][..], &[0x40, 14], &[0xc0, 0, 0, 0, 0, 0, 0, 14]] {
+            bytes.extend_from_slice(tag);
+            bytes.extend_from_slice(&[0x80, 0, 0, url.len() as u8]);
+            bytes.extend_from_slice(url);
+        }
+        bytes.extend_from_slice(name);
+        let prefix = "\u{feff}  Tt://?";
+        let other = "trojan://pw@other.example:443#mqtt://broker\r\n";
+        assert_eq!(links_for_share(other.into()), other);
+        let suffix = format!("  \r\n# keep\r\n{other}");
+        let input = format!("{prefix}{}{suffix}", URL_SAFE_NO_PAD.encode(bytes));
+        let clean = format!("{prefix}{}{suffix}", URL_SAFE_NO_PAD.encode([&endpoint[..], name].concat()));
+        assert_eq!(links_for_share(input.clone()), clean);
+        assert_eq!(links_for_share(clean.clone()), clean);
+        let wrapped = format!("\u{feff}{}\r\n", STANDARD.encode(input.trim_start_matches('\u{feff}')));
+        let shared = links_for_share(wrapped);
+        assert_eq!(decoded_links(&shared).unwrap(), clean.trim_start_matches('\u{feff}'));
+        let parsed = parse(&shared).unwrap();
+        assert_eq!(parsed.nodes.len(), 2);
+        assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn sharing_drops_unparsed_trusttunnel_payloads_even_in_comments() {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+        let other = "trojan://pw@other.example:443#Other\r\n";
+        let truncated = URL_SAFE_NO_PAD.encode(b"\x0e\x3fhttps://private.example");
+        let body = format!("# saved TT://?{truncated}\r\n{other}tt://?{truncated}\nTt://bad\ntT://?%%");
+        assert_eq!(links_for_share(body.clone()), other);
+        assert_eq!(links_for_share(STANDARD.encode(body)), STANDARD.encode(other));
+        assert_eq!(links_for_share("tt://?bad!".into()), "");
+        let untouched = format!("  {}\r\n", STANDARD.encode(other));
+        assert_eq!(links_for_share(untouched.clone()), untouched);
+    }
 
     #[test]
     fn base64_link_list_with_bad_line() {

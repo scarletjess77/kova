@@ -339,6 +339,10 @@ impl Node {
                 }
             }
             Protocol::Wireguard { .. } => parts.push("UDP".into()),
+            Protocol::Other { kind, raw } if kind == "trusttunnel" => {
+                let quic = crate::clash::trusttunnel_quic(raw);
+                parts.push(if quic { "HTTP/3" } else { "HTTP/2" }.into());
+            }
             Protocol::Other { kind, raw } if kind == "mieru" => {
                 let udp = raw.get("transport").and_then(serde_json::Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("UDP"));
                 parts.push(if udp { "UDP" } else { "TCP" }.into());

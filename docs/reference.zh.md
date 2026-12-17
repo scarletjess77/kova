@@ -159,7 +159,7 @@
 - **其他设备**：显示一个二维码和你局域网中的地址。同一 Wi-Fi 下的手机打开该页面、粘贴订阅，Kova 就会添加它。该页面只能用一次，有效期 10 分钟。在 Android TV 上它是默认标签页。
 - **名称**（可选）：留空则取自订阅。
 
-它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 订阅，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`（`hy2`）、`tuic`、`mierus`、`sudoku`、`wireguard`、`anytls`、`socks` 和 `naive+https` 分享链接。Kova 还能打开 `kova://` 链接，它会填好这个对话框；仍需你按 **导入**。
+它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 订阅，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`（`hy2`）、`tuic`、`mierus`、`sudoku`、`tt://?`、`wireguard`、`anytls`、`socks` 和 `naive+https` 分享链接。Kova 还能打开 `kova://` 链接，它会填好这个对话框；仍需你按 **导入**。
 
 Mieru 仅支持导入 `mierus://` 简易链接，使用 Mihomo 内核。链接中必须包含用户名、密码和 `profile`。Kova 按顺序将第一个 `port` 与第一个 `protocol` 配对，第二个与第二个配对，依此类推，每对生成一台服务器。例如，`port=443&port=8000-8010&protocol=TCP&protocol=UDP` 会生成两台服务器，一台使用 TCP 端口 443，另一台使用 UDP 端口范围 8000–8010。每条链接最多包含 64 组端口与传输协议配对，每次导入的所有 Mieru 链接合计最多包含 65,535 个端口。端口范围内的每个端口单独计数，重复出现的端口重复计数。如果添加某条链接会超出任一限制，Kova 会跳过整条链接。可省略 `mtu`，也可设为 `0` 或 `1400`。不支持其他 MTU 值或 `mieru://` 完整链接。
 
@@ -169,6 +169,14 @@ Kova 仅支持为 Mihomo 内核导入 Sudoku 短链接（`sudoku://`），不支
 - Kova 会保留编码表模式（`a`）、自定义编码表（`t`）或多表轮换设置（`ts`）以及 HTTP 伪装设置。
 - Kova 会启用 UDP，将填充范围设为 5–15，并默认启用 `enable-pure-downlink`，除非链接中启用了下行数据打包（`x`）。
 - 每条链接编码后的数据最多为 16 KiB，每组轮换表最多包含 16 张自定义编码表。每次导入的所有 Sudoku 链接合计最多使用 256 张表，未启用轮换的服务器每台按 1 张表计算。如果添加某条链接会超出任一限制，Kova 会跳过整条链接。
+
+Kova 仅支持为 Mihomo 内核导入包含静态连接信息的 TrustTunnel 链接。`tt://?` 后面是用无填充 Base64URL 编码的 TLV（标签、长度、值）记录。导入版本 0（包括未指定版本）、1 或 2 的链接时，必须提供主机名、用户名、密码和至少一组 `地址:端口`。密码中可以包含冒号（`:`），用户名中禁止使用冒号。Kova 会为每个地址创建一台独立的服务器。
+
+- **一次性导入。** 如果链接还包含订阅网址，Kova 会检查该网址是否以 `https://` 开头，只导入静态连接信息，并提示你已忽略该订阅。仅含订阅网址的链接无法导入。Kova 不会获取或刷新该订阅，也不会将订阅网址发送给内核。配置编辑器和备份中仍保留原始编码的 `tt://?` 链接，其中包含订阅网址。使用配置的 **分享** 按钮时，Kova 会从二维码和复制到剪贴板的文本中移除该订阅网址。
+- 默认使用 HTTP/2，并启用 UDP。HTTP/3 使用 QUIC 原生 TLS（`quic: true`），不保证匹配特定的 TLS 指纹。Kova 的 DNS 和 IPv6 设置保持不变。
+- Kova 始终使用原始主机名完整验证服务器证书（`name-cert-verify`）。自定义 SNI 只会更改 TLS ClientHello 中发送的名称。
+- 如果链接禁用了证书验证、内嵌了证书链、启用了 `anti_dpi`、指定了 `client_random_prefix` 或 `client_random_auth_key`，或选择了默认值（`0`，Chrome）以外的 TLS 配置，Kova 会拒绝导入。这些限制仅适用于分享链接。Kova 会单独处理原生 Clash/Mihomo YAML 配置。
+- 每条链接最多包含 16 KiB 编码后的数据和 64 个地址。展开后生成的服务器条目按估算大小计算，每条链接最多 128 KiB，每次导入的所有 TrustTunnel 条目合计最多 4 MiB。
 
 订阅最大 20 MB。当它来自链接时，如果服务商给出了名称和更新间隔，Kova 会采用（默认 12 小时）。
 

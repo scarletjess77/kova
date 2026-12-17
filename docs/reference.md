@@ -159,7 +159,7 @@ The dialog has tabs:
 - **Another device**: shows a QR code and an address on your local network. A phone on the same Wi-Fi opens the page, pastes the subscription, and Kova adds it. The page works once and for 10 minutes. It is the default tab on Android TV.
 - **Name** (optional): taken from the subscription if empty.
 
-It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 subscriptions, and share links of `vless`, `vmess`, `trojan`, `ss`, `hysteria2` (`hy2`), `tuic`, `mierus`, `sudoku`, `wireguard`, `anytls`, `socks` and `naive+https`. Kova also opens `kova://` links, which fill in this dialog; you still press **Import**.
+It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 subscriptions, and share links of `vless`, `vmess`, `trojan`, `ss`, `hysteria2` (`hy2`), `tuic`, `mierus`, `sudoku`, `tt://?`, `wireguard`, `anytls`, `socks` and `naive+https`. Kova also opens `kova://` links, which fill in this dialog; you still press **Import**.
 
 Mieru import supports only simple `mierus://` links for Mihomo. Include a username, password and `profile`. Kova pairs each `port` with the `protocol` in the same position and creates one server per pair. For example, `port=443&port=8000-8010&protocol=TCP&protocol=UDP` creates two servers, one using TCP on port 443 and one using UDP on ports 8000–8010. Kova allows up to 64 port/transport pairs per link and 65,535 ports across all Mieru links in one import. Each port in a range counts separately, and repeated ports count again. Kova skips the entire link if adding it would exceed either limit. Omit `mtu` or set it to `0` or `1400`. Other MTU values and full `mieru://` links are unsupported.
 
@@ -169,6 +169,14 @@ Kova imports Sudoku short links (`sudoku://`) only for Mihomo. Full Sudoku clien
 - Kova preserves the table mode (`a`), custom table (`t`) or rotating tables (`ts`) and HTTP masking settings.
 - Kova enables UDP and sets padding to 5–15. It turns on `enable-pure-downlink` unless the link enables packed downlink (`x`).
 - Each encoded payload can be up to 16 KiB, and each rotation can include up to 16 custom tables. All Sudoku links in one import can use up to 256 tables in total. Each server without rotation counts as one table. Kova skips the entire link if adding it would exceed any limit.
+
+Kova imports static TrustTunnel links only for Mihomo. Use `tt://?` followed by tag-length-value (TLV) records encoded as unpadded Base64URL. Versions 0 (including an omitted version), 1 and 2 require a hostname, a username, a password and at least one `address:port` for import. The password may contain a colon (`:`). The username must not contain one. Kova creates a separate server for each address.
+
+- **One-time import.** If the link also contains a subscription URL, Kova checks that it starts with `https://`, imports the static details and warns that it ignored the subscription. A subscription URL alone is insufficient. Kova never fetches or refreshes the subscription or sends its URL to the core. The original encoded `tt://?` link, including the embedded URL, remains in the profile editor and backups. The profile’s **Share** button removes the embedded URL from both the QR code and the text copied to the clipboard.
+- UDP is enabled. HTTP/2 is the default. HTTP/3 uses native QUIC TLS (`quic: true`) with no guarantee of a particular TLS fingerprint. Kova keeps its DNS and IPv6 settings.
+- Kova fully verifies the certificate against the original hostname (`name-cert-verify`). A custom SNI changes only the name sent in the TLS ClientHello.
+- Kova rejects links that disable verification, embed a certificate chain, enable `anti_dpi`, specify `client_random_prefix` or `client_random_auth_key`, or select a TLS profile other than the default (`0`, Chrome). These restrictions apply to share links. Native Clash/Mihomo YAML is handled separately.
+- Each link can contain up to 16 KiB of encoded data and 64 addresses. The estimated size of the resulting server entries is limited to 128 KiB per link and 4 MiB across all TrustTunnel entries in one import.
 
 A subscription must be at most 20 MB. When it comes from a link, Kova takes the name and update interval from the provider if given (default 12 hours).
 

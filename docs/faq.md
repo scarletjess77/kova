@@ -14,11 +14,13 @@ It is free (GPL-3.0-or-later). It has no accounts, ads or telemetry. It contacts
 Open **Profiles**, press **Add profile**, paste your subscription link or share links, press **Import**. Then press the power button on the **Dashboard**. On a first start the Dashboard asks **Where are you?** so local sites can go direct.
 
 ### How do I import from another app?
-Copy the subscription link or the share links from that app and paste them into **Add profile → Link** (or use **Clipboard**). Kova reads Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 lists and `vless`, `vmess`, `trojan`, `ss`, `hysteria2`, `tuic`, `mierus`, `sudoku`, `wireguard`, `anytls`, `socks` and `naive+https` links. From a phone, use **QR code** or **Another device**.
+Copy the subscription link or the share links from that app and paste them into **Add profile → Link** (or use **Clipboard**). Kova reads Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 lists and `vless`, `vmess`, `trojan`, `ss`, `hysteria2`, `tuic`, `mierus`, `sudoku`, `tt://?`, `wireguard`, `anytls`, `socks` and `naive+https` links. From a phone, use **QR code** or **Another device**.
 
 For Mieru, use a simple `mierus://` link. Kova adds one server for each pairing of a port or port range with a transport (TCP or UDP). Full `mieru://` links and custom MTUs are unsupported.
 
 Sudoku short links (`sudoku://`) work only with Mihomo. Kova ignores the local proxy port and doesn’t import full Sudoku client configurations. If the cipher is omitted, empty (`""`) or set to `none`, Sudoku adds no encryption of its own. HTTPS traffic stays encrypted.
+
+For TrustTunnel, use Mihomo and a `tt://?` link that includes the hostname, at least one address with a port, a username and a password. Kova fully verifies the server certificate. **This is a one-time import.** Kova never fetches or refreshes an embedded subscription.
 
 ### GitHub is blocked where I live. Can I still use Kova?
 Yes. The installers carry the cores and the standard routing data. If the routing data cannot be downloaded, Kova connects without the rules that need it, downloads the data through the server, then restarts the connection with every rule. A profile can also be fetched through the proxy (**Update through the proxy**).

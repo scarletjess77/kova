@@ -283,7 +283,7 @@ export const api = {
   setFavorites: (favorites: string[]) => invoke<string[]>('set_favorites', { favorites }),
   editProfile: (id: string, patch: Partial<{ name: string; core: CorePreference; url: string; backup_urls: string[]; user_agent: string; update_hours: number; via_proxy: boolean; headers: Header[] }>) =>
     invoke<Profile>('edit_profile', { id, patch }),
-  getProfileContent: (id: string) => invoke<string>('get_profile_content', { id }),
+  getProfileContent: (id: string, forShare?: boolean) => invoke<string>('get_profile_content', { id, forShare }),
   saveProfileContent: (id: string, text: string) => invoke<void>('save_profile_content', { id, text }),
   profileNodes: (id: string) => invoke<NodeView[]>('profile_nodes', { id }),
   ruleServers: () => invoke<Record<string, string>>('rule_servers'),

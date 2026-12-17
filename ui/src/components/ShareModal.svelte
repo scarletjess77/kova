@@ -13,7 +13,7 @@
   let text = $state<string | null>(null);
   void (async () => {
     if (profile.source.kind === 'remote') text = profile.source.url;
-    else text = ((await app.run(() => api.getProfileContent(profile.id))) ?? '').trim();
+    else text = ((await app.run(() => api.getProfileContent(profile.id, true))) ?? '').trim();
   })();
 
   // A QR code holds about 2 KB comfortably; longer text is copied instead.
