@@ -1,5 +1,5 @@
 //! Share links: `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `tuic://`,
-//! `wireguard://`, `anytls://`, `socks://`, in both directions. Mieru, Sudoku and TrustTunnel links are import-only.
+//! `wireguard://`, `anytls://`, `socks://`, in both directions. MASQUE, Mieru, Sudoku and TrustTunnel links are import-only.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -26,6 +26,7 @@ fn invalid(scheme: &'static str, reason: impl Into<String>) -> LinkError {
 /// Shared across a subscription, including repeated links.
 #[derive(Default)]
 pub(crate) struct Budget {
+    masque_bytes: usize,
     mieru: crate::mieru::Budget,
     sudoku_tables: usize,
     trusttunnel_bytes: usize,
@@ -60,6 +61,7 @@ pub(crate) fn parse_line(s: &str, budget: &mut Budget) -> Result<ParsedLine, Lin
         "anytls" => parse_anytls(s),
         "socks" | "socks5" => parse_socks(s),
         "naive+https" | "naive" => parse_naive(s),
+        "masque" => crate::masque::parse(rest, &mut budget.masque_bytes).map_err(|reason| invalid("MASQUE", reason)),
         "sudoku" => crate::sudoku::parse(rest, &mut budget.sudoku_tables).map_err(|reason| invalid("Sudoku", reason)),
         "tt" => return crate::trusttunnel::parse(rest, &mut budget.trusttunnel_bytes).map_err(|reason| invalid("TrustTunnel", reason)),
         "mierus" => return crate::mieru::parse(rest, &mut budget.mieru).map(|nodes| (nodes, None)).map_err(|reason| invalid("Mieru", reason)),
@@ -74,7 +76,7 @@ pub(crate) fn without_certificate_authorities(line: &str) -> Option<(usize, Stri
     // These simple links cannot carry XHTTP settings. Avoid parsing them
     // again outside the subscription's shared import budget.
     let (scheme, _) = line.trim_start().split_once(':')?;
-    if ["mierus", "mieru", "sudoku", "tt"].iter().any(|kind| scheme.eq_ignore_ascii_case(kind)) {
+    if ["masque", "mierus", "mieru", "sudoku", "tt"].iter().any(|kind| scheme.eq_ignore_ascii_case(kind)) {
         return None;
     }
     let Transport::Xhttp { extra: Some(mut extra), .. } = parse_link(line).ok()?.transport else { return None };

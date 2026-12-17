@@ -148,8 +148,7 @@ pub enum Protocol {
         kind: String,
         raw: serde_json::Value,
     },
-    /// An Xray outbound Kova doesn't model (MASQUE, ...), from an Xray JSON
-    /// subscription. Kept verbatim so Xray can run it.
+    /// An Xray outbound Kova keeps whole, from Xray JSON or a MASQUE link.
     #[serde(rename = "xray-outbound")]
     XrayOutbound {
         kind: String,
@@ -339,6 +338,17 @@ impl Node {
                 }
             }
             Protocol::Wireguard { .. } => parts.push("UDP".into()),
+            Protocol::XrayOutbound { kind, raw } if kind.eq_ignore_ascii_case("masque") => {
+                return crate::xray_json::masque_transport(raw).unwrap_or_default().into();
+            }
+            Protocol::Other { kind, .. } if kind.eq_ignore_ascii_case("masque") => {
+                // Use the same key precedence as the generated Mihomo proxy.
+                return match crate::clash::to_clash(self)["network"].as_str() {
+                    Some("h2") => "HTTP/2".into(),
+                    Some("h3") => "HTTP/3".into(),
+                    _ => String::new(),
+                };
+            }
             Protocol::Other { kind, raw } if kind == "trusttunnel" => {
                 let quic = crate::clash::trusttunnel_quic(raw);
                 parts.push(if quic { "HTTP/3" } else { "HTTP/2" }.into());

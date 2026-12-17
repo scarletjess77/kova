@@ -14,13 +14,15 @@
 打开 **配置**，点击 **添加配置**，粘贴订阅链接或分享链接，点击 **导入**。然后在 **仪表盘** 上按电源按钮。首次启动时，仪表盘会问 **你在哪里？**，以便本地网站直连。
 
 ### 怎么从其他应用导入？
-从那个应用复制订阅链接或分享链接，粘贴到 **添加配置 → 链接**（或使用 **剪贴板**）。Kova 能读取 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 列表，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`、`tuic`、`mierus`、`sudoku`、`tt://?`、`wireguard`、`anytls`、`socks` 和 `naive+https` 链接。在手机上可使用 **二维码** 或 **其他设备**。
+从那个应用复制订阅链接或分享链接，粘贴到 **添加配置 → 链接**（或使用 **剪贴板**）。Kova 能读取 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 列表，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`、`tuic`、`mierus`、`sudoku`、`tt://?`、`masque`、`wireguard`、`anytls`、`socks` 和 `naive+https` 链接。在手机上可使用 **二维码** 或 **其他设备**。
 
 导入 Mieru 时，请使用 `mierus://` 简易链接。Kova 会为每组端口（或端口范围）与传输协议（TCP 或 UDP）添加一台服务器。不支持 `mieru://` 完整链接或自定义 MTU。
 
 导入 Sudoku 时，请使用 `sudoku://` 短链接。此功能仅支持 Mihomo 内核。Kova 会忽略本地代理端口，也不支持导入完整的 Sudoku 客户端配置。若省略加密算法字段，或将其设为空字符串（`""`）或 `none`，Sudoku 本身不会加密流量。HTTPS 流量仍受加密保护。
 
 导入 TrustTunnel 时，请使用 Mihomo 内核。`tt://?` 链接必须包含主机名、至少一个带端口的地址、用户名和密码。Kova 会完整验证服务器证书。**这是一次性导入。** Kova 不会获取或刷新链接中附带的订阅。
+
+`masque://` 分享链接使用 Xray 和 TLS。3x-ui 链接必须且只能包含一个请求头，即使用 Basic 认证的 `Authorization`。WARP 链接需要提供 P-256 私钥、公钥和至少一个隧道地址。Clash 原生 MASQUE 配置仍由 Mihomo 运行。
 
 ### 我所在的地方 GitHub 被封锁了，还能用 Kova 吗？
 可以。安装包自带内核和标准路由数据。如果路由数据无法下载，Kova 会先在不使用相关规则的情况下连接，通过服务器下载数据，然后带着全部规则重启连接。配置也可以经代理获取（**通过代理更新**）。
@@ -88,7 +90,7 @@ Kova 会显示原因。常见的有：“服务器拒绝访问（401 或 403）�
 **编辑配置** 编辑原始配置，保存前用 Mihomo 检查。对于订阅，下一次更新会覆盖你的修改。端口、控制器和 TUN 始终由 Kova 管理。
 
 ### 为什么一个配置可以同时在 Mihomo 和 Xray 上运行？
-Mihomo 运行在前端，负责规则、组和 TUN。只有 Xray 能运行的服务器（基于 XHTTP 的 VLESS、Xray 的 mux、MASQUE）会自动通过本地 Xray 桥接。**运行内核** 可以把配置固定为 **仅 Mihomo** 或 **仅 Xray**；默认是 **自动**。“仅 Xray”没有实时连接列表，也没有 TUN。
+Mihomo 运行在前端，负责规则、组和 TUN。只有 Xray 能运行的服务器（基于 XHTTP 的 VLESS、Xray 的 mux）会自动通过本地 Xray 桥接。**运行内核** 可以把配置固定为 **仅 Mihomo** 或 **仅 Xray**；默认是 **自动**。“仅 Xray”没有实时连接列表，也没有 TUN。
 
 ### Mihomo、Xray 和 Shoes 是什么？
 Mihomo 和 Xray 是 Kova 驱动的开源代理内核。Shoes 在 Linux 和 macOS 上运行 NaiveProxy 服务器（这两个内核都不支持）；当某个配置需要时，Kova 会安装它。

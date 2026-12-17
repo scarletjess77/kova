@@ -2408,6 +2408,113 @@ async fn trusttunnel_link_carries_http_over_tcp() {
     }).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads missing cores and runs pinned Xray and Mihomo"]
+async fn masque_link_carries_http_over_tcp() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use kova_core::model::Protocol;
+    use serde_json::{Value, json};
+    use std::sync::atomic::Ordering;
+
+    let cache = ensure_cores().await;
+    let version = cores::installed_version(&cache, CoreKind::Xray).expect("need cached Xray in target/test-cores");
+    assert_eq!(version.trim_start_matches('v'), cores::pinned_tag(CoreKind::Xray).trim_start_matches('v'));
+    let xray = cores::binary_path(&cache, CoreKind::Xray);
+    let dir = tempfile::tempdir().unwrap();
+    let cert = std::process::Command::new(&xray)
+        .current_dir(dir.path())
+        .args(["tls", "cert", "-domain=localhost", "-json"])
+        .output().unwrap();
+    assert!(cert.status.success(), "Xray failed to generate the listener certificate");
+    let cert: Value = serde_json::from_slice(&cert.stdout).unwrap();
+
+    // TEST-NET-1 exists only inside CONNECT-IP. Both cores reject unmatched traffic
+    // by default, and the server's only permitted dial is the loopback redirect.
+    let destination = "192.0.2.1";
+    let target = target_server().await;
+    let run = |file: &str, inbound: Value, outbound: Value| {
+        let config = json!({
+            "log": { "loglevel": "info" },
+            "inbounds": [inbound],
+            "outbounds": [{ "protocol": "blackhole", "tag": "reject" }, outbound],
+            "routing": { "domainStrategy": "AsIs", "rules": [{
+                "network": "tcp", "ip": [destination], "port": target.to_string(),
+                "outboundTag": outbound["tag"]
+            }] }
+        });
+        std::fs::write(dir.path().join(file), config.to_string()).unwrap();
+        tokio::process::Command::new(&xray)
+            .current_dir(dir.path())
+            .args(["run", "-c", file])
+            .kill_on_drop(true)
+            .spawn().unwrap()
+    };
+    let port = free_port();
+    let password = format!("~!{}", uuid::Uuid::new_v4().simple());
+    let mut server = run("server.json", json!({
+        "listen": "127.0.0.1", "port": port, "protocol": "masque",
+        "settings": { "users": [{ "email": "kova", "pass": password }], "address": ["10.14.0.1/24"] },
+        "streamSettings": {
+            "network": "masque", "security": "tls", "masqueSettings": {},
+            "tlsSettings": { "alpn": ["h2"], "certificates": [{ "certificate": cert["certificate"], "key": cert["key"] }] }
+        }
+    }), json!({
+        "protocol": "freedom", "tag": "target",
+        "settings": { "redirect": format!("127.0.0.1:{target}"), "finalRules": [{ "action": "allow" }] }
+    }));
+    listening(&mut server, &[port]).await;
+
+    // Only the imported link uses the counted relay. The '~' in the credentials
+    // gives the Basic token a literal '+' that must survive query decoding.
+    let (relay, connections) = counted(port).await;
+    let token = STANDARD.encode(format!("kova:{password}"));
+    let link = format!(
+        "masque://127.0.0.1:{relay}/?type=masque&security=tls&alpn=h2&sni=localhost&host=localhost\
+         &headers=%7B%22Authorization%22%3A%22Basic%20{token}%22%7D#Fixture"
+    );
+    let parsed = kova_core::subscription::parse(&link).unwrap();
+    assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
+    let [node] = parsed.nodes.as_slice() else { panic!("expected one MASQUE endpoint") };
+    assert_eq!(node.name, "Fixture");
+    assert!(matches!(&node.protocol, Protocol::XrayOutbound { kind, .. } if kind == "masque"));
+    let mut outbound = kova_core::gen_xray::outbound(node).expect("MASQUE outbound");
+    assert_eq!(outbound["tag"], "Fixture");
+    assert_eq!(outbound["protocol"], "masque");
+    assert_eq!(outbound["settings"]["address"], "127.0.0.1");
+    assert_eq!(outbound["settings"]["port"], relay);
+    let stream = &mut outbound["streamSettings"];
+    assert_eq!(stream["network"], "masque");
+    assert_eq!(stream["security"], "tls");
+    assert_eq!(stream["masqueSettings"]["host"], "localhost");
+    assert_eq!(stream["masqueSettings"]["headers"], json!({ "Authorization": format!("Basic {token}") }));
+    assert!(stream["masqueSettings"].get("warp").is_none());
+    let tls = &mut stream["tlsSettings"];
+    assert_eq!(tls["serverName"], "localhost");
+    assert_eq!(tls["alpn"], json!(["h2"]));
+    assert!(matches!(tls.get("allowInsecure"), None | Some(Value::Bool(false))));
+    tls["disableSystemRoot"] = true.into();
+    tls["certificates"] = json!([{ "usage": "verify", "certificate": cert["certificate"] }]);
+
+    let proxy = free_port();
+    let mut client = run("client.json", json!({
+        "listen": "127.0.0.1", "port": proxy, "protocol": "http", "settings": {}
+    }), outbound);
+    listening(&mut client, &[proxy]).await;
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    let response = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut socket = tunnel(proxy, destination, target).await;
+        let request = format!("GET / HTTP/1.1\r\nHost: {destination}:{target}\r\nConnection: close\r\n\r\n");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).await.unwrap();
+        response
+    }).await.expect("HTTP over MASQUE timed out");
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n") && response.ends_with("\r\n\r\nhello from target"), "{response:?}");
+    assert!(connections.load(Ordering::SeqCst) > 0, "HTTP bypassed the MASQUE listener");
+    client.kill().await.unwrap();
+    server.kill().await.unwrap();
+}
+
 /// Disconnecting with "keep direct connections alive": the core stays in Direct mode for
 /// the connections that already went direct, also through a group, the proxied ones end at
 /// once, nothing contacts the server any more (health checks, the profile's own listener,

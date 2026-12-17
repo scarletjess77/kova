@@ -102,6 +102,17 @@ fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
     value.as_object()?.iter().rev().find(|(key, _)| crate::fold_key(key) == name).map(|(_, value)| value)
 }
 
+/// Only a single advertised ALPN identifies the HTTP version before negotiation.
+pub(crate) fn masque_transport(raw: &Value) -> Option<&'static str> {
+    let stream = field(raw, "streamsettings")?;
+    let tls = field(stream, "tlssettings")?;
+    match field(tls, "alpn")?.as_array()?.as_slice() {
+        [alpn] if alpn == "h2" => Some("HTTP/2"),
+        [alpn] if alpn == "h3" => Some("HTTP/3"),
+        _ => None,
+    }
+}
+
 pub(crate) fn file_backed_certificate(cert: &Value) -> bool {
     cert.as_object().is_some_and(|cert| cert.keys().any(|key| matches!(crate::fold_key(key).as_str(), "certificatefile" | "keyfile")))
 }

@@ -14,13 +14,15 @@ It is free (GPL-3.0-or-later). It has no accounts, ads or telemetry. It contacts
 Open **Profiles**, press **Add profile**, paste your subscription link or share links, press **Import**. Then press the power button on the **Dashboard**. On a first start the Dashboard asks **Where are you?** so local sites can go direct.
 
 ### How do I import from another app?
-Copy the subscription link or the share links from that app and paste them into **Add profile → Link** (or use **Clipboard**). Kova reads Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 lists and `vless`, `vmess`, `trojan`, `ss`, `hysteria2`, `tuic`, `mierus`, `sudoku`, `tt://?`, `wireguard`, `anytls`, `socks` and `naive+https` links. From a phone, use **QR code** or **Another device**.
+Copy the subscription link or the share links from that app and paste them into **Add profile → Link** (or use **Clipboard**). Kova reads Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 lists and `vless`, `vmess`, `trojan`, `ss`, `hysteria2`, `tuic`, `mierus`, `sudoku`, `tt://?`, `masque`, `wireguard`, `anytls`, `socks` and `naive+https` links. From a phone, use **QR code** or **Another device**.
 
 For Mieru, use a simple `mierus://` link. Kova adds one server for each pairing of a port or port range with a transport (TCP or UDP). Full `mieru://` links and custom MTUs are unsupported.
 
 Sudoku short links (`sudoku://`) work only with Mihomo. Kova ignores the local proxy port and doesn’t import full Sudoku client configurations. If the cipher is omitted, empty (`""`) or set to `none`, Sudoku adds no encryption of its own. HTTPS traffic stays encrypted.
 
 For TrustTunnel, use Mihomo and a `tt://?` link that includes the hostname, at least one address with a port, a username and a password. Kova fully verifies the server certificate. **This is a one-time import.** Kova never fetches or refreshes an embedded subscription.
+
+Kova uses Xray for `masque://` links over TLS. A 3x-ui link must contain only one header (`Authorization` with Basic authentication). A WARP link needs both P-256 keys and at least one tunnel address. Native Clash MASQUE still runs on Mihomo.
 
 ### GitHub is blocked where I live. Can I still use Kova?
 Yes. The installers carry the cores and the standard routing data. If the routing data cannot be downloaded, Kova connects without the rules that need it, downloads the data through the server, then restarts the connection with every rule. A profile can also be fetched through the proxy (**Update through the proxy**).
@@ -88,7 +90,7 @@ Yes: **Profiles → All profiles → Use all profiles together** merges their se
 **Edit config** edits the raw config, checked with Mihomo before saving. For a subscription the next update replaces your edits. Ports, controller and TUN are always managed by Kova.
 
 ### Why can one profile run on both Mihomo and Xray?
-Mihomo runs in front and handles rules, groups and TUN. Servers only Xray can run (VLESS over XHTTP, Xray's mux, MASQUE) are bridged through a local Xray automatically. **Run on core** can pin a profile to **Mihomo only** or **Xray only**; **Automatic** is the default. Xray only has no live Connections list and no TUN.
+Mihomo runs in front and handles rules, groups and TUN. Servers only Xray can run (VLESS over XHTTP, Xray's mux) are bridged through a local Xray automatically. **Run on core** can pin a profile to **Mihomo only** or **Xray only**; **Automatic** is the default. Xray only has no live Connections list and no TUN.
 
 ### What are Mihomo, Xray and Shoes?
 Mihomo and Xray are the open source proxy cores Kova drives. Shoes runs NaiveProxy servers, which neither core supports, on Linux and macOS; Kova installs it when a profile needs it.

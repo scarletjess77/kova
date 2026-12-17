@@ -159,7 +159,7 @@ The dialog has tabs:
 - **Another device**: shows a QR code and an address on your local network. A phone on the same Wi-Fi opens the page, pastes the subscription, and Kova adds it. The page works once and for 10 minutes. It is the default tab on Android TV.
 - **Name** (optional): taken from the subscription if empty.
 
-It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 subscriptions, and share links of `vless`, `vmess`, `trojan`, `ss`, `hysteria2` (`hy2`), `tuic`, `mierus`, `sudoku`, `tt://?`, `wireguard`, `anytls`, `socks` and `naive+https`. Kova also opens `kova://` links, which fill in this dialog; you still press **Import**.
+It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 subscriptions, and share links of `vless`, `vmess`, `trojan`, `ss`, `hysteria2` (`hy2`), `tuic`, `mierus`, `sudoku`, `tt://?`, `masque`, `wireguard`, `anytls`, `socks` and `naive+https`. Kova also opens `kova://` links, which fill in this dialog; you still press **Import**.
 
 Mieru import supports only simple `mierus://` links for Mihomo. Include a username, password and `profile`. Kova pairs each `port` with the `protocol` in the same position and creates one server per pair. For example, `port=443&port=8000-8010&protocol=TCP&protocol=UDP` creates two servers, one using TCP on port 443 and one using UDP on ports 8000–8010. Kova allows up to 64 port/transport pairs per link and 65,535 ports across all Mieru links in one import. Each port in a range counts separately, and repeated ports count again. Kova skips the entire link if adding it would exceed either limit. Omit `mtu` or set it to `0` or `1400`. Other MTU values and full `mieru://` links are unsupported.
 
@@ -177,6 +177,13 @@ Kova imports static TrustTunnel links only for Mihomo. Use `tt://?` followed by 
 - Kova fully verifies the certificate against the original hostname (`name-cert-verify`). A custom SNI changes only the name sent in the TLS ClientHello.
 - Kova rejects links that disable verification, embed a certificate chain, enable `anti_dpi`, specify `client_random_prefix` or `client_random_auth_key`, or select a TLS profile other than the default (`0`, Chrome). These restrictions apply to share links. Native Clash/Mihomo YAML is handled separately.
 - Each link can contain up to 16 KiB of encoded data and 64 addresses. The estimated size of the resulting server entries is limited to 128 KiB per link and 4 MiB across all TrustTunnel entries in one import.
+
+Kova imports `masque://` links into Xray and uses a local bridge when needed. Native Clash MASQUE entries stay on Mihomo. Specify the server and port. Both `type` and `security` are optional. If present, they must be `type=masque` and `security=tls` respectively. Use `alpn=h2` or `alpn=h3` (default). The server name defaults to the server address unless you set `sni`. Kova preserves `host` and `path`, decodes percent escapes once and keeps literal `+` signs.
+
+- **3x-ui.** For an Xray HTTP/2 server, use `alpn=h2`. Leave the user information empty. Set `headers` to a percent-encoded JSON object with exactly one field, `Authorization`. Use `Basic`, a space and the Base64 encoding of `user:pass` as its value.
+- **WARP.** Omit `headers`. Supply both ECDSA P-256 keys as DER in standard Base64. Percent-encode the private key (SEC1 or PKCS#8) before `@` and put the public key (PKIX SPKI) in `publickey`. Set `address` to one or more comma-separated `IP[/prefix]` values, at most one per IP family. Kova never generates keys or addresses. WARP requires a server that supports `cf-connect-ip`.
+
+Both modes accept up to 16 comma-separated IP addresses in the optional `dns` field. Kova rejects unsupported fields, TLS overrides, extra headers and mixed authentication methods. Each link is limited to 16 KiB after `masque://`. The estimated total size of MASQUE entries per import cannot exceed 4 MiB.
 
 A subscription must be at most 20 MB. When it comes from a link, Kova takes the name and update interval from the provider if given (default 12 hours).
 

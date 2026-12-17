@@ -81,7 +81,7 @@
     else onclose();
   });
 
-  const SCHEMES = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|mierus|sudoku|wireguard|wg|anytls|socks5?|naive\+https):\/\//im;
+  const SCHEMES = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|mierus|sudoku|masque|wireguard|wg|anytls|socks5?|naive\+https):\/\//im;
   const TRUSTTUNNEL_LINK = /^tt:\/\/\?[A-Za-z0-9_-]+$/i;
   let clipLinks = $derived(clip ? clip.split(/\s+/).filter((l) => SCHEMES.test(l) || TRUSTTUNNEL_LINK.test(l)).length : 0);
   let clipIsUrl = $derived(!!clip && /^https?:\/\/\S+$/.test(clip.trim()));
@@ -219,7 +219,7 @@
     <div>
       <div class="eyebrow">{t('Understands')}</div>
       <div class="fmt">
-        {#each ['Clash / Mihomo YAML', 'sing-box JSON', t('Base64 subscriptions'), 'vless://', 'vmess://', 'trojan://', 'ss://', 'hy2://', 'tuic://', 'mierus://', 'sudoku://', 'tt://?', 'anytls://', 'wireguard://'] as f (f)}
+        {#each ['Clash / Mihomo YAML', 'sing-box JSON', t('Base64 subscriptions'), 'vless://', 'vmess://', 'trojan://', 'ss://', 'hy2://', 'tuic://', 'mierus://', 'sudoku://', 'tt://?', 'masque://', 'anytls://', 'wireguard://'] as f (f)}
           <span class="chip" class:mono={f.includes('://')}>{f}</span>
         {/each}
       </div>

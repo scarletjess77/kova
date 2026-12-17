@@ -122,7 +122,7 @@ pub fn parse(body: &str) -> Result<Parsed, ParseError> {
                 }
             }
             Err(links::LinkError::Invalid { scheme, reason })
-                if matches!(scheme, "Mieru" | "Sudoku" | "TrustTunnel") && first && lines.peek().is_none() =>
+                if matches!(scheme, "MASQUE" | "Mieru" | "Sudoku" | "TrustTunnel") && first && lines.peek().is_none() =>
             {
                 return Err(ParseError::ShareLink { scheme, reason });
             }

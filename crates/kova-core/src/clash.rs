@@ -482,6 +482,29 @@ mod tests {
     }
 
     #[test]
+    fn native_masque_survives_generation_and_service_sanitizing() {
+        use crate::gen_mihomo::{Bridges, from_nodes, merge_clash, sanitize_for_service};
+        use crate::{CorePreference, RuntimeOptions, compat};
+
+        let proxy = json!({
+            "name": "WARP", "type": "masque", "server": "vpn.example", "port": 443, "network": "h3",
+            "private-key": "sec1+fixture=", "public-key": "spki+fixture=",
+            "ip": "192.0.2.1", "ipv6": "2001:db8::1", "mtu": 1280, "udp": true,
+            "sni": "cover.example", "remote-dns-resolve": true, "dns": ["192.0.2.53"]
+        });
+        let nodes = [from_clash(&proxy).unwrap()];
+        let plan = compat::plan(&nodes, CorePreference::Auto);
+        assert!(plan.bridged.is_empty() && plan.dropped.is_empty());
+        let opts = RuntimeOptions { secret: "0123456789abcdef0123".into(), ..Default::default() };
+        let generated = from_nodes(&nodes, &plan, &Bridges::new(), &opts);
+        let merged = merge_clash(&format!("proxies:\n  - {proxy}\n"), &opts).unwrap();
+        for yaml in [&generated, &merged, &sanitize_for_service(&generated).unwrap(), &sanitize_for_service(&merged).unwrap()] {
+            let doc: Value = serde_yaml_ng::from_str(yaml).unwrap();
+            assert_eq!(doc["proxies"][0], proxy);
+        }
+    }
+
+    #[test]
     fn unknown_types_are_kept_verbatim() {
         let p = json!({"name": "old", "type": "ssr", "server": "a", "port": 1, "obfs": "plain"});
         let n = from_clash(&p).unwrap();

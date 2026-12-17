@@ -112,6 +112,7 @@ fn yes_no(b: bool) -> &'static str {
 /// Every detail Kova knows about `n`.
 pub fn details(n: &Node) -> NodeDetails {
     let mut f = Fields::default();
+    let masque = matches!(&n.protocol, Protocol::Other { kind, .. } | Protocol::XrayOutbound { kind, .. } if kind.eq_ignore_ascii_case("masque"));
     f.plain(label::NAME, n.name.clone());
     f.plain(label::PROTOCOL, n.protocol_label());
     f.plain(label::SERVER, n.server.clone());
@@ -123,8 +124,8 @@ pub fn details(n: &Node) -> NodeDetails {
         f.plain(label::TRANSPORT, n.transport_label());
     } else {
         f.plain(label::PORT, n.port.to_string());
-        if matches!(&n.protocol, Protocol::Other { kind, .. } if kind == "trusttunnel") {
-            f.plain(label::TRANSPORT, n.transport_label());
+        if masque || matches!(&n.protocol, Protocol::Other { kind, .. } if kind == "trusttunnel") {
+            f.opt(label::TRANSPORT, Some(&n.transport_label()));
         } else {
             transport(&mut f, &n.transport);
         }
@@ -219,11 +220,11 @@ pub fn details(n: &Node) -> NodeDetails {
             } else {
                 r.clone()
             };
-            mask(&mut shown);
+            mask(&mut shown, masque);
             raw = serde_json::to_string_pretty(&shown).ok();
         }
     }
-    if let Some(link) = to_link(n) {
+    if !masque && let Some(link) = to_link(n) {
         f.secret(label::SHARE_LINK, link);
     }
     NodeDetails { name: n.name.clone(), fields: f.0, raw }
@@ -244,7 +245,7 @@ fn transport(f: &mut Fields, t: &Transport) {
             f.opt(label::MODE, mode.as_deref());
             if let Some(e) = extra {
                 let mut shown = e.clone();
-                mask(&mut shown);
+                mask(&mut shown, false);
                 f.plain(label::EXTRA, shown.to_string());
             }
         }
@@ -298,19 +299,26 @@ fn secret_member(key: &str, value: &Value) -> bool {
     secret_key(key) || (value.is_string() && key.chars().filter(|c| !matches!(c, '-' | '_' | ' ')).collect::<String>().eq_ignore_ascii_case("obfs"))
 }
 
+// Header names are arbitrary and even the path can carry credentials. Mask
+// entire containers, including alternate spellings accepted by the cores.
+fn masque_secret(key: &str) -> bool {
+    let k: String = key.to_lowercase().replace('\u{17f}', "s").chars().filter(char::is_ascii_alphanumeric).collect();
+    k.ends_with("uri") || k.ends_with("url") || ["header", "user", "pass", "basic", "credential", "privatekey", "path", "query"].iter().any(|part| k.contains(part))
+}
+
 /// Replace the secret values in `v` (a copy made for display) with [`MASK`].
-fn mask(v: &mut Value) {
+fn mask(v: &mut Value, masque: bool) {
     match v {
         Value::Object(m) => {
             for (k, x) in m.iter_mut() {
-                if secret_member(k, x) && !x.is_null() {
+                if !x.is_null() && (secret_member(k, x) || (masque && masque_secret(k))) {
                     *x = Value::String(MASK.into());
                 } else {
-                    mask(x);
+                    mask(x, masque);
                 }
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(mask),
+        Value::Array(a) => a.iter_mut().for_each(|x| mask(x, masque)),
         _ => {}
     }
 }
@@ -389,7 +397,7 @@ mod tests {
     fn wider_secret_keys_are_masked() {
         let raw = serde_json::json!({ "key": "k1", "pass": "p1", "seed": "s1", "protocol_param": "pp", "obfs-param": "op", "obfs": "tls1", "obfs-opts": { "obfs": { "mode": "x" } }, "keyword": "visible", "passive": "visible2" });
         let mut shown = raw;
-        mask(&mut shown);
+        mask(&mut shown, false);
         let text = shown.to_string();
         for leaked in ["k1", "p1", "s1", "\"pp\"", "\"op\"", "tls1"] {
             assert!(!text.contains(leaked), "{leaked} in {text}");
@@ -412,6 +420,82 @@ mod tests {
         let d = details(&n);
         let extra = &get(&d, "Extra settings")[0].value;
         assert!(!extra.contains("dl-secret") && extra.contains(MASK) && extra.contains("100-1000"), "{extra}");
+    }
+
+    #[test]
+    fn masque_uses_explicit_alpn_and_hides_credentials_throughout_details() {
+        use serde_json::json;
+
+        let basic = json!({
+            "headers": { "Authorization": "Basic YWxpY2U6c2VjcmV0", "X-Custom": "hidden-header" },
+            "path": "/hidden-path?ticket=hidden-ticket", "host": "cover.example"
+        });
+        let warp = json!({
+            "warp": { "privateKey": "hidden-key", "publicKey": "visible-key", "address": ["192.0.2.1/32"] }
+        });
+        for (alpn, settings, label) in [
+            (json!(["h2"]), basic, "HTTP/2"),
+            (json!(["h3"]), warp, "HTTP/3"),
+            (json!(["h2", "h3"]), json!({}), ""),
+        ] {
+            let raw = json!({
+                "protocol": "masque", "settings": { "address": "vpn.example", "port": 443 },
+                "streamSettings": {
+                    "network": "masque", "security": "tls",
+                    "tlsSettings": { "serverName": "vpn.example", "alpn": alpn },
+                    "masqueSettings": settings
+                }
+            });
+            let (nodes, _) = kova_core::xray_json::parse(&json!({ "outbounds": [raw] }));
+            let d = details(&nodes[0]);
+            assert_eq!(nodes[0].transport_label(), label);
+            assert_eq!(get(&d, "Transport").first().map_or("", |f| f.value.as_str()), label);
+            let text = serde_json::to_string(&d).unwrap();
+            assert!(!text.contains("hidden-") && !text.contains("YWxpY2U6c2VjcmV0") && !text.contains("alice"));
+            assert!(get(&d, "Share link").is_empty());
+            let shown = d.raw.unwrap();
+            assert!(shown.contains("vpn.example"));
+            if label == "HTTP/3" {
+                assert!(shown.contains("visible-key"));
+            }
+        }
+    }
+
+    #[test]
+    fn native_masque_shows_only_explicit_http_networks() {
+        let mut proxy = serde_json::json!({
+            "type": "masque", "name": "Native", "server": "vpn.example", "port": 443,
+            "Network": "h2", "alpn": ["h3"]
+        });
+        for (network, expected) in [(None, "HTTP/2"), (Some("h3"), "HTTP/3"), (Some("h2"), "HTTP/2"), (Some("quic"), ""), (Some("H2"), "")] {
+            if let Some(value) = network {
+                proxy["network"] = value.into();
+            }
+            let node = kova_core::clash::from_clash(&proxy).unwrap();
+            assert_eq!(node.transport_label(), expected);
+            let d = details(&node);
+            let fields = get(&d, "Transport");
+            if expected.is_empty() {
+                assert!(fields.is_empty());
+            } else {
+                assert_eq!(fields[0].value, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn native_masque_masks_variant_keys_without_guessing_transport() {
+        let node = kova_core::clash::from_clash(&serde_json::json!({
+            "type": "masque", "name": "Native", "server": "vpn.example", "port": 443,
+            "Private_\u{212a}ey": "hidden-key", "reQuest-Header\u{17f}": { "Host": ["hidden-host"] },
+            "extra": [{ "USER": "hidden-user", "Pass": "hidden-pass", "user_name": "hidden-name",
+                        "Request_Path": "hidden-path", "query-string": "hidden-query", "requestURI": "/hidden-uri" }]
+        })).unwrap();
+        let d = details(&node);
+        assert!(node.transport_label().is_empty());
+        assert!(get(&d, "Transport").is_empty());
+        assert!(!serde_json::to_string(&d).unwrap().contains("hidden-"));
+        assert_eq!(d.raw.unwrap().matches(MASK).count(), 8);
     }
 
     #[test]

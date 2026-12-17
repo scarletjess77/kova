@@ -159,7 +159,7 @@
 - **其他设备**：显示一个二维码和你局域网中的地址。同一 Wi-Fi 下的手机打开该页面、粘贴订阅，Kova 就会添加它。该页面只能用一次，有效期 10 分钟。在 Android TV 上它是默认标签页。
 - **名称**（可选）：留空则取自订阅。
 
-它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 订阅，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`（`hy2`）、`tuic`、`mierus`、`sudoku`、`tt://?`、`wireguard`、`anytls`、`socks` 和 `naive+https` 分享链接。Kova 还能打开 `kova://` 链接，它会填好这个对话框；仍需你按 **导入**。
+它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 订阅，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`（`hy2`）、`tuic`、`mierus`、`sudoku`、`tt://?`、`masque`、`wireguard`、`anytls`、`socks` 和 `naive+https` 分享链接。Kova 还能打开 `kova://` 链接，它会填好这个对话框；仍需你按 **导入**。
 
 Mieru 仅支持导入 `mierus://` 简易链接，使用 Mihomo 内核。链接中必须包含用户名、密码和 `profile`。Kova 按顺序将第一个 `port` 与第一个 `protocol` 配对，第二个与第二个配对，依此类推，每对生成一台服务器。例如，`port=443&port=8000-8010&protocol=TCP&protocol=UDP` 会生成两台服务器，一台使用 TCP 端口 443，另一台使用 UDP 端口范围 8000–8010。每条链接最多包含 64 组端口与传输协议配对，每次导入的所有 Mieru 链接合计最多包含 65,535 个端口。端口范围内的每个端口单独计数，重复出现的端口重复计数。如果添加某条链接会超出任一限制，Kova 会跳过整条链接。可省略 `mtu`，也可设为 `0` 或 `1400`。不支持其他 MTU 值或 `mieru://` 完整链接。
 
@@ -177,6 +177,13 @@ Kova 仅支持为 Mihomo 内核导入包含静态连接信息的 TrustTunnel 链
 - Kova 始终使用原始主机名完整验证服务器证书（`name-cert-verify`）。自定义 SNI 只会更改 TLS ClientHello 中发送的名称。
 - 如果链接禁用了证书验证、内嵌了证书链、启用了 `anti_dpi`、指定了 `client_random_prefix` 或 `client_random_auth_key`，或选择了默认值（`0`，Chrome）以外的 TLS 配置，Kova 会拒绝导入。这些限制仅适用于分享链接。Kova 会单独处理原生 Clash/Mihomo YAML 配置。
 - 每条链接最多包含 16 KiB 编码后的数据和 64 个地址。展开后生成的服务器条目按估算大小计算，每条链接最多 128 KiB，每次导入的所有 TrustTunnel 条目合计最多 4 MiB。
+
+Kova 将 `masque://` 分享链接导入 Xray，必要时通过本地桥接运行。Clash 原生 MASQUE 配置仍由 Mihomo 运行。请指定服务器地址和端口。`type` 和 `security` 均可省略，填写时仅支持 `type=masque` 和 `security=tls`。可选 `alpn=h2` 或 `alpn=h3`（默认）。若省略 `sni`，则使用服务器地址。Kova 保留 `host` 和 `path`，只对百分号编码解码一次，保留原样写入的 `+`。
+
+- **3x-ui。** 如果 Xray 服务器使用 HTTP/2，请指定 `alpn=h2`。请将用户信息留空。`headers` 的值必须是经过百分号编码的 JSON 对象，且只能包含 `Authorization` 一个字段。字段值由 `Basic`、一个空格和经 Base64 编码的 `user:pass` 组成。
+- **WARP。** 请省略 `headers`。必须提供 ECDSA P-256 私钥和公钥，均使用 DER 格式和标准 Base64 编码。将私钥（SEC1 或 PKCS#8）再进行百分号编码后放在 `@` 前，将公钥（PKIX SPKI）填入 `publickey`。在 `address` 中填写至少一个 `IP[/prefix]` 地址，IPv4 和 IPv6 各限一个。请用英文逗号分隔地址。Kova 不会自动生成密钥或地址。WARP 需要支持 `cf-connect-ip` 的服务器。
+
+两种模式都可在可选参数 `dns` 中填写最多 16 个 IP 地址，用英文逗号分隔。含有不支持的字段、覆盖 TLS 设置、添加额外请求头或混用两种认证方式的链接均会被拒绝。每条链接中 `masque://` 之后的部分不得超过 16 KiB。每次导入的所有 MASQUE 条目估算总大小不得超过 4 MiB。
 
 订阅最大 20 MB。当它来自链接时，如果服务商给出了名称和更新间隔，Kova 会采用（默认 12 小时）。
 
