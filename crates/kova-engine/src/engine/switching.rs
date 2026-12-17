@@ -13,6 +13,7 @@ use super::{Engine, Mihomo, Mode, ProxyGroup, ProxySnapshot, RuntimeOptions};
 const CONTROLLER: Duration = Duration::from_secs(2);
 const LATENCY: Duration = Duration::from_secs(6);
 const BATCH: usize = 8;
+const FULL_BATCH: usize = 2 * BATCH;
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone)]
@@ -82,17 +83,23 @@ impl History {
         (dead, stalled)
     }
 
-    fn candidates(&mut self, snap: &ProxySnapshot, group: &ProxyGroup, bounded: bool) -> Vec<String> {
-        self.avoid.retain(|_, until| *until > Instant::now());
+    fn candidates(&mut self, snap: &ProxySnapshot, group: &ProxyGroup, stalled: bool, limit: usize) -> Vec<String> {
         let mut names: Vec<_> = group.all.iter()
-            .filter(|n| **n != group.now && !self.avoid.contains_key(*n) && server(snap, n))
+            .filter(|n| **n != group.now && server(snap, n))
             .cloned().collect();
-        if bounded && names.len() > 2 * BATCH {
+        if stalled {
+            self.avoid.retain(|_, until| *until > Instant::now());
+            // Prefer a fresh alternative, but a recovered server may be the only way out.
+            if names.iter().any(|name| !self.avoid.contains_key(name)) {
+                names.retain(|name| !self.avoid.contains_key(name));
+            }
+        }
+        if names.len() > limit {
             // Keep trying further into a long subscription if a whole batch fails.
             let count = names.len();
             names.rotate_left(self.cursor % count);
-            self.cursor = (self.cursor + 2 * BATCH) % count;
-            names.truncate(2 * BATCH);
+            self.cursor = (self.cursor + limit) % count;
+            names.truncate(limit);
         }
         names
     }
@@ -125,7 +132,7 @@ fn manual<'a>(snap: &'a ProxySnapshot, main: &str, mode: Mode) -> Option<&'a Pro
 }
 
 async fn fastest(api: &Mihomo, candidates: &[String], url: &str, split: bool) -> Option<String> {
-    let width = if split { BATCH } else { 2 * BATCH };
+    let width = if split { BATCH } else { FULL_BATCH };
     let mut best = None;
     for batch in candidates.chunks(width) {
         let tests = batch.iter().map(|name| async move {
@@ -192,7 +199,6 @@ impl Engine {
         let interrupted = api.interruptions();
         let current = || *self.node_revision.borrow() == generation.revision && self.stop_epoch() == generation.stop
             && !self.is_kept_disconnected() && api.interruptions() == interrupted;
-        let bounded = listener.is_some();
         let sample = async {
             let snap = timeout(CONTROLLER, api.proxies()).await.ok()?.ok()?;
             let group = manual(&snap, &main, mode)?;
@@ -220,25 +226,31 @@ impl Engine {
 
             // A failed transfer alone is insufficient during an outage. Ask Mihomo
             // for a HEAD through each candidate to the very same HTTPS resource.
-            let candidates = history.candidates(&snap, group, bounded);
-            // Allow two six-second rounds. Normally try eight at a time. If
-            // both checks failed, spend one round on each URL, using the
-            // configured one only if Cloudflare returned no working candidate.
+            // With transfer checks enabled, allow two six-second rounds.
+            // A stall uses two batches of eight or one of sixteen per URL.
+            // Latency alone compares both full batches before choosing.
+            let limit = if stalled { 2 * BATCH } else if listener.is_some() { 2 * FULL_BATCH } else { usize::MAX };
+            let candidates = history.candidates(&snap, group, stalled, limit);
             let mut best = None;
             if stalled {
                 let url = format!("https://{}/__down?bytes=32768", crate::node_diagnosis::HOST);
                 best = fastest(&api, &candidates, &url, !dead).await;
             }
             if dead && best.is_none() {
-                best = fastest(&api, &candidates, ping_url.as_deref()?, bounded && !stalled).await;
+                best = fastest(&api, &candidates, ping_url.as_deref()?, false).await;
             }
             let Some(best) = best else {
+                // No fresh alternative answered. Include previous servers in
+                // the next bounded attempt instead of waiting out the cooldown.
+                if stalled {
+                    history.avoid.clear();
+                }
                 *state = history;
                 return None;
             };
-            Some((group.now.clone(), best, history))
+            Some((group.now.clone(), best, history, stalled))
         };
-        let (chosen, best, mut history) = tokio::select! {
+        let (chosen, best, mut history, stalled) = tokio::select! {
             biased;
             _ = changed.changed() => return None,
             _ = stopped.changed() => return None,
@@ -263,7 +275,7 @@ impl Engine {
             return None;
         }
         timeout(CONTROLLER, api.select(&group.name, &best)).await.ok()?.ok()?;
-        if bounded {
+        if stalled {
             history.avoid.insert(chosen.clone(), Instant::now() + RETRY_AFTER);
         }
         history.selected.clone_from(&best);
@@ -302,6 +314,8 @@ mod tests {
         latency_only: bool,
         offline: bool,
         replace_during_test: bool,
+        members: Vec<String>,
+        delays: Option<HashMap<String, u32>>,
         requests: Vec<String>,
     }
 
@@ -324,6 +338,12 @@ mod tests {
                     for i in 1..=8 {
                         proxies[format!("B{i}")] = json!({"type":"Trojan"});
                     }
+                    if !self.members.is_empty() {
+                        proxies["PROXY"]["all"] = json!(self.members);
+                        for name in &self.members {
+                            proxies[name.as_str()] = json!({"type":"Trojan"});
+                        }
+                    }
                     json!({"proxies":proxies})
                 }
                 path @ ("/proxies/PROXY" | "/proxies/GLOBAL") => {
@@ -335,6 +355,10 @@ mod tests {
                 "/connections" => json!({"connections":[
                     {"id":"via","chains":["A","PROXY"]}, {"id":"other","chains":["DIRECT"]}
                 ]}),
+                path if self.delays.is_some() && path.contains("/delay?") => {
+                    let name = path.split('/').nth(2).unwrap();
+                    json!({"delay":self.delays.as_ref().unwrap().get(name)})
+                }
                 "/proxies/C/delay?timeout=5000&url=https%3A%2F%2Flatency.example%2F204" if self.latency_only => json!({"delay":42}),
                 path if self.latency_only && path.contains("/delay?") => json!({}),
                 path if path.starts_with("/proxies/A/delay?") => json!({"delay":10}),
@@ -445,7 +469,72 @@ mod tests {
             assert_eq!(fail(&engine, &socks).await, None);
             assert_eq!(fail(&engine, &socks).await, None);
             assert_eq!(controller.lock().unwrap().selected, "C");
+            // The fresh alternatives all failed. Reconsider A on the next attempt.
+            assert_eq!(fail(&engine, &socks).await, None);
+            assert_eq!(fail(&engine, &socks).await, Some(("C".into(), "A".into())));
         }
+    }
+
+    // A local login failure skips the transfer, leaving only the latency failure.
+    async fn latency_check(engine: &Engine, socks: &TcpListener) -> Option<(String, String)> {
+        timeout(LATENCY, async {
+            if !engine.settings().core.switch_on_stall {
+                return engine.check_node().await;
+            }
+            let reject = async { login(socks).await.write_all(&[1, 1]).await.unwrap() };
+            tokio::join!(engine.check_node(), reject).0
+        }).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn latency_only_failure_with_stall_checks_compares_both_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, controller, socks) = fixture(dir.path(), true).await;
+        {
+            let mut c = controller.lock().unwrap();
+            c.members = std::iter::once("A".into()).chain((1..=33).map(|i| format!("B{i}"))).collect();
+            c.delays = Some(HashMap::from([("B1".into(), 90), ("B17".into(), 10), ("B33".into(), 1)]));
+        }
+        assert_eq!(latency_check(&engine, &socks).await, None);
+        assert_eq!(latency_check(&engine, &socks).await, Some(("A".into(), "B17".into())));
+        assert!(engine.node_checks.lock().await.avoid.is_empty());
+        assert!(!controller.lock().unwrap().requests.iter().any(|r| r.contains("/B33/delay?")));
+    }
+
+    #[tokio::test]
+    async fn latency_search_rotates_after_an_outage_only_with_transfer_checks() {
+        for stall in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (engine, controller, socks) = fixture(dir.path(), true).await;
+            engine.settings.write().unwrap().core.switch_on_stall = stall;
+            {
+                let mut c = controller.lock().unwrap();
+                c.members = std::iter::once("A".into()).chain((1..=33).map(|i| format!("B{i}"))).collect();
+                c.delays = Some(HashMap::from([("B33".into(), 12)]));
+            }
+            if stall {
+                assert_eq!(latency_check(&engine, &socks).await, None);
+                assert_eq!(latency_check(&engine, &socks).await, None);
+            }
+            assert_eq!(latency_check(&engine, &socks).await, None);
+            assert_eq!(latency_check(&engine, &socks).await, Some(("A".into(), "B33".into())));
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_pair_retests_the_only_other_server_and_requires_a_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, controller, socks) = fixture(dir.path(), false).await;
+        controller.lock().unwrap().members = vec!["A".into(), "C".into()];
+        assert_eq!(fail(&engine, &socks).await, None);
+        assert_eq!(fail(&engine, &socks).await, Some(("A".into(), "C".into())));
+        controller.lock().unwrap().delays = Some(HashMap::from([("A".into(), 12)]));
+        assert_eq!(fail(&engine, &socks).await, None);
+        assert_eq!(fail(&engine, &socks).await, Some(("C".into(), "A".into())));
+        controller.lock().unwrap().delays = Some(HashMap::new());
+        assert_eq!(fail(&engine, &socks).await, None);
+        assert_eq!(fail(&engine, &socks).await, None);
+        assert_eq!(controller.lock().unwrap().selected, "A");
     }
 
     #[tokio::test]
@@ -457,7 +546,7 @@ mod tests {
         let group = manual(&snap, "PROXY", Mode::Global).unwrap();
         assert_eq!(snap.proxies[ANTI_DPI_PROXY].kind, "Socks5");
         assert!(group.all.iter().any(|name| name == ANTI_DPI_PROXY));
-        assert_eq!(History::default().candidates(&snap, group, true), ["C", "Socks"]);
+        assert_eq!(History::default().candidates(&snap, group, true, 2 * BATCH), ["C", "Socks"]);
 
         snap.groups.iter_mut().find(|g| g.name == "GLOBAL").unwrap().now = ANTI_DPI_PROXY.into();
         assert!(manual(&snap, "PROXY", Mode::Global).is_none());
@@ -507,6 +596,26 @@ mod tests {
             "/proxies/C/delay?timeout=5000&url=https%3A%2F%2Fspeed.cloudflare.com%2F__down%3Fbytes%3D32768",
             "/proxies/C/delay?timeout=5000&url=https%3A%2F%2Flatency.example%2F204",
         ]);
+    }
+
+    #[tokio::test]
+    async fn watchdog_teardown_cancels_a_pending_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, controller, socks) = fixture(dir.path(), false).await;
+        let id = engine.run_id().await.unwrap();
+        let pending = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.check_node().await }
+        });
+        let mut socket = timeout(CONTROLLER, login(&socks)).await.unwrap();
+        engine.take_down(id, "fixture exited".into()).await;
+        // The socket is still open at our end. Cancellation must beat the 10 s login timeout.
+        assert_eq!(timeout(CONTROLLER, pending).await.unwrap().unwrap(), None);
+        match timeout(CONTROLLER, socket.read(&mut [0])).await.unwrap() {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
+        }
+        assert!(!controller.lock().unwrap().requests.iter().any(|r| r.starts_with("PUT ")));
     }
 
     #[tokio::test]

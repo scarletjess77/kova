@@ -1,4 +1,4 @@
-# After a release is published, opens the winget-pkgs pull request for the new version.
+# After a stable release is published, opens the winget-pkgs pull request for the new version.
 # Needs the WINGET_TOKEN secret (a classic token with public_repo) and the package
 # already in winget (the first version goes in by hand, from packaging/winget/).
 name: winget
@@ -9,13 +9,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag, such as v0.1.15
+        description: Stable release tag, such as v0.1.15
         required: true
 
 permissions: {}
 
 jobs:
   update:
+    if: >-
+      github.event.release.prerelease != true &&
+      !contains(github.event.release.tag_name || inputs.tag, '-')
     runs-on: windows-latest
     steps:
       - name: Submit the new version
@@ -25,6 +28,9 @@ jobs:
           WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
           TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
+          if ($env:TAG -cnotmatch '\Av(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z') {
+            throw 'Expected a stable release tag such as v0.7.1.'
+          }
           if (-not $env:WINGET_TOKEN) { Write-Output "No WINGET_TOKEN secret; skipping."; exit 0 }
           # Until the first version is merged into winget-pkgs there is nothing to update,
           # and wingetcreate fails: skip, so a release isn't marked with a failed run.
@@ -37,7 +43,8 @@ jobs:
           }
           $version = $env:TAG.TrimStart('v')
           # The installer is Kova_<version>_Windows.exe since 0.1.18, _x64-setup.exe before.
-          $installer = if ([version]($version -replace '-.*') -ge [version]'0.1.18') { "Kova_${version}_Windows.exe" } else { "Kova_${version}_x64-setup.exe" }
+          $installer = if ([version]$version -ge [version]'0.1.18') { "Kova_${version}_Windows.exe" } else { "Kova_${version}_x64-setup.exe" }
           $url = "https://github.com/${{ github.repository }}/releases/download/$env:TAG/$installer"
           Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
-          .\wingetcreate.exe update scarletjess77.Kova --urls $url --version $version --submit
+          # The NSIS launcher is x86, but the installed app and its manifest are x64.
+          .\wingetcreate.exe update scarletjess77.Kova --urls "${url}|x64" --version $version --submit

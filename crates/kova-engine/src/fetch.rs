@@ -10,6 +10,7 @@ use crate::Error;
 /// gets the richest one (a full Mihomo config with groups and rules) from most panels.
 pub const DEFAULT_SUB_UA: &str = concat!("clash.meta/1.19 mihomo Kova/", env!("CARGO_PKG_VERSION"));
 pub const APP_UA: &str = concat!("Kova/", env!("CARGO_PKG_VERSION"));
+pub(crate) const MAX_METADATA_CHARS: usize = 300;
 
 /// SHA-256 of `data` as lowercase hex, as GitHub publishes release digests.
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -261,7 +262,7 @@ pub async fn subscription_guarded(url: &str, user_agent: Option<&str>, headers: 
     let c = build_client(proxy, user_agent.unwrap_or(DEFAULT_SUB_UA), reqwest::redirect::Policy::none(), resolver)?;
     let first = reqwest::Url::parse(url).map_err(|e| Error::Other(format!("the address is not valid: {e}")))?;
     let mut current = first.clone();
-    let mut hops = 0;
+    let mut redirects = Vec::new();
     let resp = loop {
         if !matches!(current.scheme(), "http" | "https") || !(guard.allow)(current.as_str()) {
             return Err(Error::Refused(format!("the address {} is not allowed", current.host_str().unwrap_or_default())));
@@ -284,10 +285,10 @@ pub async fn subscription_guarded(url: &str, user_agent: Option<&str>, headers: 
         };
         let next = resp.status().is_redirection().then(|| resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()).and_then(|l| current.join(l).ok())).flatten();
         let Some(next) = next else { break resp };
-        hops += 1;
-        if hops > 10 {
+        if redirects.len() == 10 {
             return Err(Error::Http("too many redirects".into()));
         }
+        redirects.push(current);
         current = next;
     };
     if !resp.status().is_success() {
@@ -295,7 +296,17 @@ pub async fn subscription_guarded(url: &str, user_agent: Option<&str>, headers: 
     }
     let h = resp.headers().clone();
     let body = read_capped(resp, MAX_SUBSCRIPTION).await?;
-    Ok(assemble(&h, body))
+    let mut sub = assemble(&h, body);
+    // A provider can echo a signed download URL, including a redirect target,
+    // in the public metadata. Never turn that URL into a Provider button.
+    for address in redirects.iter().chain(std::iter::once(&current)) {
+        for field in [&mut sub.support_url, &mut sub.title, &mut sub.announce] {
+            if field.as_deref().is_some_and(|text| crate::secret::reflects_address(text, address)) {
+                *field = None;
+            }
+        }
+    }
+    Ok(sub)
 }
 
 /// The subscription's details: from the response headers, and where a header is missing,
@@ -307,7 +318,7 @@ fn assemble(h: &reqwest::header::HeaderMap, body: String) -> Subscription {
     let inline = leading_comments(&body);
     let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).filter(|v| !v.trim().is_empty()).map(str::to_string);
     let inline = |k: &str| inline.get(k).cloned();
-    let title = header("profile-title").or_else(|| inline("profile-title")).map(|t| decode_title(&t).chars().take(300).collect::<String>()).or_else(|| {
+    let title = header("profile-title").or_else(|| inline("profile-title")).map(|t| decode_title(&t).chars().take(MAX_METADATA_CHARS).collect::<String>()).or_else(|| {
         header("content-disposition").and_then(|d| d.split("filename=").nth(1).map(|f| f.trim_matches(['"', ';', ' ']).to_string()))
     });
     let userinfo = header("subscription-userinfo").or_else(|| inline("subscription-userinfo"));
@@ -318,7 +329,7 @@ fn assemble(h: &reqwest::header::HeaderMap, body: String) -> Subscription {
         update_hours: header("profile-update-interval").or_else(|| inline("profile-update-interval")).and_then(|v| v.trim().parse().ok()),
         // A web address only: the Provider button opens it.
         support_url: header("profile-web-page-url").or_else(|| header("support-url")).or_else(|| inline("profile-web-page-url")).or_else(|| inline("support-url")).map(|u| u.trim().to_string()).filter(|u| (u.starts_with("https://") || u.starts_with("http://")) && !u.contains(char::is_whitespace)),
-        announce: header("announce").or_else(|| inline("announce")).map(|a| decode_title(&a).trim().chars().take(300).collect::<String>()).filter(|a| !a.is_empty()),
+        announce: header("announce").or_else(|| inline("announce")).map(|a| decode_title(&a).trim().chars().take(MAX_METADATA_CHARS).collect::<String>()).filter(|a| !a.is_empty()),
         body,
     }
 }
@@ -451,6 +462,28 @@ mod tests {
         assert!(request.contains("x-provider-token: t0k"), "the profile's own header: {request}");
         assert!(request.contains("x-device-os: "), "{request}");
         assert_eq!(sub.announce.as_deref(), Some("Maintenance tonight"));
+    }
+
+    #[tokio::test]
+    async fn redirects_cannot_echo_download_addresses_into_public_metadata() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let first = format!("{base}/first");
+        let last = format!("{base}/signed");
+        let serve = async {
+            for response in [
+                format!("302 Found\r\nLocation: {last}"),
+                format!("200 OK\r\nSupport-URL: {last}#help\r\nAnnounce: Try {first}\r\nProfile-Title: {last}"),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                let _ = socket.read(&mut buf).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 {response}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        };
+        let (sub, ()) = tokio::join!(super::subscription(&first, None, &[], None, ""), serve);
+        let sub = sub.unwrap();
+        assert!(sub.title.is_none() && sub.announce.is_none() && sub.support_url.is_none());
     }
 
     /// A redirect to another host does not carry the device id, and `allow` sees every hop.

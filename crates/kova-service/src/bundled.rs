@@ -1,47 +1,86 @@
 //! File-only operations for the service's protected installer bundle.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Seek};
+use std::io;
 use std::path::Path;
 
 /// A missing bundle leaves the service's pinned download alone. Return the open
 /// source at offset zero when setup needs to install or replace the service copy.
-pub(super) fn replacement(bundle: &Path, installed: &Path) -> io::Result<Option<File>> {
-    let mut source = match File::open(bundle) {
+pub(super) fn replacement(bundle: &Path, installed: &Path, digest: &str) -> io::Result<Option<File>> {
+    if digest.is_empty() {
+        return Ok(None);
+    }
+    let source = match File::open(bundle) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    let metadata = source.metadata()?;
-    if !metadata.is_file() || metadata.len() == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bundled Mihomo"));
+    // Two identical copies are not proof that either one is trusted.
+    verify_digest(bundle, digest)?;
+    if verify_digest(installed, digest).is_ok() {
+        return Ok(None);
     }
-    let mut current = match File::open(installed) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(source)),
-        result => result?,
-    };
-    if current.metadata()?.len() != metadata.len() {
-        return Ok(Some(source));
+    Ok(Some(source))
+}
+
+/// Only a digest compiled into the app can authorize a replacement.
+pub(super) fn verify_digest(path: &Path, expected: &str) -> io::Result<()> {
+    if kova_engine::service::file_sha256(path).as_deref() != Some(expected) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bundled Mihomo failed its checksum check"));
+    }
+    Ok(())
+}
+
+/// A packaged service always has a digest. A locally built service with
+/// SYSTEM rights can only learn it from its own pinned download, once per
+/// process. A development console may use a preinstalled test core.
+pub(super) struct CoreTrust {
+    expected: std::sync::OnceLock<String>,
+    installed: bool,
+}
+
+impl CoreTrust {
+    pub(super) fn new(digest: &str, installed: bool) -> Self {
+        let expected = std::sync::OnceLock::new();
+        if !digest.is_empty() {
+            let _ = expected.set(digest.to_owned());
+        }
+        Self { expected, installed }
     }
 
-    let mut a = vec![0; 64 * 1024];
-    let mut b = vec![0; a.len()];
-    loop {
-        let n = source.read(&mut a)?;
-        if n == 0 {
+    pub(super) async fn verify(&self, path: &Path) -> Result<(), String> {
+        if !path.is_file() {
+            return Err("Mihomo is missing".into());
+        }
+        let Some(expected) = self.expected.get().cloned() else {
+            return if self.installed { Err("Mihomo needs a pinned download".into()) } else { Ok(()) };
+        };
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || verify_digest(&path, &expected))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+
+    /// A custom installation outside Program Files cannot supply a replacement.
+    /// The caller serializes downloads and always uses the pinned archive.
+    pub(super) async fn ensure(&self, path: &Path, force: bool, download: impl Future<Output = Result<String, String>>) -> Result<Option<String>, String> {
+        if !force && self.verify(path).await.is_ok() {
             return Ok(None);
         }
-        current.read_exact(&mut b[..n])?;
-        if a[..n] != b[..n] {
-            source.rewind()?;
-            return Ok(Some(source));
+        let tag = download.await?;
+        if self.expected.get().is_none() {
+            let hash = kova_engine::service::file_sha256(path).ok_or("could not hash the pinned Mihomo download")?;
+            let _ = self.expected.set(hash);
         }
+        self.verify(path).await?;
+        Ok(Some(tag))
     }
 }
 
 /// Publish a complete, verified file in one rename on the same volume. A failed
 /// create must never clean up a file belonging to a different setup process.
-pub(super) fn refresh(bundle: &Path, installed: &Path, verify: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
-    let Some(mut source) = replacement(bundle, installed)? else { return Ok(()) };
+pub(super) fn refresh(bundle: &Path, installed: &Path, digest: &str, verify: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    let Some(mut source) = replacement(bundle, installed, digest)? else { return Ok(()) };
     let stage = kova_engine::store::temp_path(installed);
     let mut output = File::options().write(true).create_new(true).open(&stage)?;
     let publish = || {
@@ -52,6 +91,7 @@ pub(super) fn refresh(bundle: &Path, installed: &Path, verify: impl FnOnce(&Path
         output.sync_all()?;
         drop(output);
         verify(&stage)?;
+        verify_digest(&stage, digest)?;
         fs::rename(&stage, installed)
     };
     publish().inspect_err(|_| {
@@ -59,16 +99,18 @@ pub(super) fn refresh(bundle: &Path, installed: &Path, verify: impl FnOnce(&Path
     })
 }
 
-/// Routing data can be newer than the bundle. Only seed absent files.
+/// Seed only missing files. Once either half comes from the installer, the
+/// old source and verification flag no longer describe the installed pair.
 pub(super) fn seed_data(bundle: &Path, installed: &Path) {
-    let Ok(entries) = fs::read_dir(bundle) else { return };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if !name.to_string_lossy().ends_with(".dat") || !entry.path().is_file() {
+    for name in kova_engine::geodata::FILES {
+        let path = installed.join(name);
+        if path.try_exists().unwrap_or(true) {
             continue;
         }
-        let path = installed.join(name);
-        let Ok(mut source) = File::open(entry.path()) else { continue };
+        let Ok(mut source) = File::open(bundle.join(name)) else { continue };
+        if kova_engine::geodata::invalidate_marker(installed).is_err() {
+            continue;
+        }
         let Ok(mut output) = File::options().write(true).create_new(true).open(&path) else { continue };
         if io::copy(&mut source, &mut output).is_err() {
             drop(output);
@@ -86,23 +128,24 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let bundle = root.path().join("bundled");
         let installed = root.path().join("installed");
-        assert!(replacement(&bundle, &installed).unwrap().is_none());
         let mut bytes = vec![1; 128 * 1024 + 1];
+        let digest = |data: &[u8]| kova_engine::fetch::sha256_hex(data);
+        assert!(replacement(&bundle, &installed, &digest(&bytes)).unwrap().is_none());
         fs::write(&bundle, &bytes).unwrap();
-        assert!(replacement(&bundle, &installed).unwrap().is_some());
-        refresh(&bundle, &installed, |_| Ok(())).unwrap();
+        assert!(replacement(&bundle, &installed, &digest(&bytes)).unwrap().is_some());
+        refresh(&bundle, &installed, &digest(&bytes), |_| Ok(())).unwrap();
         assert_eq!(fs::read(&installed).unwrap(), bytes);
-        refresh(&bundle, &installed, |_| panic!("identical core was staged")).unwrap();
+        refresh(&bundle, &installed, &digest(&bytes), |_| panic!("identical core was staged")).unwrap();
 
-        // Same size, with a difference past the first comparison buffer.
+        // A same-size replacement must also be detected.
         *bytes.last_mut().unwrap() = 2;
         fs::write(&bundle, &bytes).unwrap();
-        assert!(replacement(&bundle, &installed).unwrap().is_some());
-        refresh(&bundle, &installed, |_| Ok(())).unwrap();
+        assert!(replacement(&bundle, &installed, &digest(&bytes)).unwrap().is_some());
+        refresh(&bundle, &installed, &digest(&bytes), |_| Ok(())).unwrap();
         assert_eq!(fs::read(&installed).unwrap(), bytes);
-        assert!(replacement(&bundle, &installed).unwrap().is_none());
+        assert!(replacement(&bundle, &installed, &digest(&bytes)).unwrap().is_none());
         fs::remove_file(&bundle).unwrap();
-        refresh(&bundle, &installed, |_| panic!("missing bundle was staged")).unwrap();
+        refresh(&bundle, &installed, &digest(&bytes), |_| panic!("missing bundle was staged")).unwrap();
         assert_eq!(fs::read(&installed).unwrap(), bytes);
     }
 
@@ -113,19 +156,157 @@ mod tests {
         let installed = root.path().join("installed");
         fs::write(&installed, b"old").unwrap();
         fs::write(&bundle, b"upgrade").unwrap();
-        let error = refresh(&bundle, &installed, |stage| {
+        let digest = kova_engine::fetch::sha256_hex(b"upgrade");
+        let error = refresh(&bundle, &installed, &digest, |stage| {
             assert_eq!(fs::read(stage)?, b"upgrade");
             assert_eq!(fs::read(&installed)?, b"old");
             Err(io::Error::other("verification failed"))
         }).unwrap_err();
         assert_eq!(error.to_string(), "verification failed");
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
-        // Force the final rename to fail after a successful copy.
-        assert!(refresh(&bundle, &installed, |stage| fs::remove_file(stage)).is_err());
+        // Changing the stage even after the initial copy must fail.
+        assert!(refresh(&bundle, &installed, &digest, |stage| fs::write(stage, b"changed")).is_err());
         assert_eq!(fs::read(&installed).unwrap(), b"old");
         fs::write(&bundle, b"").unwrap();
-        assert!(refresh(&bundle, &installed, |_| Ok(())).is_err());
+        assert!(refresh(&bundle, &installed, &digest, |_| Ok(())).is_err());
         assert_eq!(fs::read(&installed).unwrap(), b"old");
+    }
+
+    #[test]
+    fn damaged_bundle_or_unbundled_build_cannot_replace_the_service_core() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("bundled");
+        let installed = root.path().join("installed");
+        fs::write(&installed, b"working").unwrap();
+        let digest = kova_engine::fetch::sha256_hex(b"upgrade");
+        for bad in [b"up".as_slice(), b"upgradE"] {
+            fs::write(&bundle, bad).unwrap();
+            let error = refresh(&bundle, &installed, &digest, |_| Ok(())).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&installed).unwrap(), b"working");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 2);
+        }
+        fs::write(&bundle, b"upgrade").unwrap();
+        refresh(&bundle, &installed, "", |_| panic!("unbundled build staged a file")).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"working");
+    }
+
+    #[test]
+    fn identical_tampered_copies_and_a_matching_local_checksum_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let bundle = root.path().join("mihomo.exe");
+        let installed = root.path().join("installed");
+        let digest = kova_engine::fetch::sha256_hex(b"trusted");
+        fs::write(&bundle, b"changed").unwrap();
+        fs::write(&installed, b"changed").unwrap();
+        fs::write(root.path().join("mihomo.exe.sha256"), kova_engine::fetch::sha256_hex(b"changed")).unwrap();
+        assert!(verify_digest(&installed, &digest).is_err());
+        assert!(refresh(&bundle, &installed, &digest, |_| Ok(())).is_err());
+        fs::write(&bundle, b"trusted").unwrap();
+        refresh(&bundle, &installed, &digest, |_| Ok(())).unwrap();
+        verify_digest(&installed, &digest).unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_trusted_bundle_only_a_verified_pinned_download_can_repair_the_core() {
+        let root = tempfile::tempdir().unwrap();
+        let installed = root.path().join("mihomo.exe");
+        let digest = kova_engine::fetch::sha256_hex(b"pinned");
+        fs::write(&installed, b"legacy").unwrap();
+        let trust = CoreTrust::new(&digest, true);
+        assert!(trust.verify(&installed).await.is_err());
+        let failed = trust.ensure(&installed, false, async { Err("offline".into()) }).await;
+        assert_eq!(failed.unwrap_err(), "offline");
+        assert_eq!(fs::read(&installed).unwrap(), b"legacy");
+
+        let download = async |bytes: &[u8]| {
+            fs::write(&installed, bytes).map_err(|e| e.to_string())?;
+            Ok("pinned version".to_owned())
+        };
+        assert!(trust.ensure(&installed, false, download(b"broken")).await.is_err());
+        trust.ensure(&installed, false, download(b"pinned")).await.unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"pinned");
+        let skipped = trust.ensure(&installed, false, async { panic!("valid core was downloaded again") }).await.unwrap();
+        assert!(skipped.is_none());
+        assert!(trust.ensure(&installed, true, download(b"broken")).await.is_err());
+
+        // An unbundled privileged build must not bless an existing executable.
+        let local = CoreTrust::new("", true);
+        assert!(local.verify(&installed).await.is_err());
+        local.ensure(&installed, false, download(b"pinned")).await.unwrap();
+        fs::write(&installed, b"tamper").unwrap();
+        assert!(local.verify(&installed).await.is_err());
+        fs::remove_file(&installed).unwrap();
+        local.ensure(&installed, false, download(b"pinned")).await.unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"pinned");
+    }
+
+    #[test]
+    fn restoring_either_half_invalidates_only_the_active_marker() {
+        let bundle = tempfile::tempdir().unwrap();
+        for name in kova_engine::geodata::FILES {
+            fs::write(bundle.path().join(name), b"default").unwrap();
+        }
+        for missing in kova_engine::geodata::FILES {
+            let installed = tempfile::tempdir().unwrap();
+            let dir = installed.path();
+            let marker = br#"{"source":"runetfreedom","verified":true,"updated_at":42}"#;
+            fs::write(dir.join("geodata.json"), marker).unwrap();
+            fs::hard_link(dir.join("geodata.json"), dir.join("cached.json")).unwrap();
+            for name in kova_engine::geodata::FILES {
+                fs::write(dir.join(name), b"managed").unwrap();
+            }
+            seed_data(bundle.path(), dir);
+            assert_eq!(fs::read(dir.join("geodata.json")).unwrap(), marker);
+            fs::remove_file(dir.join(missing)).unwrap();
+            seed_data(bundle.path(), dir);
+            assert!(!dir.join("geodata.json").exists());
+            assert_eq!(fs::read(dir.join("cached.json")).unwrap(), marker);
+            for name in kova_engine::geodata::FILES {
+                let expected = if name == missing { b"default" } else { b"managed" };
+                assert_eq!(fs::read(dir.join(name)).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_marker_migration_does_not_block_service_core_repair_or_other_caches() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cores");
+        let cache = dir.join("geodata-cache").join("old");
+        fs::create_dir_all(&cache).unwrap();
+        let legacy = br#"{"source":"custom:ip|site?token=secret","verified":false,"updated_at":42}"#;
+        fs::write(cache.join("geodata.json"), legacy).unwrap();
+        let active = dir.join("geodata.json");
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::write(&active, legacy).unwrap();
+            File::options().read(true).share_mode(1).open(&active).unwrap()
+        };
+        #[cfg(not(windows))]
+        fs::create_dir(&active).unwrap();
+        let source = root.path().join("mihomo.exe");
+        let installed = dir.join("mihomo.exe");
+        fs::write(&source, b"upgrade").unwrap();
+        fs::write(&installed, b"old").unwrap();
+
+        kova_engine::geodata::migrate_custom_markers(&dir);
+        refresh(&source, &installed, &kova_engine::fetch::sha256_hex(b"upgrade"), |_| Ok(())).unwrap();
+        assert_eq!(fs::read(installed).unwrap(), b"upgrade");
+        assert!(!fs::read_to_string(cache.join("geodata.json")).unwrap().contains("secret"));
+        #[cfg(windows)]
+        assert_eq!(fs::read(active).unwrap(), legacy);
+    }
+
+    #[test]
+    fn cannot_seed_under_a_marker_that_cannot_be_removed() {
+        let bundle = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        fs::write(bundle.path().join("geoip.dat"), b"default").unwrap();
+        fs::create_dir(installed.path().join("geodata.json")).unwrap();
+        seed_data(bundle.path(), installed.path());
+        assert!(!installed.path().join("geoip.dat").exists());
     }
 
     #[test]

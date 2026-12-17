@@ -288,8 +288,10 @@ async fn save_profile_content(engine: Eng<'_>, id: String, text: String) -> R<()
 }
 
 #[tauri::command]
-fn profile_nodes(engine: Eng, id: String) -> R<Vec<NodeView>> {
-    engine.profile_nodes(&id)
+async fn profile_nodes(engine: Eng<'_>, id: String) -> R<Vec<NodeView>> {
+    // Checking every saved outbound can be expensive on large subscriptions.
+    let engine = engine.inner().clone();
+    tokio::task::spawn_blocking(move || engine.profile_nodes(&id)).await.map_err(|e| Error::Other(e.to_string()))?
 }
 
 #[tauri::command]
@@ -297,9 +299,20 @@ fn rule_servers(engine: Eng) -> R<kova_core::rule_target::ServerTargets> {
     engine.rule_servers()
 }
 
+#[derive(Serialize)]
+struct NodeDetailsWithChecks {
+    #[serde(flatten)]
+    details: NodeDetails,
+    can_diagnose: bool,
+    can_test_udp: bool,
+}
+
 #[tauri::command]
-fn node_details(engine: Eng, id: String, name: String) -> R<NodeDetails> {
-    engine.node_details(&id, &name)
+async fn node_details(engine: Eng<'_>, id: String, name: String) -> R<NodeDetailsWithChecks> {
+    let engine = engine.inner().clone();
+    let (details, can_diagnose, can_test_udp) = tokio::task::spawn_blocking(move || engine.node_details_with_checks(&id, &name))
+        .await.map_err(|e| Error::Other(e.to_string()))??;
+    Ok(NodeDetailsWithChecks { details, can_diagnose, can_test_udp })
 }
 
 #[tauri::command]
@@ -469,30 +482,31 @@ fn exit_ok(code: i32) -> R<()> {
 
 #[tauri::command]
 async fn service_install(engine: Eng<'_>) -> R<()> {
+    #[cfg(not(windows))]
     engine.end_draining().await;
     #[cfg(windows)]
     {
-        let code = elevated_code("--service-install").await?;
-        // Installed all the same, only not on demand: said once the rest is done.
-        if code != kova_service::EXIT_ALWAYS_ON {
-            exit_ok(code)?;
-        }
-        // Wait for a compatible service to accept this app before reconnecting.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if kova_engine::service::hello().await.is_some_and(|reply| {
-                    reply.protocol == Some(kova_engine::service::PROTOCOL_VERSION)
-                }) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+        let code = engine.repair_service(async {
+            let code = elevated_code("--service-install").await?;
+            // Installed all the same, only not on demand: said once the rest is done.
+            if code != kova_service::EXIT_ALWAYS_ON {
+                exit_ok(code)?;
             }
-        })
-        .await
-        .map_err(|_| Error::Other("The Kova service did not become ready after setup".into()))?;
-        if engine.status().running && engine.settings().core.tun.enabled {
-            engine.restart().await?;
-        }
+            // Wait for a compatible service to accept this app before reconnecting.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if kova_engine::service::hello().await.is_some_and(|reply| {
+                        reply.protocol == Some(kova_engine::service::PROTOCOL_VERSION)
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .map_err(|_| Error::Other("The Kova service did not become ready after setup".into()))?;
+            Ok(code)
+        }).await?;
         exit_ok(code)
     }
     #[cfg(target_os = "linux")]

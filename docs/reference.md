@@ -134,6 +134,8 @@ Lists the groups and servers of the active profile.
   - The **GLOBAL** group is listed only in Global mode.
 - Each real server has two buttons beside it: the star (**Add to favorites**) and the eye (**Show configuration**, new in 0.3.0).
 - **Show configuration** opens a read-only view of the server: protocol, server, port, transport, TLS or Reality settings, flow, and so on, plus a **Raw configuration** section and **Copy share link** when a link exists. Secrets (passwords, UUIDs, keys) are hidden until you press the eye on that row. Anyone who sees them can use the server.
+- **Check connection** in **Show configuration** downloads up to 32 KiB from `speed.cloudflare.com` through the selected server. Kova checks the server configuration separately for this download and for **Test UDP**. If the download is unsupported, **Connection check unavailable** replaces the button.
+- **Speed test** excludes groups, hidden servers and servers with reserved or duplicate names. Like **Check connection** and **Test UDP**, it requires a saved server that Kova can run on its own. These tests are unavailable for Mieru, Sudoku, NaiveProxy and servers supplied only by a Clash proxy provider. These servers may still work in a normal connection.
 - A server with no latency shows no number. See the FAQ.
 
 ### Test UDP
@@ -142,7 +144,7 @@ Requires Kova 0.7.0 or later. In **Proxies**, open **Show configuration** (the e
 
 - Kova runs a temporary test through the server shown in the dialog. It leaves your current connection and server selection alone. The test never switches servers or uses a direct route.
 - The test sends up to 10 STUN requests to `stun.cloudflare.com:3478`. At least one valid reply means **UDP test passed**. The result shows **Replies**, **Median latency** for the replies and **Packet loss**. A request counts as lost after 2 seconds. **No UDP reply** can also mean the test endpoint or the path to it was unavailable. A pass measures only this endpoint at the time of the test. Games, calls and other UDP services may take different paths.
-- You can test on desktop and Android, including while disconnected. On desktop, the test is unavailable while TUN is starting or active, or while **Keep direct connections alive after disconnecting** is holding connections open. The test is unavailable while **Kill switch** protects a connection or while **Anti-DPI** is enabled. It needs a compatible installed Mihomo or Xray core and a server configuration that can run on its own. A server that cannot be tested, such as a provider-only Clash entry, shows **UDP test unsupported**.
+- You can test on desktop and Android, including while disconnected. On desktop, the test is unavailable while TUN is starting or active, or while **Keep direct connections alive after disconnecting** is holding connections open. The test is unavailable while **Kill switch** protects a connection or while **Anti-DPI** is enabled. It needs a compatible installed Mihomo or Xray core and a server configuration that can run on its own. If Kova cannot run the UDP test for this configuration, it shows **UDP test unsupported**.
 
 ## Profiles
 
@@ -198,12 +200,13 @@ If a local config adds certificate authorities, Kova shows how many and asks whe
 ### A profile's settings
 
 - **Name**.
-- **Subscription URL** (subscriptions only).
+- **Subscription URL** is the primary address. Under **Backup URLs**, add up to three distinct alternatives and press **Save**. If the primary URL uses HTTPS, all backups must use HTTPS. Each update starts with the primary URL. If it fails or returns an unusable subscription, Kova tries the backups in order. If all fail, the saved profile stays intact.
+  - Kova sends extra headers, the custom **User-Agent** and the device ID only when the scheme, host and port match the primary URL. If you change the scheme, host or port of the primary URL, Kova warns you that saving will clear any extra headers and custom **User-Agent**. Changes to the path, query or backup URLs alone preserve these settings.
 - **Run on core** (default **Automatic**): **Automatic** runs Mihomo and bridges nodes only Xray supports (such as XHTTP) through a local Xray. **Mihomo only** and **Xray only** pin it. Xray only has no live connections list and no TUN. On Android **Xray only** is hidden unless already set.
 - **Auto-update** (subscriptions; default 12 hours, or the provider's value): **Off**, every 1, 3, 6, 12 or 24 hours, every 2 days, every 3 days. An update changes a running connection only when something the connection uses has changed: servers, rules, groups, other settings in the config, or a provider's server list. Changes to servers, rules and groups are loaded into the running core: connections through a server that was removed or changed are closed, as are those through a group that was removed or may now choose otherwise, direct ones too (Mihomo also closes those through any proxy provider's servers), and when the rules changed, so are the open connections, direct ones too, that the new rules would route otherwise (see Rules, Apply bar). The other connections stay open. The connection restarts, ending every open connection, when other settings in the config changed, when a server run by the Xray or Shoes helper changed, on Android, with the Xray core in front, or when loading fails. With TUN on a computer, or with more than 64 proxy providers, Kova cannot compare the providers' server lists, so every update of a profile that uses proxy providers reconnects. **Update now** and **Update all** work the same way. After a failed update, automatic updating waits 15 minutes, then twice as long after each further failure, up to 6 hours or the update interval if that is shorter. Pressing **Connect** or editing the profile starts the wait over.
 - **Update through the proxy** (subscriptions; default on): fetches the subscription through Kova when Kova is connected. It helps when the provider's site is blocked. Used only while connected. If one way fails, Kova tries the other.
 - **User-Agent** (subscriptions; default empty, meaning `clash.meta`): providers pick the output format from it. The default asks for a Clash/Mihomo config. An Xray app's name such as `v2rayNG/1.10.0` often returns Xray JSON. The list suggests `v2rayNG/1.10.0`, `Happ/3.0.0`, `sing-box/1.12.0` and `clash.meta`.
-- **Extra headers** (subscriptions): one `Name: value` per line, sent with every update. Only if the provider asks. Values can be access keys; they are stored sealed.
+- **Extra headers** can contain access keys. Add them only at the provider’s request, one `Name: value` per line. Kova stores them encrypted.
 - **From the provider**: an announcement the provider sent.
 - A **n entries skipped or changed** note lists server entries Kova could not read or had to change.
 - Buttons: **Use this profile**, **Update now**, **Copy URL**, **Share**, **Edit config**, **Provider** (opens the provider's page when it gave one), **Delete** (asks to confirm).
@@ -445,7 +448,9 @@ All three are beta and off by default. See Settings, Network, and Rules, Smart r
 
 ## Backup and restore
 
-Settings, App, **Backup**. **Save...** writes one `.json` file with every profile and the settings. The file holds your subscriptions: anyone who has it can use them. An optional password (asked twice) encrypts it. **Restore...** opens a file, asks for the password if needed, shows the profiles inside and the Kova version that made it, and offers **Also restore the settings: theme, rules, DNS and the rest**. Profiles that are already present are skipped. A backup from a newer Kova is refused.
+Settings, App, **Backup**. **Save...** writes one `.json` file with every profile and the settings. The file holds your subscriptions: anyone who has it can use them. An optional password (asked twice) encrypts it. **Restore...** opens a file, asks for the password if needed, shows the profiles inside and the Kova version that made it, and offers **Also restore the settings: theme, rules, DNS and the rest**. Profiles that are already present are skipped.
+
+Kova uses backup format 4 if any subscription has a backup URL or **Switch servers when downloads stall** is on. Restoring these files requires Kova 0.8.0 or later, with or without a password. Otherwise Kova uses the oldest compatible format (1–3). Older versions reject formats they cannot read.
 
 If local profiles in the backup add certificate authorities, Kova shows the count and asks for consent again. Choose **Restore without authorities** to leave them out or **Trust and restore** to use them.
 

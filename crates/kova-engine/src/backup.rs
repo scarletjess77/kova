@@ -16,12 +16,12 @@ use crate::store::{Profile, Settings, Source};
 use kova_core::subscription;
 
 const FORMAT: u32 = 1;
-/// The format of a backup that holds a rule switched off. A Kova from before that switch
-/// would read the rule as on, so it must refuse the file ("from a newer Kova") instead;
-/// every other backup stays in [`FORMAT`] and stays readable by it.
+/// Older versions would silently turn disabled rules back on.
 const FORMAT_SWITCHED_OFF: u32 = 2;
 /// Older versions would lose rule details or restore custom roots without asking.
 const FORMAT_RULE_DETAILS_AND_TRUST: u32 = 3;
+/// Older versions would silently discard backup URLs and disable switching on stalls.
+const FORMAT_BACKUP_URLS_AND_STALL: u32 = 4;
 const ITERATIONS: u32 = 600_000;
 
 /// What a backup holds.
@@ -134,8 +134,13 @@ fn not_a_backup() -> Error {
     Error::Other("This is not a Kova backup".into())
 }
 
-/// The backup as file text; encrypted when `password` is given and not empty.
-pub fn write(b: &Backup, password: Option<&str>) -> Result<String, Error> {
+/// Use the oldest format that preserves all settings in this backup.
+fn required_format(b: &Backup) -> u32 {
+    if b.settings.core.switch_on_stall || b.profiles.iter().any(|p| {
+        matches!(&p.profile.source, Source::Remote { backup_urls, .. } if !backup_urls.is_empty())
+    }) {
+        return FORMAT_BACKUP_URLS_AND_STALL;
+    }
     let rules = &b.settings.core.custom_rules;
     let has_details = rules.iter().any(|r| r.server.is_some() || r.note.is_some() || r.group.is_some());
     let has_authorities = b.profiles.iter().any(|p| {
@@ -146,13 +151,18 @@ pub fn write(b: &Backup, password: Option<&str>) -> Result<String, Error> {
         let Ok(parsed) = subscription::parse(&p.body) else { return true };
         subscription::without_certificate_authorities(&p.body, &parsed).map_or(true, |result| result.is_some())
     });
-    let format = if has_details || has_authorities {
+    if has_details || has_authorities {
         FORMAT_RULE_DETAILS_AND_TRUST
     } else if rules.iter().any(|r| r.disabled) {
         FORMAT_SWITCHED_OFF
     } else {
         FORMAT
-    };
+    }
+}
+
+/// The backup as file text; encrypted when `password` is given and not empty.
+pub fn write(b: &Backup, password: Option<&str>) -> Result<String, Error> {
+    let format = required_format(b);
     let file = match password.filter(|p| !p.is_empty()) {
         None => File { kova_backup: format, backup: Some(b.clone()), encrypted: None },
         Some(password) => {
@@ -172,7 +182,7 @@ pub fn write(b: &Backup, password: Option<&str>) -> Result<String, Error> {
 
 fn parse(text: &str) -> Result<File, Error> {
     let file: File = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|_| not_a_backup())?;
-    if file.kova_backup == 0 || file.kova_backup > FORMAT_RULE_DETAILS_AND_TRUST {
+    if file.kova_backup == 0 || file.kova_backup > FORMAT_BACKUP_URLS_AND_STALL {
         return Err(Error::Other("This backup is from a newer Kova. Update Kova first".into()));
     }
     Ok(file)
@@ -217,7 +227,7 @@ mod tests {
         let profile = Profile {
             id: "abc123".into(),
             name: "Night Owl".into(),
-            source: Source::Remote { url: "https://sub.example.com/s/test".into(), backup_urls: vec!["https://mirror.example.com/secret".into()], user_agent: None, update_hours: 12, via_proxy: true, headers: vec![crate::store::Header { name: "X-Token".into(), value: "secret".into() }] },
+            source: Source::Remote { url: "https://sub.example.com/s/test".into(), backup_urls: vec![], user_agent: None, update_hours: 12, via_proxy: true, headers: vec![crate::store::Header { name: "X-Token".into(), value: "secret".into() }] },
             format: Format::Links,
             core: Default::default(),
             node_count: 1,
@@ -228,6 +238,55 @@ mod tests {
             announce: None,
         };
         Backup { kova: "0.0.0".into(), created: 1, settings: Settings::default(), profiles: vec![BackupProfile { profile, body: SHARE_LINK.into() }] }
+    }
+
+    fn with_backup_url() -> Backup {
+        let mut b = sample();
+        let mut second = b.profiles[0].clone();
+        second.profile.id = "second".into();
+        let Source::Remote { backup_urls, .. } = &mut second.profile.source else { unreachable!() };
+        backup_urls.push("https://mirror.example.com/secret".into());
+        b.profiles.push(second);
+        b
+    }
+
+    #[test]
+    fn backup_urls_or_stall_switch_require_format_four() {
+        let mut stall = sample();
+        stall.settings.core.switch_on_stall = true;
+        for b in [with_backup_url(), stall] {
+            for password in [None, Some("pw")] {
+                let text = write(&b, password).unwrap();
+                assert_eq!(parse(&text).unwrap().kova_backup, 4);
+                assert_eq!(needs_password(&text).unwrap(), password.is_some());
+                assert_eq!(text.contains("mirror.example.com"), password.is_none() && b.profiles.len() == 2);
+                let restored = read(&text, password).unwrap();
+                assert_eq!(restored.settings.core.switch_on_stall, b.settings.core.switch_on_stall);
+                assert_eq!(restored.profiles.len(), b.profiles.len());
+                for (actual, expected) in restored.profiles.iter().zip(&b.profiles) {
+                    assert_eq!(actual.profile.source, expected.profile.source);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn old_backups_without_the_new_fields_keep_their_format() {
+        use kova_core::options::{Rule, RuleKind};
+        let mut b = sample();
+        for format in 1..=3 {
+            if format == 2 {
+                b.settings.core.custom_rules.push(Rule { disabled: true, ..Rule::new(RuleKind::Domain, "a.example", "DIRECT") });
+            } else if format == 3 {
+                b.settings.core.custom_rules[0].note = Some("Work".into());
+            }
+            let mut file = serde_json::json!({ "kova_backup": format, "backup": b });
+            file["backup"]["settings"]["core"].as_object_mut().unwrap().remove("switch_on_stall");
+            let restored = read(&file.to_string(), None).unwrap();
+            assert!(!restored.settings.core.switch_on_stall);
+            assert_eq!(restored.profiles[0].profile.source, b.profiles[0].profile.source);
+            assert_eq!(parse(&write(&restored, None).unwrap()).unwrap().kova_backup, format);
+        }
     }
 
     #[test]
@@ -243,14 +302,12 @@ mod tests {
     fn encrypted_backup_needs_the_right_password() {
         let text = write(&sample(), Some("correct horse")).unwrap();
         assert!(needs_password(&text).unwrap());
-        assert!(!text.contains("sub.example.com") && !text.contains("mirror.example.com"));
+        assert!(!text.contains("sub.example.com"));
         assert!(read(&text, None).unwrap_err().to_string().contains("needs its password"));
         assert!(read(&text, Some("wrong")).unwrap_err().to_string().contains("password is wrong"));
         assert_eq!(read(&text, Some("correct horse")).unwrap().profiles[0].profile.source, sample().profiles[0].profile.source);
     }
 
-    /// An older Kova reads a rule switched off as on, so a backup that holds one is of a
-    /// format it refuses; any other backup stays in the format it reads.
     #[test]
     fn a_backup_with_a_rule_switched_off_is_of_a_newer_format() {
         use kova_core::options::{Rule, RuleKind};
@@ -277,7 +334,7 @@ mod tests {
         assert_eq!(format(&write(&b, None).unwrap()), u64::from(FORMAT));
         b.profiles[0].body = r#"{"outbounds":[{"streamSettings":{"tlsSettings":{"certificates":["#.into();
         assert_eq!(format(&write(&b, None).unwrap()), u64::from(FORMAT_RULE_DETAILS_AND_TRUST));
-        assert!(read(r#"{"kova_backup": 4}"#, None).unwrap_err().to_string().contains("newer Kova"));
+        assert!(read(r#"{"kova_backup": 5}"#, None).unwrap_err().to_string().contains("newer Kova"));
     }
 
     #[test]

@@ -141,6 +141,33 @@ fn auto_keeps_reserved_sidecar_tags_distinct_from_masque_remarks() {
 }
 
 #[test]
+fn mixed_bridges_cannot_shadow_sidecar_outbounds() {
+    let mut body = format!("{}#Edge", basic());
+    for name in ["block", "anti-dpi", "node:block", "node:anti-dpi"] {
+        body.push_str(&format!("\nvless://u@h:443?type=xhttp#{name}"));
+    }
+    let nodes = subscription::parse(&body).unwrap().nodes;
+    let plan = compat::plan(&nodes, CorePreference::Auto);
+    assert_eq!(plan.bridged, ["Edge", "block", "anti-dpi", "node:block", "node:anti-dpi"]);
+    let bridges: Vec<_> = nodes.iter().zip(11001u16..).collect();
+    for anti_dpi in [false, true] {
+        let opts = RuntimeOptions { anti_dpi, anti_dpi_port: anti_dpi.then_some(17100), ..Default::default() };
+        let doc: serde_json::Value = serde_json::from_str(&gen_xray::sidecar(&bridges, &opts)).unwrap();
+        let outbounds = doc["outbounds"].as_array().unwrap();
+        let tags: std::collections::HashSet<_> = outbounds.iter().map(|o| o["tag"].as_str().unwrap()).collect();
+        assert_eq!(tags.len(), outbounds.len());
+        assert!(tags.contains("block"));
+        assert_eq!(tags.contains("anti-dpi"), anti_dpi);
+        for (i, name) in plan.bridged.iter().enumerate() {
+            let rule = &doc["routing"]["rules"][i];
+            assert_eq!(rule["inboundTag"][0], doc["inbounds"][i]["tag"]);
+            assert_eq!(rule["outboundTag"], outbounds[i]["tag"]);
+            assert_eq!(outbounds[i]["tag"], gen_xray::node_tag(name));
+        }
+    }
+}
+
+#[test]
 fn clash_masque_remains_native() {
     let proxy = json!({ "type": "masque", "name": "Native", "server": "edge.example", "port": 443, "private-key": SEC1, "public-key": SPKI });
     let node = clash::from_clash(&proxy).unwrap();

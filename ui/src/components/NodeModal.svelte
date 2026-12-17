@@ -28,7 +28,7 @@
   let udpBlocked = $derived(udpBusy && !udpTest);
   let udpResult = $derived(udpTest?.kind === 'result' ? udpTest.result : null);
   let checking = $state(false);
-  let restriction = $state<string | null>(null);
+  let restriction = $derived(!app.mobile && app.status.draining != null ? t('Disconnecting') : app.nodeTestRestriction);
   let diagnosis = $state.raw<NodeDiagnosis | null>(null);
   let testBusy = $derived(udpBusy || app.diagnosingNode || !!app.nodeSpeedRun);
   // Rows whose secret is showing.
@@ -55,9 +55,8 @@
   });
 
   async function checkConnection() {
-    if (!details || testBusy) return;
+    if (!details?.can_diagnose || restriction || testBusy) return;
     const generation = app.profileConfigGeneration;
-    restriction = app.nodeTestRestriction;
     app.diagnosingNode = true;
     checking = true;
     diagnosis = null;
@@ -80,12 +79,12 @@
       case 'stalled': return t('Download stalled');
       case 'timeout': return t('Connection check timed out');
       case 'failed': return t('Connection check failed');
-      default: return restriction ?? t('Connection check unavailable');
+      default: return t('Connection check unavailable');
     }
   }
 
   function testUdp() {
-    if (!testBusy && detailsKey !== null) void app.testNodeUdp(target.profileId, target.name, detailsKey);
+    if (details?.can_test_udp && !testBusy && detailsKey !== null) void app.testNodeUdp(target.profileId, target.name, detailsKey);
   }
 
   // The engine sends English labels; they can't be extracted from data, so each is
@@ -119,17 +118,21 @@
 </script>
 
 <Modal title={target.name} {onclose}>
-  {#if details}
+  {#if details && !details.can_diagnose}
+    <p id="node-check-status" class="udp-status muted">{t('Connection check unavailable')}</p>
+  {:else if details}
     <div class="udp" class:phone={app.mobile && !app.tv} class:tv={app.tv}>
       <div class="udp-action">
         <p id="node-check-endpoint" class="udp-endpoint muted">{t('Up to 32 KB from {endpoint}', { endpoint: 'speed.cloudflare.com' })}</p>
-        <button class="btn" class:busy={checking} aria-disabled={testBusy} aria-describedby={udpBusy ? 'node-check-endpoint node-udp-status' : 'node-check-endpoint node-check-status'} onclick={checkConnection}><Icon name="link" />{t('Check connection')}</button>
+        <button class="btn" class:busy={checking} aria-disabled={testBusy || !!restriction} aria-describedby={udpBusy ? 'node-check-endpoint node-udp-status' : 'node-check-endpoint node-check-status'} onclick={checkConnection}><Icon name="link" />{t('Check connection')}</button>
       </div>
       <div role="status" id="node-check-status">
         {#if app.nodeSpeedRun}
           <p class="udp-status muted">{t('A speed test is already running')}</p>
         {:else if app.diagnosingNode}
           <p class="udp-status muted">{checking ? t('Checking…') : t('A connection check is already running')}</p>
+        {:else if restriction}
+          <p class="udp-status muted">{restriction}</p>
         {:else if diagnosis}
           <p class="udp-status">
             <span class:ok={diagnosis.status === 'ok'} class:warn={diagnosis.status !== 'ok'}>{evidence(diagnosis)}</span>
@@ -139,7 +142,9 @@
       </div>
     </div>
   {/if}
-  {#if details || udpBusy}
+  {#if details && !details.can_test_udp}
+    <p id="node-udp-status" class="udp-status muted">{udpBusy ? t('A UDP test is already running') : t('UDP test unsupported')}</p>
+  {:else if details || udpBusy}
     <div class="udp" class:phone={app.mobile && !app.tv} class:tv={app.tv}>
       <div class="udp-action">
         <p id="node-udp-endpoint" class="udp-endpoint muted">{t('Test endpoint')} <bdi dir="ltr" class="mono">{udpResult?.endpoint ?? UDP_TEST_ENDPOINT}</bdi></p>

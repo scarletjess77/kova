@@ -62,6 +62,15 @@ async fn bundle(dir: &Path, arch: &str) {
         let tag = cores::install_pinned_for(dir, core, arch).await.unwrap_or_else(|e| panic!("{}: {e}", core.label()));
         println!("{} {tag} ({arch}), checksum ok", core.label());
     }
+    // The pinned checksum covers the archive. Give the Windows service build
+    // the digest of the extracted executable that NSIS will actually install.
+    #[cfg(windows)]
+    {
+        let exe = cores::binary_path(dir, CoreKind::Mihomo);
+        let hash = kova_engine::service::file_sha256(&exe).expect("hash staged Mihomo");
+        // Keep this build input outside the directory shipped as Tauri resources.
+        kova_engine::store::write_atomic(&dir.with_extension("mihomo.exe.sha256"), hash.as_bytes()).expect("write staged Mihomo digest");
+    }
     // Only what Kova uses: the cores and the routing data.
     for entry in std::fs::read_dir(dir).expect("read the folder").flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();

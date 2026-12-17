@@ -48,6 +48,14 @@ function readFlagsChoice(): boolean | null {
   }
 }
 
+// Inputs to profile_nodes that can change without a profile event.
+function nodeSource(settings: Settings | null) {
+  return JSON.stringify([
+    settings?.active_profile, settings?.active_profile === COMBINED ? settings.combined_skip : null,
+    settings?.core.hidden_countries, settings?.core.hidden_protocols,
+  ]);
+}
+
 class AppState {
   ready = $state(false);
   view = $state<View>('dashboard');
@@ -71,6 +79,7 @@ class AppState {
         || (this.savingProgramRoutes.has(choice) && sameRules(rules, [choice.rule])))) continue;
       this.programRouteChoices.delete(key);
     }
+    if (this.pendingNodes && nodeSource(next) !== nodeSource(this.settingsValue)) this.pendingNodes = null;
     this.settingsValue = next;
   }
 
@@ -112,6 +121,9 @@ class AppState {
   delays = $state<Record<string, number | null>>({});
   testing = $state<Set<string>>(new Set());
   private delayRun = 0;
+  private proxyRevision = 0;
+  private pendingNodes: ReturnType<typeof api.profileNodes> | null = null;
+  private pendingProfiles: ReturnType<typeof api.getState> | null = null;
   /** Details and UDP invalidate on every profile event. Speed tests track only their source. */
   profileConfigGeneration = $state(0);
   nodeSpeedGeneration = $state(0);
@@ -461,9 +473,10 @@ class AppState {
         const id = e.changed_id;
         if (id == null || id === active || (active === COMBINED && !this.settings?.combined_skip?.includes(id))) {
           this.nodeSpeedGeneration++;
+          this.pendingNodes = null;
         }
         this.invalidateProfileConfig();
-        void api.getState().then((s) => { this.profiles = s.profiles; this.settings = s.settings; });
+        this.pendingProfiles = api.getState();
         void this.refreshProxies();
         break;
       }
@@ -531,6 +544,8 @@ class AppState {
     patch(next);
     // Changing the combined list can replace a same-named server without a profiles event.
     const combinedChanged = JSON.stringify(next.combined_skip) !== JSON.stringify(this.settings.combined_skip);
+    const source = nodeSource(next);
+    const sourceChanged = source !== nodeSource(this.settings);
     if (combinedChanged) this.invalidateProfileConfig();
     this.settings = next;
     this.applyTheme();
@@ -539,6 +554,8 @@ class AppState {
       const toSend: Settings = JSON.parse(JSON.stringify(this.settings ?? next));
       const saved = await this.run(() => api.saveSettings(toSend), ok);
       if (combinedChanged) this.invalidateProfileConfig();
+      // A poll during the optimistic update may still have read the old settings.
+      if (sourceChanged && source === nodeSource(this.settings)) this.pendingNodes = null;
       if (mine === this.saveSeq) {
         // On failure the engine may still have stored the change (it saves before
         // restarting the core), so show what it actually holds rather than guessing.
@@ -773,14 +790,35 @@ class AppState {
   }
 
   async refreshProxies() {
+    const revision = ++this.proxyRevision;
+    // Polls and status changes must also wait for the new active profile.
+    if (this.pendingProfiles) {
+      const snapshot = await this.pendingProfiles.catch(() => null);
+      if (revision !== this.proxyRevision) return;
+      this.pendingProfiles = null;
+      if (!snapshot) return;
+      if (snapshot.settings.active_profile !== this.settings?.active_profile) this.nodes = {};
+      this.profiles = snapshot.profiles;
+      this.settings = snapshot.settings;
+    }
     const id = this.settings?.active_profile;
-    if (id) {
-      api.profileNodes(id).then((list) => { this.nodes = Object.fromEntries(list.map((n) => [n.name, n])); }).catch(() => {});
-    } else {
+    // Slow metadata reads can span several live proxy polls. Only a source
+    // change supersedes the request, and only its owner can release the slot.
+    if (!id) {
       this.nodes = {};
+    } else if (!this.pendingNodes) {
+      const request = api.profileNodes(id);
+      this.pendingNodes = request;
+      void request.then((list) => {
+        if (this.pendingNodes !== request || id !== this.settings?.active_profile) return;
+        this.nodes = Object.fromEntries(list.map((n) => [n.name, n]));
+      }).catch(() => {}).finally(() => {
+        if (this.pendingNodes === request) this.pendingNodes = null;
+      });
     }
     try {
       const snap = await api.getProxies();
+      if (revision !== this.proxyRevision || id !== this.settings?.active_profile) return;
       this.proxies = snap;
       const d: Record<string, number | null> = { ...this.delays };
       for (const [name, p] of Object.entries(snap.proxies)) if (p.delay != null) d[name] = p.delay;

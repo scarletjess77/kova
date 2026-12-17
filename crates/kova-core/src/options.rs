@@ -434,7 +434,18 @@ impl GeoSource {
         match self {
             GeoSource::Default => "default".into(),
             GeoSource::Runetfreedom => "runetfreedom".into(),
-            GeoSource::Custom { geoip, geosite } => format!("custom:{geoip}|{geosite}"),
+            GeoSource::Custom { geoip, geosite } => {
+                use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+                use sha2::{Digest, Sha256};
+
+                // The service's markers are readable by other accounts. Keep signed
+                // URLs out of them, and distinguish pairs containing a literal '|'.
+                let mut hash = Sha256::new();
+                hash.update((geoip.len() as u64).to_le_bytes());
+                hash.update(geoip.as_bytes());
+                hash.update(geosite.as_bytes());
+                format!("custom:sha256:{}", URL_SAFE_NO_PAD.encode(hash.finalize()))
+            }
         }
     }
 }
@@ -899,6 +910,23 @@ impl RuntimeOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_geodata_ids_hash_the_ordered_pair_including_signatures() {
+        let id = |ip: &str, site: &str| GeoSource::Custom { geoip: ip.into(), geosite: site.into() }.id();
+        let ip = "https://example.test/ip?signature=first-secret";
+        let site = "https://example.test/site?token=second-secret";
+        let key = id(ip, site);
+        assert!(key.starts_with("custom:sha256:"));
+        assert!(!key.contains("example.test") && !key.contains("secret"));
+        assert_eq!(key, id(ip, site));
+        assert_ne!(key, id(site, ip));
+        assert_ne!(key, id(&format!("{ip}2"), site));
+        assert_ne!(key, id(ip, &format!("{site}2")));
+        assert_ne!(id("a|b", "c"), id("a", "b|c"));
+        assert_eq!(GeoSource::Default.id(), "default");
+        assert_eq!(GeoSource::Runetfreedom.id(), "runetfreedom");
+    }
 
     /// A rule Mihomo would refuse is caught before it stops every connection.
     #[test]

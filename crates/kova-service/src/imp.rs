@@ -29,6 +29,7 @@ use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, Wa
 
 pub use kova_engine::service::SERVICE_NAME;
 const DISPLAY_NAME: &str = "Kova TUN service";
+const MIHOMO_SHA256: &str = env!("KOVA_BUNDLED_MIHOMO_SHA256");
 /// A start request carries the config and the providers' server lists.
 const MAX_REQUEST: u64 = 64 * 1024 * 1024;
 const MAX_LOG_LINES: usize = 2000;
@@ -95,7 +96,8 @@ struct Service {
     /// Run by Windows as the installed service, with system rights (see `service_main`);
     /// not a console run for development or tests.
     installed: bool,
-    /// Start and Reload requests are handled one at a time.
+    core_trust: crate::bundled::CoreTrust,
+    /// Start, Reload and InstallCore requests are handled one at a time.
     starting: Mutex<()>,
     /// Held while a Start stores the core it made, by whoever ends the running core (a
     /// Stop, the owner watcher, Status), and by a Reload from its check that Mihomo runs
@@ -303,22 +305,44 @@ impl Service {
         }
     }
 
+    /// Called under the start lock. Only the service's own pinned download
+    /// can repair a missing or mismatched core at runtime.
+    async fn ensure_core(&self, force: bool) -> Result<Option<String>, String> {
+        let dir = self.cores_dir();
+        let bin = cores::binary_path(&dir, CoreKind::Mihomo);
+        self.core_trust.ensure(&bin, force, async {
+            self.log("Downloading Mihomo for the Kova service…");
+            cores::install_pinned_with(&dir, CoreKind::Mihomo, kova_engine::fetch::BigLimits::QUICK).await.map_err(|e| e.to_string())
+        }).await
+    }
+
     async fn handle(&self, req: Request) -> Response {
         match req {
             Request::Hello => Response {
                 version: Some(env!("CARGO_PKG_VERSION").into()),
                 protocol: Some(PROTOCOL_VERSION),
-                core_version: cores::installed_version(&self.cores_dir(), CoreKind::Mihomo),
+                core_version: {
+                    let dir = self.cores_dir();
+                    let bin = cores::binary_path(&dir, CoreKind::Mihomo);
+                    if self.core_trust.verify(&bin).await.is_ok() {
+                        cores::installed_version(&dir, CoreKind::Mihomo)
+                    } else {
+                        None
+                    }
+                },
                 // Hashed on first use, off the async threads (it reads the whole exe).
                 exe_sha256: tokio::task::spawn_blocking(kova_engine::service::own_exe_sha256).await.ok().flatten(),
                 ..Response::ok()
             },
             // The version Kova's builds ship and were tested with, never whatever is
             // newest: this Mihomo runs with system rights.
-            Request::InstallCore => match cores::install_pinned_with(&self.cores_dir(), CoreKind::Mihomo, kova_engine::fetch::BigLimits::QUICK).await {
-                Ok(tag) => Response { core_version: Some(tag), ..Response::ok() },
-                Err(e) => Response::err(e),
-            },
+            Request::InstallCore => {
+                let _one_at_a_time = self.starting.lock().await;
+                match self.ensure_core(true).await {
+                    Ok(core_version) => Response { core_version, ..Response::ok() },
+                    Err(e) => Response::err(e),
+                }
+            }
             Request::Start { config, geodata: source, owner_pid, files } => match self.start_one(&config, &source, owner_pid, &files).await {
                 Ok(()) => Response { running: true, ..Response::ok() },
                 Err(e) => Response::err(e),
@@ -447,9 +471,7 @@ impl Service {
         let owner = Owner::open(owner_pid).ok_or("the requesting app is not running")?;
         let cores_dir = self.cores_dir();
         let bin = cores::binary_path(&cores_dir, CoreKind::Mihomo);
-        if !bin.exists() {
-            self.log("Downloading Mihomo for the Kova service…");
-            let tag = cores::install_pinned_with(&cores_dir, CoreKind::Mihomo, kova_engine::fetch::BigLimits::QUICK).await.map_err(|e| e.to_string())?;
+        if let Some(tag) = self.ensure_core(false).await? {
             self.log(&format!("Mihomo {tag} installed"));
         }
         // Routing data: our own verified copy of the app's chosen source. Downloaded here
@@ -492,6 +514,8 @@ impl Service {
         let logs = self.logs.clone();
         let sink: kova_engine::process::LineSink = Arc::new(move |_core: &str, line: &str| push_log(&logs, line));
         let (h, c) = (run.to_string_lossy().to_string(), cfg.to_string_lossy().to_string());
+        // A routing data download may have taken a while since the repair check.
+        self.core_trust.verify(&bin).await?;
         if self.stopped_since(seen) {
             return Err("stopped before it started".into());
         }
@@ -770,6 +794,7 @@ async fn serve_as(pipe: String, home: PathBuf, idle: Option<Idle>, shutdown: imp
     let svc = Arc::new(Service {
         home,
         installed,
+        core_trust: crate::bundled::CoreTrust::new(MIHOMO_SHA256, installed),
         starting: Mutex::new(()),
         commit: Mutex::new(()),
         stops: Default::default(),
@@ -1010,7 +1035,7 @@ pub fn core_outdated() -> bool {
     {
         return false;
     }
-    crate::bundled::replacement(&source, &installed).is_ok_and(|file| file.is_some())
+    crate::bundled::replacement(&source, &installed, MIHOMO_SHA256).is_ok_and(|file| file.is_some())
 }
 
 /// Let signed-in users start the service, then have Windows start it only when asked.
@@ -1068,6 +1093,11 @@ pub fn install() -> Result<(), Failure> {
         stop_and_wait(svc);
     }
 
+    // Older versions wrote signed URLs into both active and cached markers.
+    // Also scrub installations outside Program Files that have no app bundle.
+    let dir = home.join("cores");
+    geodata::migrate_custom_markers(&dir);
+
     // Revoke legacy enrollments even if an older service executable is restored.
     match std::fs::remove_file(home.join(CLIENTS)) {
         Ok(()) => {}
@@ -1097,12 +1127,11 @@ pub fn install() -> Result<(), Failure> {
     // The installation and service trees have been verified and the old
     // service stopped. Check inherited protection before publishing a new core.
     if let Some(bundle) = bundled_cores(&me, &program_files()) {
-        let dir = home.join("cores");
         std::fs::create_dir_all(&dir).map_err(|e| Failure(EXIT_COPY, format!("could not create {}: {e}", dir.display())))?;
         protected_path::directory(&dir).map_err(unsafe_path)?;
         let source = cores::binary_path(&bundle, CoreKind::Mihomo);
         let installed = cores::binary_path(&dir, CoreKind::Mihomo);
-        crate::bundled::refresh(&source, &installed, |stage| protected_path::file(stage).map(drop))
+        crate::bundled::refresh(&source, &installed, MIHOMO_SHA256, |stage| protected_path::file(stage).map(drop))
             .map_err(|e| Failure(EXIT_COPY, format!("could not update the service's Mihomo: {e}")))?;
         crate::bundled::seed_data(&bundle, &dir);
     }
@@ -1309,6 +1338,16 @@ mod tests {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     #[test]
+    fn build_embeds_the_staged_windows_core_digest_or_disables_bundle_import() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/resources/cores/mihomo.exe");
+        if path.try_exists().unwrap() {
+            crate::bundled::verify_digest(&path, MIHOMO_SHA256).unwrap();
+        } else {
+            assert_eq!(MIHOMO_SHA256, "");
+        }
+    }
+
+    #[test]
     fn bundle_matches_program_files_by_directory_across_case_and_verbatim_paths() {
         let root = tempfile::tempdir().unwrap();
         let program_files = root.path().join("Program Files");
@@ -1338,6 +1377,7 @@ mod tests {
         Service {
             home: home.to_path_buf(),
             installed: false,
+            core_trust: crate::bundled::CoreTrust::new(MIHOMO_SHA256, false),
             starting: Mutex::new(()),
             commit: Mutex::new(()),
             stops: Default::default(),

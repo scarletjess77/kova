@@ -204,13 +204,20 @@ export interface NodeView {
   port: number;
   mihomo: boolean;
   xray: boolean;
+  speed_test: boolean;
   link: string | null;
 }
 
 /** One line of a server's details; `secret` values are shown only on request. */
 export interface NodeDetailField { label: string; value: string; secret: boolean }
 /** A server's details. `raw` is the masked JSON of kinds Kova doesn't model. */
-export interface NodeDetails { name: string; fields: NodeDetailField[]; raw: string | null }
+export interface NodeDetails {
+  name: string;
+  fields: NodeDetailField[];
+  raw: string | null;
+  can_diagnose: boolean;
+  can_test_udp: boolean;
+}
 
 export interface NodeDiagnosis {
   status: 'ok' | 'dns' | 'refused' | 'handshake' | 'stalled' | 'timeout' | 'failed' | 'unavailable';

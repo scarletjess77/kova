@@ -61,8 +61,75 @@ pub struct Updated {
     pub changed: bool,
 }
 
+/// Older markers included both download URLs. Normalize them before comparison,
+/// logging or returning them to the app, even when the file is read-only.
+fn read_marker(dir: &Path) -> std::io::Result<(Marker, bool)> {
+    let bytes = std::fs::read(dir.join(MARKER))?;
+    let mut m: Marker = serde_json::from_slice(&bytes)?;
+    if let Some(pair) = m.source.strip_prefix("custom:")
+        && let Some((geoip, geosite)) = pair.split_once('|')
+    {
+        m.source = if geosite.contains('|') {
+            // The old separator was ambiguous. Require a fresh pair before reuse.
+            "custom:unknown".into()
+        } else {
+            GeoSource::Custom { geoip: geoip.into(), geosite: geosite.into() }.id()
+        };
+        return Ok((m, true));
+    }
+    Ok((m, false))
+}
+
 pub fn marker(cores_dir: &Path) -> Option<Marker> {
-    std::fs::read(cores_dir.join(MARKER)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    read_marker(cores_dir).ok().map(|(m, _)| m)
+}
+
+/// Drop the claim on a pair before changing either file. Removing the name
+/// leaves an independently linked marker in the source cache intact.
+pub fn invalidate_marker(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(dir.join(MARKER)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Best effort at app startup and during service repair. A locked marker
+/// is still normalized by read_marker and can be rewritten next time.
+/// Active and cached markers may be hard links, so replace each name.
+pub fn migrate_custom_markers(cores_dir: &Path) {
+    use std::io::ErrorKind;
+
+    fn migrate(dir: &Path) -> std::io::Result<()> {
+        match read_marker(dir) {
+            Ok((m, true)) => write_atomic(&dir.join(MARKER), &serde_json::to_vec_pretty(&m)?),
+            Ok((_, false)) => Ok(()),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData | ErrorKind::UnexpectedEof) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    // On Android the active marker points into the cache. Rewrite its target
+    // in the cache walk below, leaving the link itself in place.
+    if !cores_dir.join(MARKER).is_symlink()
+        && let Err(e) = migrate(cores_dir)
+    {
+        tracing::warn!("could not migrate the active routing data marker: {e}");
+    }
+    let caches = match std::fs::read_dir(cores_dir.join("geodata-cache")) {
+        Ok(caches) => caches,
+        Err(e) if e.kind() == ErrorKind::NotFound => return,
+        Err(e) => {
+            tracing::warn!("could not list routing data caches: {e}");
+            return;
+        }
+    };
+    for cache in caches.flatten() {
+        if cache.file_type().is_ok_and(|t| t.is_dir())
+            && let Err(e) = migrate(&cache.path())
+        {
+            tracing::warn!("could not migrate a cached routing data marker: {e}");
+        }
+    }
 }
 
 /// A file's size and modification time. Copies that match in both count as one file (see
@@ -145,13 +212,19 @@ fn max_age_of(id: &str) -> i64 {
 }
 
 pub(crate) fn cache_dir(cores_dir: &Path, source: &GeoSource) -> std::path::PathBuf {
-    let id = hex::encode(&Sha256::digest(source.id().as_bytes())[..6]);
+    // Keep the existing directory names for offline upgrades. The old key
+    // stays in memory only. Reuse still requires the full marker to match.
+    let key = match source {
+        GeoSource::Custom { geoip, geosite } if !geoip.contains('|') && !geosite.contains('|') => format!("custom:{geoip}|{geosite}"),
+        _ => source.id(),
+    };
+    let id = hex::encode(&Sha256::digest(key.as_bytes())[..6]);
     cores_dir.join("geodata-cache").join(id)
 }
 
 fn is_fresh(dir: &Path, source: &GeoSource) -> Option<Marker> {
     let m = marker(dir)?;
-    let complete = FILES.iter().all(|f| dir.join(f).exists());
+    let complete = FILES.iter().all(|f| dir.join(f).is_file());
     (complete && m.source == source.id() && now() - m.updated_at < max_age(source)).then_some(m)
 }
 
@@ -216,6 +289,25 @@ fn same_file(a: &Path, b: &Path) -> bool {
         let _ = (a, b);
         false
     }
+}
+
+/// A rename in this cache immediately changes any active file symlinked to
+/// it. Compare the parent directories so even a missing target is detected.
+#[cfg(unix)]
+fn active_links_to_cache(cores_dir: &Path, cache: &Path) -> std::io::Result<bool> {
+    use std::io::ErrorKind;
+
+    for name in FILES {
+        let target = match std::fs::read_link(cores_dir.join(name)) {
+            Ok(target) => cores_dir.join(target),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput) => continue,
+            Err(e) => return Err(e),
+        };
+        if target.ends_with(name) && target.parent().is_some_and(|dir| same_file(dir, cache)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Copies of the active files that earlier versions left in the download cache are
@@ -291,10 +383,17 @@ pub fn usage_report(root: &Path) -> Vec<String> {
 
 /// Make the copy in `from` the active one.
 fn install(from: &Path, cores_dir: &Path) -> Result<Marker, Error> {
-    for f in FILES.iter().chain(std::iter::once(&MARKER)) {
+    let (m, legacy) = read_marker(from)?;
+    invalidate_marker(cores_dir)?;
+    for f in FILES {
         place(&from.join(f), &cores_dir.join(f))?;
     }
-    marker(cores_dir).ok_or_else(|| Error::Other("the routing data could not be installed".into()))
+    if legacy {
+        write_atomic(&cores_dir.join(MARKER), &serde_json::to_vec_pretty(&m).expect("json"))?;
+    } else {
+        place(&from.join(MARKER), &cores_dir.join(MARKER))?;
+    }
+    Ok(m)
 }
 
 /// Fetch `source` again (with published digests, only what changed), verify it and make
@@ -346,7 +445,7 @@ pub fn install_downloaded(cores_dir: &Path, source: &GeoSource) -> Result<Marker
 /// would hold up connecting, while regular refreshes happen elsewhere.
 pub async fn ensure(cores_dir: &Path, source: &GeoSource, proxy: Option<&str>) -> Result<(Marker, bool), Error> {
     if let Some(m) = marker(cores_dir)
-        && m.source == source.id() && FILES.iter().all(|f| cores_dir.join(f).exists()) {
+        && m.source == source.id() && FILES.iter().all(|f| cores_dir.join(f).is_file()) {
             return Ok((m, false));
         }
     switch_to(cores_dir, source, proxy).await
@@ -374,7 +473,7 @@ const DAMAGED: &str = "the routing data download broke off or arrived damaged. T
 /// subscriptions, so that one is worded here.
 fn request_failed(e: reqwest::Error) -> Error {
     if !e.is_decode() || e.is_timeout() {
-        return e.into();
+        return e.without_url().into();
     }
     tracing::warn!("routing data: {}", fetch::describe(&e.without_url()));
     Error::Other(DAMAGED.into())
@@ -458,14 +557,14 @@ fn cache_file(used: &Path, to: &Path, data: &[u8], from: Option<&Seen>, other: &
 }
 
 /// Check `data` against the digest still to be compared, if any, and that it is routing data.
-fn check_file(name: &str, url: &str, data: &[u8], digest: Option<&str>) -> Result<(), Error> {
+fn check_file(name: &str, data: &[u8], digest: Option<&str>) -> Result<(), Error> {
     if let Some(expected) = digest {
         let actual = fetch::sha256_hex(data);
         if actual != expected {
             return Err(Error::Other(format!("{name} failed its checksum check (expected {expected}, got {actual})")));
         }
     }
-    let cats = kova_core::geodata::categories(data).map_err(|e| Error::Other(format!("{name} from {url}: {e}")))?;
+    let cats = kova_core::geodata::categories(data).map_err(|e| Error::Other(format!("{name}: {e}")))?;
     tracing::info!("{name}: {} categories, {} bytes", cats.len(), data.len());
     Ok(())
 }
@@ -524,12 +623,19 @@ async fn download_from(cores_dir: &Path, source: &GeoSource, api: Option<&str>, 
                 (Vec::from(body.await.map_err(request_failed)?), None)
             }
         };
-        let data = tokio::task::spawn_blocking(move || check_file(name, &url, &data, digest.as_deref()).map(|()| data))
+        let data = tokio::task::spawn_blocking(move || check_file(name, &data, digest.as_deref()).map(|()| data))
             .await
             .expect("routing data check")?;
         checked.push((name, data, from, search.other));
     }
     std::fs::create_dir_all(&dir)?;
+    // An earlier migration or a copy fallback may have detached the active
+    // marker even though one or both data files still follow the cache.
+    #[cfg(unix)]
+    if active_links_to_cache(cores_dir, &dir)? {
+        invalidate_marker(cores_dir)?;
+    }
+    invalidate_marker(&dir)?;
     for (name, data, from, other) in checked {
         cache_file(&cores_dir.join(name), &dir.join(name), &data, from.as_ref(), &other)?;
     }
@@ -997,7 +1103,7 @@ mod tests {
         let listing = |name: &str, body: &[u8]| serde_json::json!({ "name": name, "digest": format!("sha256:{}", fetch::sha256_hex(body)) });
         site.set("/release", serde_json::json!({ "assets": [listing("geoip.dat", &data("other")), listing("geosite.dat", junk.as_bytes())] }).to_string());
         let e = site.update(cores).await.unwrap_err().to_string();
-        assert!(e.starts_with("geosite.dat from "), "{e}");
+        assert!(e.starts_with("geosite.dat: ") && !e.contains(&site.base), "{e}");
         assert_eq!(on_disk(cores), before);
         site.asked();
 
@@ -1046,6 +1152,166 @@ mod tests {
         site.cut.lock().unwrap().push("/geoip.dat".into());
         assert_eq!(update(dir.path(), &source, None).await.unwrap_err().to_string(), DAMAGED);
         assert_eq!(std::fs::read(dir.path().join("geoip.dat")).unwrap(), data("private"));
+    }
+
+    #[tokio::test]
+    async fn signed_addresses_stay_out_of_markers_and_download_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let cores = root.path();
+        let site = Site::start().await;
+        let ip = "/geoip.dat?signature=ip-secret";
+        let lists = "/geosite.dat?token=site-secret";
+        let source = GeoSource::Custom { geoip: format!("{}{ip}", site.base), geosite: format!("{}{lists}", site.base) };
+        site.set(ip, data("private"));
+        let error = update(cores, &source, None).await.unwrap_err();
+        assert!(!format!("{error:?}").contains("site-secret"));
+        site.set(lists, "invalid routing data");
+        let error = update(cores, &source, None).await.unwrap_err();
+        assert!(!error.to_string().contains("site-secret"));
+        site.set(lists, data("ads"));
+        let m = update(cores, &source, None).await.unwrap();
+        assert_eq!(m.source, source.id());
+        assert!(!m.verified);
+        for dir in [cores.to_owned(), cache_dir(cores, &source)] {
+            let text = std::fs::read_to_string(dir.join(MARKER)).unwrap();
+            assert!(text.contains(&source.id()));
+            assert!(!text.contains("secret") && !text.contains(&site.base));
+        }
+    }
+
+    #[tokio::test]
+    async fn app_startup_migrates_linked_legacy_markers_and_reuses_the_cache_offline() {
+        let root = tempfile::tempdir().unwrap();
+        let cores = root.path().join("cores");
+        let ip = "https://example.test/ip?signature=ip-secret";
+        let site = "https://example.test/site?token=site-secret";
+        let source = GeoSource::Custom { geoip: ip.into(), geosite: site.into() };
+        let legacy = Marker { source: format!("custom:{ip}|{site}"), verified: false, updated_at: now() };
+        let cache = cores.join("geodata-cache").join(&fetch::sha256_hex(legacy.source.as_bytes())[..12]);
+        assert_eq!(cache_dir(&cores, &source), cache);
+        std::fs::create_dir_all(&cache).unwrap();
+        fake_install(&cache, &source, 0);
+        std::fs::write(cache.join(MARKER), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        for name in FILES.into_iter().chain([MARKER]) {
+            std::fs::hard_link(cache.join(name), cores.join(name)).unwrap();
+        }
+        assert_eq!(marker(&cores).unwrap().source, source.id());
+        let _engine = crate::Engine::new(root.path()).unwrap();
+        for dir in [&cores, &cache] {
+            let text = std::fs::read_to_string(dir.join(MARKER)).unwrap();
+            assert!(!text.contains("secret") && !text.contains("example.test"));
+            let m: Marker = serde_json::from_str(&text).unwrap();
+            assert_eq!(m.source, source.id());
+            assert_eq!(m.updated_at, legacy.updated_at);
+            assert!(!m.verified);
+        }
+        std::fs::remove_file(cores.join("geoip.dat")).unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        std::fs::write(bundle.path().join("geoip.dat"), b"default").unwrap();
+        assert_eq!(crate::cores::adopt_bundled(bundle.path(), &cores), ["geoip.dat"]);
+        assert!(marker(&cores).is_none());
+        assert!(is_fresh(&cache, &source).is_some());
+        let (restored, downloaded) = ensure(&cores, &source, None).await.unwrap();
+        assert!(!downloaded);
+        assert_eq!(restored.source, source.id());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn migration_keeps_android_links_and_a_partial_refresh_invalidates_detached_markers() {
+        let root = tempfile::tempdir().unwrap();
+        let cores = root.path();
+        let site = Site::start().await;
+        let (geoip, geosite) = site.urls();
+        let legacy = Marker { source: format!("custom:{geoip}|{geosite}"), verified: false, updated_at: now() };
+        let source = GeoSource::Custom { geoip, geosite };
+        let cache = cache_dir(cores, &source);
+        std::fs::create_dir_all(&cache).unwrap();
+        fake_install(&cache, &source, 0);
+        std::fs::write(cache.join(MARKER), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        for name in FILES.into_iter().chain([MARKER]) {
+            place_as(&cache.join(name), &cores.join(name), false).unwrap();
+        }
+
+        migrate_custom_markers(cores);
+        assert!(cores.join(MARKER).is_symlink());
+        assert_eq!(std::fs::read_link(cores.join(MARKER)).unwrap(), std::path::absolute(cache.join(MARKER)).unwrap());
+        assert!(std::fs::read_to_string(cache.join(MARKER)).unwrap().contains(&source.id()));
+        let other = cache_dir(cores, &GeoSource::Default);
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(!active_links_to_cache(cores, &other).unwrap());
+
+        // Reproduce an older migration's detached marker and a copied second
+        // file. The first rename succeeds, but the second hits a directory.
+        for name in [MARKER, "geosite.dat"] {
+            write_atomic(&cores.join(name), &std::fs::read(cache.join(name)).unwrap()).unwrap();
+        }
+        assert!(!cores.join(MARKER).is_symlink());
+        std::fs::remove_file(cache.join("geosite.dat")).unwrap();
+        std::fs::create_dir(cache.join("geosite.dat")).unwrap();
+        site.publish("new", "replacement");
+        assert!(download(cores, &source, None).await.is_err());
+        assert_eq!(std::fs::read(cores.join("geoip.dat")).unwrap(), data("new"));
+        assert_eq!(std::fs::read(cores.join("geosite.dat")).unwrap(), data("private"));
+        assert!(marker(cores).is_none());
+        assert!(marker(&cache).is_none());
+    }
+
+    #[test]
+    fn a_locked_marker_allows_app_startup_and_core_adoption_but_blocks_a_mixed_pair() {
+        let root = tempfile::tempdir().unwrap();
+        let cores = root.path().join("cores");
+        std::fs::create_dir_all(&cores).unwrap();
+        let path = cores.join(MARKER);
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::write(&path, br#"{"source":"custom:ip|site","verified":false,"updated_at":42}"#).unwrap();
+            std::fs::File::options().read(true).share_mode(1).open(&path).unwrap()
+        };
+        // Unix permits unlinking open files. A directory fails removal even as root.
+        #[cfg(not(windows))]
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(cores.join("geosite.dat"), b"managed").unwrap();
+        let bundle = tempfile::tempdir().unwrap();
+        for name in FILES {
+            std::fs::write(bundle.path().join(name), b"default").unwrap();
+        }
+        std::fs::write(bundle.path().join("mihomo.exe"), b"core").unwrap();
+
+        let _engine = crate::Engine::new(root.path()).unwrap();
+        assert_eq!(crate::cores::adopt_bundled(bundle.path(), &cores), ["mihomo.exe"]);
+        assert!(path.exists());
+        assert!(!cores.join("geoip.dat").exists());
+        assert_eq!(std::fs::read(cores.join("geosite.dat")).unwrap(), b"managed");
+    }
+
+    #[test]
+    fn ambiguous_legacy_pairs_are_scrubbed_without_guessing_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let a = GeoSource::Custom { geoip: "a|b".into(), geosite: "secret".into() };
+        let b = GeoSource::Custom { geoip: "a".into(), geosite: "b|secret".into() };
+        assert_ne!(cache_dir(root.path(), &a), cache_dir(root.path(), &b));
+        let path = root.path().join(MARKER);
+        std::fs::write(&path, br#"{"source":"custom:a|b|secret","verified":false,"updated_at":42}"#).unwrap();
+        migrate_custom_markers(root.path());
+        let m = marker(root.path()).unwrap();
+        assert_ne!(m.source, a.id());
+        assert_ne!(m.source, b.id());
+        assert!(!std::fs::read_to_string(path).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn a_failed_pair_restore_does_not_leave_the_old_marker_on_mixed_data() {
+        let root = tempfile::tempdir().unwrap();
+        let cores = root.path();
+        fake_install(cores, &GeoSource::Runetfreedom, 0);
+        let cache = cache_dir(cores, &GeoSource::Default);
+        std::fs::create_dir_all(&cache).unwrap();
+        fake_install(&cache, &GeoSource::Default, 0);
+        std::fs::remove_file(cache.join("geosite.dat")).unwrap();
+        assert!(install(&cache, cores).is_err());
+        assert!(marker(cores).is_none());
     }
 
     #[tokio::test]

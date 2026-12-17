@@ -382,39 +382,105 @@ pub struct Profile {
     pub announce: Option<String>,
 }
 
+impl Profile {
+    /// The index is public metadata, including on load and backup restore.
+    pub(crate) fn sanitize_metadata(&mut self) -> bool {
+        let mut changed = false;
+        if self.format == Format::Links {
+            for warning in &mut self.warnings {
+                if let Some(message) = crate::secret::legacy_link_warning(warning) {
+                    *warning = message.into();
+                    changed = true;
+                }
+            }
+        }
+        // A primary response can echo an unused mirror, and vice versa.
+        if let Source::Remote { url, backup_urls, .. } = &self.source {
+            for address in std::iter::once(url).chain(backup_urls) {
+                let Ok(address) = reqwest::Url::parse(address.trim()) else { continue };
+                // Older versions accepted the download URL as a profile title.
+                // Keep ordinary names and use only the primary host for a replacement.
+                if self.name.contains("://") && crate::secret::reflects_address(&self.name, &address) {
+                    self.name = reqwest::Url::parse(url.trim()).ok()
+                        .and_then(|primary| primary.host_str().map(str::to_owned))
+                        .unwrap_or_else(|| "Subscription".into());
+                    changed = true;
+                }
+                for field in [&mut self.support_url, &mut self.announce] {
+                    if field.as_deref().is_some_and(|text| crate::secret::reflects_address(text, &address)) {
+                        *field = None;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ProfileIndex {
     pub profiles: Vec<Profile>,
 }
 
+const BACKUP_ALERT: &str = "A backup address could not be decrypted. Add it again";
+const PRIMARY_ALERT: &str = "The subscription address was saved on another computer or account and can't be opened here; add the profile again";
+
 impl ProfileIndex {
     /// The profiles, with subscription addresses opened (see [`crate::secret`]).
     pub fn load(paths: &Paths) -> Self {
-        let mut idx: Self = read_json(&paths.profiles_index());
-        let mut unsealed = false;
-        for p in &mut idx.profiles {
+        // A different account may be unable to open some secrets. Keep the
+        // original sources for automatic rewrites, including every mirror slot.
+        let mut stored: Self = read_json(&paths.profiles_index());
+        let mut idx = Self { profiles: stored.profiles.clone() };
+        let mut rewrite = false;
+        for (p, original) in idx.profiles.iter_mut().zip(&mut stored.profiles) {
+            let mut unreadable_primary = false;
+            let mut unreadable_backup = false;
             if let Source::Remote { url, backup_urls, headers, .. } = &mut p.source {
                 let count = backup_urls.len();
                 backup_urls.retain_mut(|backup| {
-                    unsealed |= crate::secret::available() && !crate::secret::is_sealed(backup);
+                    rewrite |= crate::secret::available() && !crate::secret::is_sealed(backup);
                     let Some(opened) = crate::secret::open(backup) else { return false };
                     *backup = opened;
                     true
                 });
-                if backup_urls.len() != count {
-                    p.warnings.insert(0, "A backup address could not be decrypted. Add it again".into());
-                }
+                unreadable_backup = backup_urls.len() != count;
                 for h in headers.iter_mut() {
-                    unsealed |= crate::secret::available() && !crate::secret::is_sealed(&h.value);
+                    rewrite |= crate::secret::available() && !crate::secret::is_sealed(&h.value);
                     h.value = crate::secret::open(&h.value).unwrap_or_default();
                 }
-                unsealed |= crate::secret::available() && !url.is_empty() && !crate::secret::is_sealed(url);
+                rewrite |= crate::secret::available() && !url.is_empty() && !crate::secret::is_sealed(url);
                 match crate::secret::open(url) {
                     Some(u) => *url = u,
                     None => {
                         url.clear();
-                        p.warnings.insert(0, "The subscription address was saved on another computer or account and can't be opened here; add the profile again".into());
+                        unreadable_primary = true;
                     }
+                }
+            }
+            if unreadable_primary || unreadable_backup {
+                // Reflections cannot be ruled out for addresses we couldn't open.
+                if p.name.contains("://") {
+                    p.name = "Subscription".into();
+                }
+                p.support_url = None;
+                p.announce = None;
+            }
+            if p.sanitize_metadata() || p.name != original.name || p.support_url != original.support_url || p.announce != original.announce {
+                original.name.clone_from(&p.name);
+                original.warnings.clone_from(&p.warnings);
+                original.support_url.clone_from(&p.support_url);
+                original.announce.clone_from(&p.announce);
+                rewrite = true;
+            }
+            // These alerts describe this account only. Keep them out of the rewrite.
+            for (failed, alert) in [
+                (unreadable_backup, BACKUP_ALERT),
+                (unreadable_primary, PRIMARY_ALERT),
+            ] {
+                if failed && !p.warnings.iter().any(|w| w == alert) {
+                    p.warnings.insert(0, alert.into());
                 }
             }
         }
@@ -428,19 +494,70 @@ impl ProfileIndex {
                     }
             }
         }
-        if unsealed {
-            let _ = idx.save(paths);
+        if rewrite {
+            let _ = stored.save_with(paths, &Self::default(), |value| {
+                if crate::secret::is_sealed(value) { Ok(value.to_owned()) } else { crate::secret::seal(value) }
+            });
         }
         idx
     }
-    /// Save the profiles with subscription addresses sealed.
-    pub fn save(&self, paths: &Paths) -> Result<(), Error> {
-        self.save_with(paths, crate::secret::seal)
+
+    /// Called under the profiles write lock. Keep the original bytes until the
+    /// index has committed, so rollback needs no decryption, sealing or new data
+    /// allocation on a full disk. A missing body can be repaired by an update.
+    pub(crate) fn save_update(&self, paths: &Paths, id: &str, body: &str) -> Result<(), Error> {
+        use std::fs;
+        let path = paths.checked_body(id)?;
+        let previous = temp_path(&path);
+        let had_body = match fs::hard_link(&path, &previous) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            // Some filesystems do not support hard links.
+            Err(_) => {
+                let mut src = fs::File::open(&path)?;
+                let mut dst = fs::File::create_new(&previous)?;
+                if let Err(e) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+                    drop(dst);
+                    let _ = fs::remove_file(&previous);
+                    return Err(e.into());
+                }
+                true
+            }
+        };
+        if let Err(error) = paths.write_body(id, body) {
+            if had_body {
+                let _ = fs::remove_file(&previous);
+            }
+            return Err(error.into());
+        }
+        if let Err(error) = self.save(paths) {
+            let rollback = if had_body { fs::rename(&previous, &path) } else { fs::remove_file(&path) };
+            if let Err(e) = rollback {
+                return Err(Error::Other(format!("Could not save the profile index ({error}) or restore the previous body ({e})")));
+            }
+            return Err(error);
+        }
+        if had_body {
+            let _ = fs::remove_file(&previous);
+        }
+        Ok(())
     }
 
-    fn save_with(&self, paths: &Paths, seal: impl Fn(&str) -> std::io::Result<String>) -> Result<(), Error> {
+    /// Save the profiles with subscription addresses sealed.
+    pub fn save(&self, paths: &Paths) -> Result<(), Error> {
+        let previous = match std::fs::read(paths.profiles_index()) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e.into()),
+        };
+        self.save_with(paths, &previous, crate::secret::seal)
+    }
+
+    fn save_with(&self, paths: &Paths, previous: &Self, seal: impl Fn(&str) -> std::io::Result<String>) -> Result<(), Error> {
         let mut sealed = Self { profiles: self.profiles.clone() };
-        for p in &mut sealed.profiles {
+        for (p, current) in sealed.profiles.iter_mut().zip(&self.profiles) {
+            p.sanitize_metadata();
+            p.warnings.retain(|w| w != BACKUP_ALERT && w != PRIMARY_ALERT);
             if let Source::Remote { url, backup_urls, headers, .. } = &mut p.source {
                 for address in std::iter::once(url).chain(backup_urls) {
                     if !address.is_empty() {
@@ -449,6 +566,9 @@ impl ProfileIndex {
                 }
                 for h in headers.iter_mut() {
                     h.value = seal(&h.value)?;
+                }
+                if let Some(old) = previous.get(&p.id) {
+                    preserve_unreadable(&mut p.source, &current.source, &old.source);
                 }
             }
         }
@@ -459,6 +579,44 @@ impl ProfileIndex {
     }
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Profile> {
         self.profiles.iter_mut().find(|p| p.id == id)
+    }
+}
+
+/// Restore only in the disk copy. UI and portable backups keep the opened view.
+fn preserve_unreadable(disk: &mut Source, current: &Source, previous: &Source) {
+    use crate::secret::open;
+    let Source::Remote { url, backup_urls, headers, .. } = current else { return };
+    let Source::Remote { url: old_url, backup_urls: mirrors, headers: old_headers, .. } = previous else { return };
+    let Source::Remote { url: saved_url, backup_urls: saved_mirrors, headers: saved_headers, .. } = disk else { return };
+    if !url.is_empty() && mirrors.len() <= backup_urls.len() && headers.iter().all(|h| !h.value.is_empty()) {
+        return;
+    }
+    match open(old_url) {
+        None if url.is_empty() => saved_url.clone_from(old_url),
+        None => return,
+        Some(old) if old != *url => {
+            let (Ok(a), Ok(b)) = (reqwest::Url::parse(&old), reqwest::Url::parse(url)) else { return };
+            if a.origin() != b.origin() {
+                return;
+            }
+        }
+        Some(_) => {}
+    }
+    for ((h, old), saved) in headers.iter().zip(old_headers).zip(saved_headers) {
+        if h.name == old.name && h.value.is_empty() && open(&old.value).is_none() {
+            saved.value.clone_from(&old.value);
+        }
+    }
+    // A changed visible list replaces the mirrors. Otherwise restore hidden slots in order.
+    if mirrors.len() > backup_urls.len() {
+        let opened: Vec<_> = mirrors.iter().map(|m| open(m)).collect();
+        if opened.iter().flatten().eq(backup_urls) {
+            for (i, value) in opened.iter().enumerate() {
+                if value.is_none() {
+                    saved_mirrors.insert(i, mirrors[i].clone());
+                }
+            }
+        }
     }
 }
 
@@ -554,6 +712,149 @@ mod tests {
     }
 
     #[test]
+    fn reflected_titles_use_the_primary_host_and_keep_unrelated_names() {
+        let primary = "https://user:password@sub.example/private";
+        let mirror = "https://mirror.example/sub?token=mirror-secret";
+        let mut profile: Profile = serde_json::from_value(serde_json::json!({
+            "id":"p1", "name":primary, "format":"links",
+            "source":{"kind":"remote", "url":primary, "backup_urls":[mirror]}
+        })).unwrap();
+        for title in [primary, "Plan https://MIRROR.example:443/sub?token=mirror-secret#label"] {
+            profile.name = title.into();
+            assert!(profile.sanitize_metadata());
+            assert_eq!(profile.name, "sub.example");
+            assert!(!profile.sanitize_metadata());
+        }
+        for title in ["Home plan", "sub.example", "Help https://mirror.example/help"] {
+            profile.name = title.into();
+            assert!(!profile.sanitize_metadata());
+            assert_eq!(profile.name, title);
+        }
+    }
+
+    #[test]
+    fn unreadable_addresses_redact_url_titles_without_changing_plain_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path()).unwrap();
+        let hidden = "kova-sealed:v1:!unreadable";
+        for (primary, backups, alert) in [
+            (hidden, vec![], PRIMARY_ALERT),
+            ("https://sub.example/sub", vec![hidden], BACKUP_ALERT),
+        ] {
+            for (name, expected) in [
+                ("https://unknown.example/private-token", "Subscription"),
+                ("Plan (HTTPS://unknown.example/private-token)", "Subscription"),
+                ("Home plan", "Home plan"),
+            ] {
+                let index = serde_json::json!({"profiles":[{
+                    "id":"p1", "name":name, "format":"links",
+                    "source":{"kind":"remote", "url":primary, "backup_urls":backups}
+                }]});
+                write_json(&paths.profiles_index(), &index).unwrap();
+                for _ in 0..2 {
+                    let loaded = ProfileIndex::load(&paths);
+                    assert_eq!(loaded.profiles[0].name, expected);
+                    assert_eq!(loaded.profiles[0].warnings, [alert]);
+                    let saved = std::fs::read_to_string(paths.profiles_index()).unwrap();
+                    assert!(saved.contains(hidden));
+                    assert!(!saved.contains("private-token"));
+                    let stored: ProfileIndex = serde_json::from_str(&saved).unwrap();
+                    assert_eq!(stored.profiles[0].name, expected);
+                    assert!(stored.profiles[0].warnings.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loading_rewrites_private_metadata_but_preserves_other_warnings() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path()).unwrap();
+        let mirror = "https://mirror.example/sub?token=mirror-secret";
+        let valid = "Line 4: invalid Mieru link: full mieru:// profiles are unsupported. Use a simple mierus:// link";
+        let index = serde_json::json!({"profiles":[
+            {"id":"p1", "name":mirror, "format":"links",
+             "source":{"kind":"remote", "url":"https://sub.example", "backup_urls":[mirror]},
+             "support_url":mirror, "announce":format!("Switch to {mirror} now"),
+             "warnings":[
+                 "socks://user:old-secret@host:bad: invalid SOCKS link: bad port `old-secret`",
+                 "old-secret://something: unsupported link type `old-secret`",
+                 "old-secret…: not a share link", valid, "+12 more skipped lines"
+             ]},
+            {"id":"p2", "name":"Local", "format":"links", "source":{"kind":"local"},
+             "warnings":["trojan://old-secret@host:0: invalid Trojan link: bad port `x`", "Line 3: not a share link", "Keep this warning"]}
+        ]});
+        write_json(&paths.profiles_index(), &index).unwrap();
+        let idx = ProfileIndex::load(&paths);
+        let remote = &idx.profiles[0];
+        assert_eq!(remote.name, "sub.example");
+        assert!(remote.support_url.is_none() && remote.announce.is_none());
+        assert_eq!(remote.warnings, ["Invalid share link", "Unsupported link type", "Not a share link", valid, "+12 more skipped lines"]);
+        assert_eq!(idx.profiles[1].warnings, ["Invalid share link", "Line 3: not a share link", "Keep this warning"]);
+        let saved = std::fs::read_to_string(paths.profiles_index()).unwrap();
+        assert!(!saved.contains("old-secret"));
+        let stored: ProfileIndex = serde_json::from_str(&saved).unwrap();
+        assert_eq!(stored.profiles[0].name, "sub.example");
+        assert!(stored.profiles[0].support_url.is_none() && stored.profiles[0].announce.is_none());
+        assert_eq!(ProfileIndex::load(&paths).profiles, idx.profiles);
+    }
+
+    #[test]
+    fn migration_and_unrelated_saves_preserve_unreadable_secrets_and_keep_alerts_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path()).unwrap();
+        let primary = "kova-sealed:v1:!primary";
+        let backup = "kova-sealed:v1:!backup";
+        let header = "kova-sealed:v1:!header";
+        let mirror = "https://mirror.example/sub";
+        let index = serde_json::json!({"profiles":[{
+            "id":"p1", "name":"Test", "format":"links",
+            "source":{"kind":"remote", "url":primary, "backup_urls":[backup, mirror],
+                      "headers":[{"name":"X-Token", "value":header}]},
+            "warnings":["socks://user:old-secret@host:x: invalid SOCKS link: bad port `x`", "Keep this warning"]
+        }]});
+        write_json(&paths.profiles_index(), &index).unwrap();
+
+        for rename in [false, true] {
+            let mut loaded = ProfileIndex::load(&paths);
+            if rename {
+                loaded.profiles[0].name = "Renamed".into();
+                loaded.save(&paths).unwrap();
+            }
+            let p = &loaded.profiles[0];
+            assert!(!serde_json::to_string(p).unwrap().contains("kova-sealed:"));
+            let Source::Remote { url, backup_urls, headers, .. } = &p.source else { unreachable!() };
+            assert!(url.is_empty() && headers[0].value.is_empty());
+            assert_eq!(backup_urls, &[mirror]);
+            assert_eq!(p.warnings.len(), 4);
+            assert!(p.warnings[0].starts_with("The subscription address"));
+            assert!(p.warnings[1].starts_with("A backup address"));
+            assert_eq!(p.warnings[2..], ["Invalid share link", "Keep this warning"]);
+
+            let saved: ProfileIndex = read_json(&paths.profiles_index());
+            let p = &saved.profiles[0];
+            let Source::Remote { url, backup_urls, headers, .. } = &p.source else { unreachable!() };
+            assert_eq!(url, primary);
+            assert_eq!(backup_urls.len(), 2);
+            assert_eq!(backup_urls[0], backup);
+            assert_eq!(crate::secret::open(&backup_urls[1]).as_deref(), Some(mirror));
+            assert_eq!(crate::secret::is_sealed(&backup_urls[1]), crate::secret::available());
+            assert_eq!(headers[0].value, header);
+            assert_eq!(p.warnings, ["Invalid share link", "Keep this warning"]);
+            assert_eq!(p.name, loaded.profiles[0].name);
+        }
+
+        let mut edited = ProfileIndex::load(&paths);
+        let Source::Remote { backup_urls, headers, .. } = &mut edited.profiles[0].source else { unreachable!() };
+        backup_urls.clear();
+        headers[0].value = "replacement".into();
+        edited.save(&paths).unwrap();
+        assert_eq!(ProfileIndex::load(&paths).profiles[0].source, edited.profiles[0].source);
+        let saved = std::fs::read_to_string(paths.profiles_index()).unwrap();
+        assert!(saved.contains(primary) && !saved.contains(backup) && !saved.contains(header));
+    }
+
+    #[test]
     fn sealing_failure_leaves_the_previous_index_intact() {
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths::new(dir.path()).unwrap();
@@ -564,7 +865,7 @@ mod tests {
         }]})).unwrap();
         std::fs::write(paths.profiles_index(), "previous").unwrap();
         for failing in ["https://sub.example", "https://mirror.example", "private"] {
-            let result = idx.save_with(&paths, |text| {
+            let result = idx.save_with(&paths, &ProfileIndex::default(), |text| {
                 if text == failing { Err(std::io::Error::other("sealing failed")) } else { Ok("sealed".into()) }
             });
             assert!(result.is_err());
@@ -583,13 +884,20 @@ mod tests {
         let index = serde_json::json!({"profiles":[{
             "id":"p1", "name":"Test", "format":"links",
             "source":{"kind":"remote", "url":"https://sub.example",
-                      "backup_urls":["kova-sealed:v1:!", "https://mirror.example"]}
+                      "backup_urls":["kova-sealed:v1:!hidden", "https://mirror.example"],
+                      "headers":[{"name":"X-Token", "value":"kova-sealed:v1:!token"}]}
         }]});
         write_json(&paths.profiles_index(), &index).unwrap();
-        let idx = ProfileIndex::load(&paths);
-        let p = &idx.profiles[0];
-        assert!(matches!(&p.source, Source::Remote { backup_urls, .. } if backup_urls == &["https://mirror.example"]));
+        let mut idx = ProfileIndex::load(&paths);
+        let p = &mut idx.profiles[0];
         assert_eq!(p.warnings, ["A backup address could not be decrypted. Add it again"]);
+        let Source::Remote { url, backup_urls, .. } = &mut p.source else { unreachable!() };
+        assert_eq!(backup_urls.as_slice(), ["https://mirror.example"]);
+        *url = "https://other.example".into();
+        idx.save(&paths).unwrap();
+        let saved = std::fs::read_to_string(paths.profiles_index()).unwrap();
+        assert!(!saved.contains("!hidden") && !saved.contains("!token"));
+        assert!(ProfileIndex::load(&paths).profiles[0].warnings.is_empty());
     }
 
     #[test]

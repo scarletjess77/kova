@@ -38,6 +38,57 @@ pub fn is_sealed(stored: &str) -> bool {
     stored.starts_with(PREFIX)
 }
 
+/// 0.7.1 prefixed link errors with the first 48 characters of the input.
+/// The scheme and bad port could also contain credentials. Keep the warning
+/// count, but never copy any part of the old line or its dynamic error.
+pub(crate) fn legacy_link_warning(warning: &str) -> Option<&'static str> {
+    let numbered = |prefix: &str| prefix.strip_prefix("Line ").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    if warning.contains(": unsupported link type `") {
+        return Some("Unsupported link type");
+    }
+    if let Some(prefix) = warning.strip_suffix(": not a share link") {
+        return (!numbered(prefix)).then_some("Not a share link");
+    }
+    if let Some((prefix, error)) = warning.split_once(": invalid ")
+        && error.contains(" link: ")
+        && (!numbered(prefix) || error.contains("bad port `") || error.contains(": invalid "))
+    {
+        return Some("Invalid share link");
+    }
+    None
+}
+
+/// Public provider metadata must not repeat a subscription or redirect URL.
+/// Compare HTTP requests without fragments, including URLs nested in query values.
+pub(crate) fn reflects_address(text: &str, address: &reqwest::Url) -> bool {
+    let mut request = address.clone();
+    request.set_fragment(None);
+    let embedded = |s: &str| (request.path() != "/" || request.query().is_some()) && s.contains(request.as_str());
+    if embedded(text) {
+        return true;
+    }
+    // Announcements can include a URL mid-sentence. Normalize the host and
+    // default port just as for a standalone support link.
+    let tokens: std::collections::HashSet<_> = request.query_pairs()
+        .filter_map(|(key, value)| (key.eq_ignore_ascii_case("token") && !value.is_empty()).then_some(value))
+        .collect();
+    text.split_whitespace().any(|word| {
+        let Some((before, _)) = word.split_once("://") else { return false };
+        let start = before.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len();
+        let Ok(mut link) = reqwest::Url::parse(&word[start..]) else { return false };
+        link.set_fragment(None);
+        if link == request || embedded(link.as_str()) {
+            return true;
+        }
+        // The title or announcement may have been cut through a long URL.
+        if text.ends_with(word) && text.chars().count() == crate::fetch::MAX_METADATA_CHARS && request.as_str().starts_with(link.as_str()) {
+            return true;
+        }
+        // Check a wrapped, percent-encoded URL and a token copied to another host.
+        link.query_pairs().any(|(_, value)| embedded(&value) || tokens.contains(value.as_ref()))
+    })
+}
+
 mod b64 {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
@@ -98,6 +149,23 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_normalized_and_wrapped_subscription_urls() {
+        let url = reqwest::Url::parse("https://mirror.example/sub?token=private#label").unwrap();
+        for text in [
+            "https://MIRROR.example:443/sub?token=private#other",
+            "New mirror (HTTPS://MIRROR.example:443/sub?token=private).",
+            "https://provider.example/help?url=https%3A%2F%2Fmirror.example%2Fsub%3Ftoken%3Dprivate",
+            "https://provider.example/help?key=private",
+        ] {
+            assert!(reflects_address(text, &url));
+        }
+        assert!(!reflects_address("https://mirror.example/help", &url));
+        assert!(!reflects_address("https://mirror.example/sub?token=another", &url));
+        let long = format!("https://mirror.example/{}", "x".repeat(400));
+        assert!(reflects_address(&long[..300], &reqwest::Url::parse(&long).unwrap()));
+    }
 
     #[test]
     fn sealed_text_opens_and_plain_text_passes_through() {

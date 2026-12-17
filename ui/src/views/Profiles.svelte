@@ -107,6 +107,17 @@
     return null;
   });
 
+  let clearsHeaders = $derived.by(() => {
+    const source = sel?.source;
+    if (!draft || urlError || source?.kind !== 'remote' || !(source.headers?.length || source.user_agent)) return false;
+    try {
+      return new URL(draft[0].trim()).origin !== new URL(source.url).origin;
+    } catch {
+      // A valid replacement for an unparseable saved URL also clears the headers.
+      return true;
+    }
+  });
+
   function resetUrls() {
     draft = null;
     revealed = null;
@@ -256,7 +267,7 @@
                     {#each [1, 2, 3] as index}
                       {@render address(index, t('Backup URL {n}', { n: index }))}
                     {/each}
-                    <div class="muted">{t('Extra headers and the device ID are sent only when the scheme, host and port match the primary URL.')}</div>
+                    <div class="muted">{t('Extra headers, the custom User-Agent and the device ID are sent only when the scheme, host and port match the primary URL.')}</div>
                   </div>
                 </details>
                 {#if urlError || saveFailed}
@@ -269,8 +280,14 @@
                   </div>
                 {/if}
                 {#if draft}
+                  {#if clearsHeaders}
+                    <div class="warn-box" id="pf-origin-warning" role="status">
+                      {t('The primary URL’s scheme, host or port has changed. Saving will clear any extra headers and custom User-Agent.')}
+                    </div>
+                  {/if}
                   <div class="actions">
-                    <button class="btn primary" class:busy={saving === remoteId} disabled={!!saving || !!urlError} onclick={saveUrls}><Icon name="check" />{t('Save')}</button>
+                    <button class="btn primary" class:busy={saving === remoteId} disabled={!!saving || !!urlError}
+                      aria-describedby={clearsHeaders ? 'pf-origin-warning' : undefined} onclick={saveUrls}><Icon name="check" />{t('Save')}</button>
                     <button class="btn ghost" disabled={saving === remoteId} onclick={resetUrls}>{t('Discard')}</button>
                   </div>
                 {/if}

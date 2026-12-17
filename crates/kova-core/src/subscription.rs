@@ -198,27 +198,28 @@ pub fn links_for_share(body: String) -> String {
     let decoded = decoded_links(body.trim_start_matches(padding).trim_end());
     let text = decoded.as_deref().unwrap_or(&body);
     let mut shared = String::with_capacity(text.len());
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start_matches(padding);
-        if trimmed.starts_with('#') && trimmed.as_bytes().windows(5).any(|s| s.eq_ignore_ascii_case(b"tt://")) {
-            continue;
+    'lines: for line in text.split_inclusive('\n') {
+        // Sharing uses the original body, including annotations and skipped lines.
+        // Match a separate scheme, not the tail of a label such as mqtt://broker.
+        let start = shared.len();
+        let mut rest = line;
+        while let Some(index) = rest.as_bytes().windows(5).enumerate().find_map(|(i, bytes)| {
+            (bytes.eq_ignore_ascii_case(b"tt://") && (i == 0 || !rest.as_bytes()[i - 1].is_ascii_alphanumeric())).then_some(i)
+        }) {
+            let payload = &rest[index + 5..];
+            let end = payload.find(char::is_whitespace).unwrap_or(payload.len());
+            // Drop the whole line on malformed or ambiguous data, even after
+            // successfully sanitizing an earlier link on the same line.
+            let Some(clean) = payload[..end].strip_prefix('?').and_then(crate::trusttunnel::for_share) else {
+                shared.truncate(start);
+                continue 'lines;
+            };
+            shared.push_str(&rest[..index + 5]);
+            shared.push('?');
+            shared.push_str(&clean);
+            rest = &payload[end..];
         }
-        // Only a leading scheme identifies a link. Other links may contain tt:// in their names.
-        if let Some((scheme, rest)) = line.split_once("://")
-            && scheme.trim_start_matches(padding).eq_ignore_ascii_case("tt")
-        {
-            // Never pass through an unparsed TrustTunnel payload.
-            if let Some(encoded) = rest.strip_prefix('?')
-                && let Some(clean) = crate::trusttunnel::for_share(encoded.trim_end())
-            {
-                shared.push_str(scheme);
-                shared.push_str("://?");
-                shared.push_str(&clean);
-                shared.push_str(&encoded[encoded.trim_end().len()..]);
-            }
-        } else {
-            shared.push_str(line);
-        }
+        shared.push_str(rest);
     }
     if shared == text {
         body
@@ -382,6 +383,29 @@ mod tests {
         let parsed = parse(&shared).unwrap();
         assert_eq!(parsed.nodes.len(), 2);
         assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn sharing_sanitizes_annotated_and_multiple_trusttunnel_links() {
+        use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+
+        let endpoint = b"\x01\x0bvpn.example\x02\x0d192.0.2.1:443\x05\x01u\x06\x01p";
+        let url = b"https://sub.example/private";
+        let mut bytes = endpoint.to_vec();
+        bytes.extend([14, url.len() as u8]);
+        bytes.extend_from_slice(url);
+        let dirty = URL_SAFE_NO_PAD.encode(bytes);
+        let clean = URL_SAFE_NO_PAD.encode(endpoint);
+        let other = "trojan://pw@other.example:443#mqtt://broker";
+        let list = |value: &str| format!(
+            "Saved Tt://?{value}\r\n{other}\tTT://?{value} tt://?{value}\r\n# note:tt://?{value}\n{other}\n"
+        );
+        let input = list(&dirty);
+        let expected = list(&clean);
+        assert_eq!(links_for_share(input.clone()), expected);
+        assert_eq!(links_for_share(STANDARD.encode(input)), STANDARD.encode(&expected));
+        assert_eq!(links_for_share(format!("tt://?{dirty} TT://?bad!\n{other}")), other);
+        assert_eq!(links_for_share(format!("{other}\n[tt://?{dirty}]")), format!("{other}\n"));
     }
 
     #[test]

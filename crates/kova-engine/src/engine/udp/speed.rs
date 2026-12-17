@@ -1,14 +1,17 @@
 //! Sequential speed tests. One worker owns the probe lock from admission through
 //! the last child exit, even if the command that started it is dropped.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use tokio::sync::{OwnedMutexGuard, oneshot, watch};
+use tokio::sync::{OwnedMutexGuard, oneshot};
 
-use super::{COMBINED, Engine, Interruption, Protocol, Server, cores, resolve_diagnosis, run_tcp_probe, TcpProbe};
-use crate::engine::{Event, SpeedBatch};
+use super::{
+    COMBINED, Engine, Interruption, Node, ProbeProfile, RuntimeOptions, Server, TcpInterruption, TcpProbe,
+    cores, gen_mihomo, resolve_diagnosis, run_tcp_probe,
+};
+use crate::engine::{Event, NodeView, SpeedBatch};
 use crate::{DiagnosisStatus, NodeSpeed};
 
 struct ActiveRun {
@@ -35,7 +38,7 @@ fn cancelled() -> SpeedBatch {
 struct Batch {
     engine: Arc<Engine>,
     _lock: OwnedMutexGuard<()>,
-    interruption: watch::Receiver<Interruption>,
+    interruption: TcpInterruption,
     caller: oneshot::Receiver<()>,
 }
 
@@ -90,7 +93,7 @@ impl Engine {
     }
 
     fn begin_speed_batch(self: &Arc<Self>, profile_id: &str, run_id: String) -> Option<(Batch, oneshot::Sender<()>)> {
-        let (lock, interruption) = self.begin_probe().ok()?;
+        let (lock, interruption) = self.begin_tcp_probe()?;
         // Follow the settings writer's lock order. Hold the read guard until
         // registration so a change to Combined membership cannot slip past us.
         let settings = self.settings.read().unwrap();
@@ -106,69 +109,99 @@ impl Engine {
         Some((batch, caller))
     }
 
-    /// Validate the entire selection against one saved snapshot before any DNS
-    /// request. An unsupported saved server can report unavailable, a group cannot.
-    fn speed_servers(&self, id: &str, names: &[String]) -> Option<Vec<Option<Server>>> {
-        use kova_core::options::{AUTO, FALLBACK, PROXY};
-        if !self.speed_allowed() || self.settings().active_profile.as_deref() != Some(id) {
+    pub(in crate::engine) fn probe_node_views(&self, id: &str) -> crate::Result<Vec<NodeView>> {
+        let profile = self.probe_profile(id)?;
+        let opts = self.settings().core;
+        let mut seen = HashSet::new();
+        let duplicates: HashSet<_> = profile.nodes.iter().map(|n| &n.name).filter(|name| !seen.insert(*name)).collect();
+        let clash = profile.clash.as_deref().map(clash_speed_names);
+        Ok(profile.nodes.iter().map(|node| {
+            let eligible = !duplicates.contains(&node.name) && profile.speed_candidate(node, &opts).is_some_and(|server| {
+                match &clash {
+                    Some(names) => names.contains(&node.name),
+                    None => server.can_probe(false),
+                }
+            });
+            NodeView::of(node, eligible)
+        }).collect())
+    }
+
+    /// Revalidate the entire selection against one saved snapshot before any DNS request.
+    fn speed_servers(&self, id: &str, names: &[String]) -> Option<Vec<Server>> {
+        let settings = self.settings();
+        if !self.speed_allowed() || settings.active_profile.as_deref() != Some(id) {
             return None;
         }
-        let (profile, body) = if id == COMBINED {
-            (self.combined_profile(0), String::new())
-        } else {
-            let profile = self.profiles.read().unwrap().get(id)?.clone();
-            (profile, self.profile_content(id).ok()?)
-        };
-        let approved = self.approved_xray_body(&profile, &body);
-        let mut nodes = if id == COMBINED {
-            self.combined_nodes().ok()?
-        } else {
-            super::nodes_for_profile(&body, approved).ok()?
-        };
-        let groups = if profile.format == kova_core::subscription::Format::Clash { kova_core::clash::groups(&body) } else { Vec::new() };
-        let clash = super::runs_clash_config(&profile).then(|| Arc::<str>::from(body));
-        let mut servers = Vec::with_capacity(names.len());
-        for name in names {
-            if [AUTO, FALLBACK, PROXY, "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL", super::gen_mihomo::ANTI_DPI_PROXY]
-                .iter().any(|reserved| reserved.eq_ignore_ascii_case(name))
-                || groups.iter().any(|g| g.name == *name)
-            {
+        let profile = self.probe_profile(id).ok()?;
+        names.iter().map(|name| {
+            let mut matching = profile.nodes.iter().filter(|n| n.name == *name);
+            let node = matching.next()?;
+            if matching.next().is_some() {
                 return None;
             }
-            let node = nodes.swap_remove(nodes.iter().position(|n| n.name == *name)?);
-            if nodes.iter().any(|n| n.name == *name)
-                || matches!(&node.protocol, Protocol::Other { kind, .. } if matches!(kind.as_str(), "direct" | "reject" | "pass"))
-            {
-                return None;
-            }
-            servers.push(match &clash {
-                Some(raw) => Some(Server::Clash { profile: raw.clone(), name: name.clone() }),
-                None => Server::generated(node, super::effective_core(profile.core), approved, false),
-            });
-        }
-        Some(servers)
+            profile.speed_candidate(node, &settings.core).filter(|server| server.can_probe(false))
+        }).collect()
     }
+}
+
+impl ProbeProfile {
+    fn speed_candidate(&self, node: &Node, opts: &RuntimeOptions) -> Option<Server> {
+        use kova_core::options::{AUTO, FALLBACK, PROXY};
+        let name = &node.name;
+        if opts.hides_node(node)
+            || [AUTO, FALLBACK, PROXY, "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE", "GLOBAL", gen_mihomo::ANTI_DPI_PROXY]
+                .iter().any(|reserved| reserved.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
+        self.server(node)
+    }
+}
+
+// Avoid parsing the entire YAML once per row. With no providers to rewrite,
+// Mihomo's reader still resolves merges and normalizes proxy keys. Check each
+// unique entry in isolation, then check profile-wide restrictions once using
+// an entry that passed. Actual probes always validate the original document.
+fn clash_speed_names(raw: &str) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let Some(doc) = gen_mihomo::localize_providers(raw, &[]).ok()
+        .and_then(|yaml| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&yaml).ok())
+    else { return names };
+    let Some(entries) = doc.get("proxies").and_then(|v| v.as_sequence()) else { return names };
+    let mut seen = HashSet::new();
+    for entry in entries {
+        let Some(name) = entry.get("name").and_then(|v| v.as_str()) else { continue };
+        if !seen.insert(name) {
+            names.remove(name);
+            continue;
+        }
+        let Ok(profile) = serde_yaml_ng::to_string(&[entry]) else { continue };
+        let server = Server::Clash { profile: format!("proxies:\n{profile}").into(), name: name.into() };
+        if server.can_probe(false) {
+            names.insert(name.to_owned());
+        }
+    }
+    if let Some(name) = names.iter().min()
+        && !(Server::Clash { profile: raw.into(), name: name.clone() }).can_probe(false)
+    {
+        names.clear();
+    }
+    names
 }
 
 impl Batch {
     fn stopped(&mut self) -> bool {
-        self.interruption.has_changed().unwrap_or(true)
+        self.interruption.stopped()
             || !matches!(self.caller.try_recv(), Err(oneshot::error::TryRecvError::Empty))
     }
 
-    async fn run(&mut self, servers: Vec<Option<Server>>, resolve: impl AsyncFn() -> Result<IpAddr, DiagnosisStatus>) -> SpeedBatch {
+    async fn run(&mut self, servers: Vec<Server>, resolve: impl AsyncFn() -> Result<IpAddr, DiagnosisStatus>) -> SpeedBatch {
         let mut batch = cancelled();
         for server in servers {
             if self.stopped() || !self.engine.speed_allowed() {
                 return batch;
             }
-            let result = match server {
-                Some(server) => {
-                    let Some(result) = self.measure(&server, resolve()).await else { return batch };
-                    result
-                }
-                None => NodeSpeed::empty(DiagnosisStatus::Unavailable),
-            };
+            let Some(result) = self.measure(&server, resolve()).await else { return batch };
             if !self.engine.speed_allowed() || !self.publish(&mut batch, result) {
                 return batch;
             }
@@ -225,6 +258,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn speed_picker_and_commands_agree_on_inline_and_generated_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let raw = "proxies:
+  - {name: Visible, type: socks5, server: localhost, port: 1080}
+  - {name: DE-one, type: socks5, server: localhost, port: 1080}
+  - {name: Hidden, type: trojan, server: localhost, port: 443, password: fixture}
+  - {name: File, type: socks5, server: localhost, port: 1080, ca: local.pem}
+  - {name: Mieru, type: mieru, server: localhost, port: 443}
+  - {name: Sudoku, type: sudoku, server: localhost, port: 443}
+  - {name: TrustTunnel, type: trusttunnel, server: localhost, port: 443}
+  - {name: Native, type: masque, server: localhost, port: 443}
+  - {name: Http, type: http, server: localhost, port: 80}
+  - {name: DIRECT, type: socks5, server: localhost, port: 1080}
+  - {name: Pass-Rule, type: socks5, server: localhost, port: 1080}
+  - {name: Group, type: socks5, server: localhost, port: 1080}
+  - {name: Twice, type: socks5, server: localhost, port: 1080}
+  - {name: Twice, type: socks5, server: localhost, port: 1081}
+proxy-groups:
+  - {name: Group, type: select, proxies: [Visible]}
+";
+        let p = e.add_profile(raw, None).await.unwrap();
+        {
+            let mut settings = e.settings.write().unwrap();
+            settings.core.hidden_countries.push("de".into());
+            settings.core.hidden_protocols.push("trojan".into());
+        }
+        let views = e.profile_nodes(&p.id).unwrap();
+        assert_eq!(views.len(), 14);
+        for view in &views {
+            let expected = view.name == "Visible";
+            assert_eq!(view.speed_test, expected, "{}", view.name);
+            assert_eq!(e.speed_servers(&p.id, std::slice::from_ref(&view.name)).is_some(), expected, "{}", view.name);
+        }
+        assert!(e.speed_servers(&p.id, &["Visible".into(), "File".into()]).is_none());
+        assert!(clash_speed_names(&format!("hosts: {{localhost: 127.0.0.1}}\n{raw}")).is_empty());
+        for name in ["File", "Twice", "Group", "Http", "Mieru", "Sudoku", "TrustTunnel", "Native"] {
+            let (_, tcp, udp) = e.node_details_with_checks(&p.id, name).unwrap();
+            assert!(!tcp && !udp, "{name}");
+        }
+        e.set_active_profile(COMBINED).await.unwrap();
+        for name in ["DE-one", "Hidden", "Mieru", "Sudoku", "TrustTunnel", "Native", "Http"] {
+            assert!(e.speed_servers(COMBINED, &[name.into()]).is_none(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn xray_eligibility_requires_an_isolated_outbound() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let raw = json!({"outbounds": [
+            {"tag":"Allowed","protocol":"masque","settings":{"address":"localhost","port":443}},
+            {"tag":"Unknown","protocol":"future","settings":{"address":"localhost","port":443}},
+            {"tag":"Chained","protocol":"masque","settings":{"address":"localhost","port":443},
+                "streamSettings":{"sockopt":{"dialerProxy":"Allowed"}}},
+            {"tag":"File","protocol":"masque","settings":{"address":"localhost","port":443},
+                "streamSettings":{"tlsSettings":{"certificates":[{"keyFile":"local.pem"}]}}}
+        ]});
+        let p = e.add_profile(&raw.to_string(), None).await.unwrap();
+        let views = e.profile_nodes(&p.id).unwrap();
+        assert_eq!(views.len(), 4);
+        for view in views {
+            let expected = view.name == "Allowed";
+            let (_, tcp, udp) = e.node_details_with_checks(&p.id, &view.name).unwrap();
+            assert_eq!((view.speed_test, tcp, udp), (expected, expected, expected), "{}", view.name);
+            assert_eq!(e.speed_servers(&p.id, &[view.name]).is_some(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn vpn_activation_discards_speed_results_even_after_release() {
+        let (_dir, e, id) = fixture().await;
+        let (mut batch, _caller) = e.begin_speed_batch(&id, "vpn".into()).unwrap();
+        e.set_tun_fd(Some(-1));
+        assert_eq!(e.take_tun_fd(), Some(-1));
+        assert!(batch.stopped());
+        assert!(!batch.publish(&mut cancelled(), NodeSpeed::empty(DiagnosisStatus::Failed)));
+    }
+
+    #[tokio::test]
     async fn speed_selection_requires_distinct_saved_active_servers() {
         let (_dir, e, id) = fixture().await;
         let names = |n: usize| (1..=n).map(|i| format!("N{i}")).collect::<Vec<_>>();
@@ -242,12 +355,12 @@ mod tests {
         for name in ["Group", "DIRECT", "provider-only"] {
             assert!(e.speed_servers(&clash.id, &[name.into()]).is_none());
         }
-        assert!(matches!(e.speed_servers(&clash.id, &["Saved".into()]).unwrap()[0], Some(Server::Clash { .. })));
+        assert!(matches!(e.speed_servers(&clash.id, &["Saved".into()]).unwrap()[0], Server::Clash { .. }));
         e.set_active_profile(COMBINED).await.unwrap();
         assert!(e.speed_servers(&id, &names(1)).is_none());
         let servers = e.speed_servers(COMBINED, &["N2".into(), "Saved".into(), "N1".into()]).unwrap();
         let order: Vec<_> = servers.iter().map(|s| match s {
-            Some(Server::Generated { node, .. }) => node.name.as_str(),
+            Server::Generated { node, .. } => node.name.as_str(),
             _ => panic!("missing saved server"),
         }).collect();
         assert_eq!(order, ["N2", "Saved", "N1"]);
@@ -278,13 +391,13 @@ mod tests {
         let (_dir, e, id) = fixture().await;
         let mut events = e.subscribe();
         let (mut batch, _caller) = e.begin_speed_batch(&id, "startup".into()).unwrap();
-        let server = Server::Clash {
+        let server = || Server::Clash {
             name: "Test".into(),
             profile: "proxies: [{name: Test, type: socks5, server: 127.0.0.1, port: 1080}]".into(),
         };
-        let bin = cores::binary_path(&e.paths.cores_dir(), server.core());
+        let bin = cores::binary_path(&e.paths.cores_dir(), server().core());
         std::fs::write(&bin, []).unwrap();
-        let result = batch.run(vec![Some(server), None], async || {
+        let result = batch.run(vec![server(), server()], async || {
             // Simulate the helper disappearing after the file check, before spawn.
             std::fs::remove_file(&bin).unwrap();
             Ok("127.0.0.2".parse().unwrap())
@@ -328,7 +441,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "uses the pinned Mihomo and Xray executables in target/test-cores"]
     async fn speed_cancel_reaps_both_cores_during_loopback_socks_setup() {
-        use super::super::{CoreKind, Duration, Ipv4Addr, Node, Path, timeout};
+        use super::super::{CoreKind, Duration, Ipv4Addr, Path, Protocol, timeout};
         use tokio::io::AsyncReadExt;
 
         let (_dir, e, id) = fixture().await;
@@ -405,6 +518,27 @@ mod tests {
             Ok(())
         }).unwrap();
         assert!(next.stopped());
+    }
+
+    #[tokio::test]
+    async fn speed_visibility_changes_interrupt_pending_results() {
+        let (_dir, e, id) = fixture().await;
+        let mut events = e.subscribe();
+        for filter in ["country", "protocol"] {
+            let (mut batch, _caller) = e.begin_speed_batch(&id, filter.into()).unwrap();
+            assert!(!batch.stopped());
+            e.change_settings(|s| {
+                if filter == "country" {
+                    s.core.hidden_countries.push("DE".into());
+                } else {
+                    s.core.hidden_protocols.push("Trojan".into());
+                }
+                Ok(())
+            }).unwrap();
+            assert!(batch.stopped());
+            assert!(!batch.publish(&mut cancelled(), NodeSpeed::empty(DiagnosisStatus::Failed)));
+        }
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

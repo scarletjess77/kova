@@ -14,8 +14,11 @@
   const generation = app.nodeSpeedGeneration;
   // Settings can change Combined membership without a profiles event.
   const members = () => profileId === COMBINED ? JSON.stringify(app.combinedMembers.map((p) => p.id)) : null;
+  const visibility = () => JSON.stringify([app.settings?.core.hidden_countries, app.settings?.core.hidden_protocols]);
   const initialMembers = members();
-  let current = $derived(profileId === app.settings?.active_profile && generation === app.nodeSpeedGeneration && initialMembers === members());
+  const initialVisibility = visibility();
+  let current = $derived(profileId === app.settings?.active_profile && generation === app.nodeSpeedGeneration
+    && initialMembers === members() && initialVisibility === visibility());
   let alive = true;
   type Server = { name: string; protocol: string; search: string };
   let servers = $state.raw<Server[] | null>(null);
@@ -30,16 +33,9 @@
   // Read only the saved list for this profile, never a polling snapshot from another profile.
   void api.profileNodes(profileId).then((nodes) => {
     if (!alive || !current) return;
-    // A group or an ambiguous name would invalidate the entire batch.
-    const reserved = new Set(['AUTO', 'FALLBACK', 'PROXY', 'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL', 'KOVA ANTI-DPI']);
-    const excluded = new Set(app.proxies.groups.map((group) => group.name));
-    const seen = new Set<string>();
-    for (const { name } of nodes) {
-      if (seen.has(name)) excluded.add(name);
-      seen.add(name);
-    }
-    servers = nodes.filter(({ name, protocol }) => name.trim() && !excluded.has(name) && !reserved.has(name.toUpperCase())
-      && !['DIRECT', 'REJECT', 'PASS'].includes(protocol.toUpperCase()))
+    // The engine checks saved groups, visibility and the isolated TCP configuration.
+    const groups = new Set(app.proxies.groups.map((group) => group.name));
+    servers = nodes.filter(({ name, speed_test }) => speed_test && !groups.has(name))
       .map(({ name, protocol, transport, server }) => ({
         name, protocol, search: [name, protocol, transport, server, countryCode(name)].join(' ').toLowerCase(),
       }));
@@ -187,7 +183,7 @@
       {:else if !servers}
         <p role="status" class="muted">{t('Loading…')}</p>
       {:else if !matches.length}
-        <p role="status" class="muted">{servers.length ? t('No nodes match “{q}”.', { q }) : t('No nodes yet')}</p>
+        <p role="status" class="muted">{servers.length ? t('No nodes match “{q}”.', { q }) : t('Not available')}</p>
       {:else}
         <div class="choices twrap" role="group" aria-label={t('Choose 1–10 servers')}>
           {#each matches as server (server.name)}

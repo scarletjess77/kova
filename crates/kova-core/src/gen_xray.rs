@@ -310,14 +310,22 @@ pub fn sidecar(bridged: &[(&Node, u16)], opts: &RuntimeOptions) -> String {
     } else {
         json!({ "udp": true, "auth": "password", "accounts": [{ "user": crate::options::LOCAL_USER, "pass": opts.local_password }] })
     };
+    // Any importer can supply a reserved name. Namespace the whole set on
+    // collision so a literal "node:block" cannot shadow a renamed "block".
+    let namespace = bridged.iter().any(|(n, _)| {
+        n.name.eq_ignore_ascii_case("block") || n.name.eq_ignore_ascii_case(ANTI_DPI_TAG)
+    });
     for (i, (n, port)) in bridged.iter().enumerate() {
         let Some(mut o) = runtime_outbound(n, opts) else { continue };
+        if namespace {
+            o["tag"] = node_tag(&n.name).into();
+        }
         if opts.anti_dpi_port.is_some() {
             chain_through_anti_dpi(&mut o);
         }
         let tag = format!("in-{i}");
         inbounds.push(json!({ "tag": tag, "listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": settings }));
-        rules.push(json!({ "inboundTag": [tag], "outboundTag": n.name }));
+        rules.push(json!({ "inboundTag": [tag], "outboundTag": o["tag"] }));
         outbounds.push(o);
     }
     if let Some(port) = opts.anti_dpi_port {

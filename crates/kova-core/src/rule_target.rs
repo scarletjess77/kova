@@ -37,6 +37,22 @@ pub(crate) fn node_server_targets<'a>(profile: &str, nodes: impl Iterator<Item =
                     _ => {}
                 }
             }
+            // Keep the 0.7.1 identity in All profiles. These fields are now
+            // derived from the native proxy, which is already hashed in full.
+            if let Protocol::Other { kind, raw } = &node.protocol {
+                match kind.as_str() {
+                    "trusttunnel" => { data.as_object_mut().unwrap().remove("tls"); }
+                    "mieru" if raw.get("port-range").is_some() => {
+                        let port = match raw.get("port") {
+                            Some(Value::String(s)) => s.parse::<u16>().ok(),
+                            Some(Value::Number(n)) => n.as_u64().and_then(|p| u16::try_from(p).ok()),
+                            _ => None,
+                        };
+                        data["port"] = port.unwrap_or_default().into();
+                    }
+                    _ => {}
+                }
+            }
             data
         });
         (node.name.as_str(), data)
@@ -79,5 +95,42 @@ pub(crate) fn for_mihomo(rule: &Rule, servers: &ServerTargets, exists: impl Fn(&
         Rule { target, server: None, ..rule.clone() }
     } else {
         rule.retargeted(exists)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn native_server_rules_keep_legacy_fingerprints_without_matching_by_name() {
+        for (mut raw, old_port) in [
+            (json!({"type":"mieru", "port-range":"8000-8010", "transport":"UDP"}), 0),
+            (json!({"type":"mieru", "port":443, "transport":"TCP"}), 443),
+            (json!({"type":"trusttunnel", "port":443, "sni":"vpn.example"}), 443),
+        ] {
+            raw["server"] = "edge.example".into();
+            raw["username"] = "user".into();
+            raw["password"] = "password".into();
+            // The old identity included all native settings except the label.
+            let legacy = json!({
+                "server": "edge.example", "port": old_port, "udp": true,
+                "type": "other", "kind": raw["type"], "raw": raw,
+            });
+            let old = server_targets("combined", [("Old", Some(legacy))]);
+            let saved = format!("{}/Old", old.keys().next().unwrap());
+
+            raw["name"] = "New".into();
+            let node = crate::clash::from_clash(&raw).unwrap();
+            let targets = node_server_targets("combined", [&node].into_iter());
+            assert_eq!(resolve_server(&saved, &targets).map(String::as_str), Some("New"));
+
+            raw["name"] = "Old".into();
+            raw["password"] = "changed".into();
+            let changed = crate::clash::from_clash(&raw).unwrap();
+            let targets = node_server_targets("combined", [&changed].into_iter());
+            assert!(resolve_server(&saved, &targets).is_none());
+        }
     }
 }

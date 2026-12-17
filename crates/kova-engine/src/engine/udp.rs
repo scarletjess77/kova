@@ -1,5 +1,6 @@
 //! Isolated per-server probes with no connection state or settings changes.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::Path;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -143,13 +144,26 @@ impl Engine {
         Ok((test, interruption))
     }
 
+    fn begin_tcp_probe(&self) -> Option<(tokio::sync::OwnedMutexGuard<()>, TcpInterruption)> {
+        // Subscribe first so even a short-lived VPN interrupts DNS and the worker.
+        let activation = self.tcp_interrupt.subscribe();
+        let (lock, shared) = self.begin_probe().ok()?;
+        if self.settings().core.anti_dpi || self.has_tun_fd() || self.status().tun_active {
+            return None;
+        }
+        Some((lock, TcpInterruption { shared, activation }))
+    }
+
     /// The command deliberately has no error channel for profile or core messages.
     pub async fn diagnose_node(&self, profile_id: &str, name: &str) -> NodeDiagnosis {
+        self.diagnose_node_on(profile_id, name, resolve_diagnosis()).await
+    }
+
+    async fn diagnose_node_on(
+        &self, profile_id: &str, name: &str, resolve: impl Future<Output = Result<IpAddr, DiagnosisStatus>>,
+    ) -> NodeDiagnosis {
         let unavailable = NodeDiagnosis::empty(DiagnosisStatus::Unavailable);
-        let Ok((test, mut interruption)) = self.begin_probe() else { return unavailable };
-        if self.settings().core.anti_dpi || self.has_tun_fd() || self.status().tun_active {
-            return unavailable;
-        }
+        let Some((test, mut interruption)) = self.begin_tcp_probe() else { return unavailable };
         let Ok(Some(server)) = self.probe_server(profile_id, name, false) else { return unavailable };
         let bin = cores::binary_path(&self.paths.cores_dir(), server.core());
         if !bin.is_file() {
@@ -158,7 +172,7 @@ impl Engine {
         let target = tokio::select! {
             biased;
             _ = interruption.changed() => return unavailable,
-            target = resolve_diagnosis() => match target {
+            target = resolve => match target {
                 Ok(ip) => ip,
                 Err(status) => return NodeDiagnosis::empty(status),
             },
@@ -200,42 +214,110 @@ impl Engine {
         self.udp_test.lock().await
     }
 
-    fn probe_server(&self, id: &str, name: &str, udp: bool) -> Result<Option<Server>> {
-        let (nodes, pref, approved_authorities) = if id == COMBINED {
-            (self.combined_nodes()?, CorePreference::Auto, false)
-        } else {
-            let profile = self.profiles.read().unwrap().get(id).cloned().ok_or_else(|| Error::Other("profile not found".into()))?;
-            let body = self.profile_content(id)?;
-            if runs_clash_config(&profile) {
-                // A provider-only server has no inline entry. Do not fetch any provider
-                // or let the helper silently select a group member.
-                return Ok(Some(Server::Clash { profile: body.into(), name: name.into() }));
-            }
-            let approved = self.approved_xray_body(&profile, &body);
-            (nodes_for_profile(&body, approved)?, effective_core(profile.core), approved)
+    fn probe_profile(&self, id: &str) -> Result<ProbeProfile> {
+        if id == COMBINED {
+            return Ok(ProbeProfile { nodes: self.combined_nodes()?, pref: CorePreference::Auto, approved: false, clash: None, groups: HashSet::new() });
+        }
+        let (profile, body) = {
+            let profiles = self.profiles.read().unwrap();
+            let profile = profiles.get(id).cloned().ok_or_else(|| Error::Other("profile not found".into()))?;
+            (profile, self.profile_content(id)?)
         };
-        let mut matching = nodes.into_iter().filter(|n| n.name == name);
-        let node = matching.next().ok_or_else(|| Error::Other("The server is no longer in this profile".into()))?;
+        let approved = self.approved_xray_body(&profile, &body);
+        let nodes = nodes_for_profile(&body, approved)?;
+        let groups = if profile.format == kova_core::subscription::Format::Clash {
+            kova_core::clash::groups(&body).into_iter().map(|g| g.name).collect()
+        } else {
+            HashSet::new()
+        };
+        let clash = runs_clash_config(&profile).then(|| Arc::<str>::from(body));
+        Ok(ProbeProfile { nodes, pref: effective_core(profile.core), approved, clash, groups })
+    }
+
+    fn probe_server(&self, id: &str, name: &str, udp: bool) -> Result<Option<Server>> {
+        let profile = self.probe_profile(id)?;
+        let mut matching = profile.nodes.iter().filter(|n| n.name == name);
+        let Some(node) = matching.next() else {
+            // Provider-only servers have no saved inline entry. Never fetch a provider.
+            if profile.clash.is_some() {
+                return Ok(None);
+            }
+            return Err(Error::Other("The server is no longer in this profile".into()));
+        };
         if matching.next().is_some() {
             return Ok(None);
         }
-        Ok(Server::generated(node, pref, approved_authorities, udp))
+        Ok(profile.server(node).filter(|server| server.can_probe(udp)))
+    }
+
+    /// The details and capabilities must describe the same saved server.
+    pub fn node_details_with_checks(&self, id: &str, name: &str) -> Result<(crate::NodeDetails, bool, bool)> {
+        let profile = self.probe_profile(id)?;
+        let mut matching = profile.nodes.iter().filter(|n| n.name == name);
+        let node = matching.next().ok_or_else(|| Error::Other(format!("The server \"{name}\" is not in this profile any more")))?;
+        let server = profile.server(node).filter(|_| matching.next().is_none());
+        let tcp = server.as_ref().is_some_and(|s| s.can_probe(false));
+        let udp = server.as_ref().is_some_and(|s| s.can_probe(true));
+        Ok((crate::node_details::details(node), tcp, udp))
+    }
+}
+
+struct ProbeProfile {
+    nodes: Vec<Node>,
+    pref: CorePreference,
+    approved: bool,
+    clash: Option<Arc<str>>,
+    groups: HashSet<String>,
+}
+
+impl ProbeProfile {
+    fn server(&self, node: &Node) -> Option<Server> {
+        // Compatibility with a running core is broader than isolated probe support.
+        // In particular, never infer support from a raw proxy's display label.
+        if node.name.trim().is_empty() || self.groups.contains(&node.name) || node.server.trim().is_empty() || node.port == 0 {
+            return None;
+        }
+        if !matches!(node.protocol,
+            Protocol::Vless { .. } | Protocol::Vmess { .. } | Protocol::Trojan { .. }
+            | Protocol::Shadowsocks { plugin: None, .. } | Protocol::Hysteria2 { .. }
+            | Protocol::Tuic { .. } | Protocol::Anytls { .. } | Protocol::Wireguard { .. }
+            | Protocol::Socks { .. } | Protocol::XrayOutbound { .. }
+        ) {
+            return None;
+        }
+        match &self.clash {
+            Some(raw) => Some(Server::Clash { profile: raw.clone(), name: node.name.clone() }),
+            None => Server::generated(node.clone(), self.pref, self.approved),
+        }
     }
 }
 
 impl Server {
-    fn generated(node: Node, pref: CorePreference, approved_authorities: bool, udp: bool) -> Option<Self> {
-        if matches!(node.protocol, Protocol::Http { .. } | Protocol::Naive { .. }) {
-            return None;
+    // Exercise the same isolation allowlists as a real probe without DNS, files or sockets.
+    // The preview config is discarded. Only boolean capabilities cross the UI boundary.
+    fn can_probe(&self, udp: bool) -> bool {
+        let proxy = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1080);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        if udp {
+            // Xray's outbound generator cannot carry over Mihomo's UDP opt-out.
+            if matches!(self, Self::Generated { core: CoreKind::Xray, node, .. } if !node.udp) {
+                return false;
+            }
+            let client = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1081);
+            self.config(proxy, "preview", SocketAddr::new(ip, STUN_PORT), client).is_some()
+        } else {
+            self.diagnosis_config(proxy, "preview", ip).is_some()
         }
+    }
+
+    fn generated(node: Node, pref: CorePreference, approved_authorities: bool) -> Option<Self> {
         let plan = compat::plan(std::slice::from_ref(&node), pref);
         if !plan.dropped.is_empty() || !plan.shoes.is_empty() {
             return None;
         }
         let core = if plan.needs_sidecar() { CoreKind::Xray } else { plan.front };
-        // Xray's outbound generator cannot carry over Mihomo's UDP opt-out or reproduce
-        // a per-launch insecure TLS pin without an extra network probe.
-        if core == CoreKind::Xray && (udp && !node.udp || node.tls.as_ref().is_some_and(|tls| tls.insecure && tls.pin.is_none() && tls.reality.is_none())) {
+        // A per-launch insecure TLS pin would need an extra network probe.
+        if core == CoreKind::Xray && node.tls.as_ref().is_some_and(|tls| tls.insecure && tls.pin.is_none() && tls.reality.is_none()) {
             return None;
         }
         Some(Self::Generated { node: Box::new(node), core, approved_authorities })
@@ -451,9 +533,28 @@ async fn explain_empty(mut result: NodeDiagnosis, mut evidence: mpsc::Receiver<D
     result
 }
 
+#[derive(Clone)]
+struct TcpInterruption {
+    shared: watch::Receiver<Interruption>,
+    activation: watch::Receiver<()>,
+}
+
+impl TcpInterruption {
+    fn stopped(&self) -> bool {
+        self.shared.has_changed().unwrap_or(true) || self.activation.has_changed().unwrap_or(true)
+    }
+
+    async fn changed(&mut self) {
+        tokio::select! {
+            _ = self.shared.changed() => (),
+            _ = self.activation.changed() => (),
+        }
+    }
+}
+
 async fn run_diagnosis(
     server: &Server, bin: &Path, runtime: &Path, target: IpAddr,
-    interruption: watch::Receiver<Interruption>, mut cancelled: oneshot::Receiver<()>,
+    interruption: TcpInterruption, mut cancelled: oneshot::Receiver<()>,
 ) -> Result<NodeDiagnosis> {
     let result = run_tcp_probe(server, bin, runtime, target, interruption, &mut cancelled, TcpProbe::Diagnosis).await?;
     Ok(NodeDiagnosis { status: result.status, bytes: result.bytes })
@@ -466,7 +567,7 @@ enum TcpProbe {
 
 async fn run_tcp_probe(
     server: &Server, bin: &Path, runtime: &Path, target: IpAddr,
-    mut interruption: watch::Receiver<Interruption>, cancelled: &mut oneshot::Receiver<()>, probe: TcpProbe,
+    mut interruption: TcpInterruption, cancelled: &mut oneshot::Receiver<()>, probe: TcpProbe,
 ) -> Result<NodeSpeed> {
     let unavailable = NodeSpeed::empty(DiagnosisStatus::Unavailable);
     let proxy = match test_port() {
@@ -476,7 +577,7 @@ async fn run_tcp_probe(
     };
     let password = uuid::Uuid::new_v4().simple().to_string();
     let Some(config) = server.diagnosis_config(proxy, &password, target) else { return Ok(unavailable) };
-    if interruption.has_changed().unwrap_or(true) || !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+    if interruption.stopped() || !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Ok(unavailable);
     }
 
@@ -510,7 +611,7 @@ async fn run_tcp_probe(
         } => result,
     };
     core.kill_and_reap().await?;
-    Ok(result)
+    Ok(if interruption.stopped() { unavailable } else { result })
 }
 
 fn start_test_core(
@@ -660,7 +761,9 @@ mod tests {
             };
             let server = Server::Generated { node: Box::new(node), core, approved_authorities: false };
             let bin = cores::binary_path(&cache, core);
-            let (_stop, interruption) = watch::channel(Interruption::Stopped);
+            let (_stop, shared) = watch::channel(Interruption::Stopped);
+            let (_vpn, activation) = watch::channel(());
+            let interruption = TcpInterruption { shared, activation };
             let (_caller, cancelled) = oneshot::channel();
             let probe = run_diagnosis(&server, &bin, runtime.path(), target, interruption, cancelled);
             let refusal = async { tls_refusal(upstream.accept().await.unwrap().0).await };
@@ -701,11 +804,53 @@ mod tests {
             profile: format!("proxies: [{{name: Test, type: socks5, server: 127.0.0.1, port: {port}}}]").into(),
         };
         let bin = cores::binary_path(&cache, server.core());
-        let (_stop, interruption) = watch::channel(Interruption::Stopped);
+        let (_stop, shared) = watch::channel(Interruption::Stopped);
+        let (_vpn, activation) = watch::channel(());
+        let interruption = TcpInterruption { shared, activation };
         let (_caller, cancelled) = oneshot::channel();
         let result = run_diagnosis(&server, &bin, runtime.path(), "127.0.0.2".parse().unwrap(), interruption, cancelled).await.unwrap();
         assert_eq!(result, NodeDiagnosis::empty(DiagnosisStatus::Refused));
         assert!(std::fs::read_dir(runtime.path()).unwrap().next().is_none());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn vpn_activation_cancels_pending_diagnosis_without_interrupting_udp() {
+        let data = tempfile::tempdir().unwrap();
+        let engine = Engine::new(data.path()).unwrap();
+        let profile = engine.add_profile("trojan://pw@127.0.0.1:443#Saved", None).await.unwrap();
+        // Reach DNS without installing or starting a helper.
+        let bin = cores::binary_path(&engine.paths.cores_dir(), CoreKind::Mihomo);
+        std::fs::write(bin, []).unwrap();
+        let mut resolving = false;
+        let check = engine.diagnose_node_on(&profile.id, "Saved", async {
+            resolving = true;
+            engine.set_tun_fd(Some(-1));
+            assert_eq!(engine.take_tun_fd(), Some(-1));
+            std::future::pending().await
+        });
+        let result = timeout(Duration::from_secs(1), check).await.unwrap();
+        assert!(resolving);
+        assert_eq!(result, NodeDiagnosis::empty(DiagnosisStatus::Unavailable));
+
+        let Ok((lock, udp)) = engine.begin_probe() else { panic!("diagnosis still holds the probe lock") };
+        engine.set_tun_fd(Some(-1));
+        assert!(!udp.has_changed().unwrap());
+        drop(lock);
+        assert!(engine.begin_tcp_probe().is_none());
+        assert_eq!(engine.take_tun_fd(), Some(-1));
+        assert!(engine.begin_tcp_probe().is_some());
+    }
+
+    #[test]
+    fn xray_udp_opt_out_still_allows_tcp_checks() {
+        let mut node = kova_core::links::parse_link("trojan://pw@127.0.0.1:443#Saved").unwrap();
+        node.udp = false;
+        let server = Server::generated(node.clone(), CorePreference::Xray, false).unwrap();
+        assert!(server.can_probe(false));
+        assert!(!server.can_probe(true));
+        node.tls.as_mut().unwrap().insecure = true;
+        assert!(Server::generated(node, CorePreference::Xray, false).is_none());
     }
 
     #[tokio::test]

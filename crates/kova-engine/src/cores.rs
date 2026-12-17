@@ -385,6 +385,13 @@ pub fn adopt_bundled(bundle_dir: &Path, cores_dir: &Path) -> Vec<String> {
         if !entry.path().is_file() || dest.exists() {
             continue;
         }
+        // A locked marker must never vouch for a mixed pair. Leave the gap
+        // for the original source and continue installing the executables.
+        if crate::geodata::FILES.iter().any(|f| name.eq_ignore_ascii_case(f))
+            && crate::geodata::invalidate_marker(cores_dir).is_err()
+        {
+            continue;
+        }
         if std::fs::create_dir_all(cores_dir).is_err() || std::fs::copy(entry.path(), &dest).is_err() {
             continue;
         }

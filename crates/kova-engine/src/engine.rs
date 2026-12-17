@@ -104,11 +104,13 @@ pub struct NodeView {
     pub port: u16,
     pub mihomo: bool,
     pub xray: bool,
+    /// Eligible for an isolated download under the profile and visibility settings.
+    pub speed_test: bool,
     pub link: Option<String>,
 }
 
 impl NodeView {
-    fn of(n: &Node) -> Self {
+    fn of(n: &Node, speed_test: bool) -> Self {
         Self {
             name: n.name.clone(),
             protocol: n.protocol_label(),
@@ -117,6 +119,7 @@ impl NodeView {
             port: n.port,
             mihomo: compat::supports(CoreKind::Mihomo, n),
             xray: compat::supports(CoreKind::Xray, n),
+            speed_test,
             link: kova_core::links::to_link(n),
         }
     }
@@ -292,6 +295,18 @@ enum Update {
     Profile { run: u64, fresh: Box<Fresh> },
 }
 
+/// Both generators fall back to direct routing without an outbound. Check the
+/// final plan, including servers lost to missing helpers during launch or reload.
+fn require_usable_server(nodes: &[Node], plan: &Plan) -> Result<()> {
+    // Planning records one drop per excluded node. Native Clash configs with
+    // provider-only groups bypass generated server lists entirely.
+    if plan.dropped.len() < nodes.len() {
+        return Ok(());
+    }
+    let reason = plan.dropped.first().map_or("the profile has no inline servers", |(_, reason)| reason.as_str());
+    Err(Error::Config(format!("No usable servers for {}. First reason: {reason}", plan.front.label())))
+}
+
 /// The Mihomo config for a profile: its own Clash config (`body`, with providers already
 /// localized) or one made from its servers. `sanitize`: for a Mihomo with more rights
 /// than the user, which gets the care the Kova service gives every config.
@@ -299,6 +314,7 @@ fn mihomo_config(format: Format, body: &str, nodes: &[Node], plan: &Plan, bridge
     let yaml = if format == Format::Clash {
         gen_mihomo::merge_clash(body, opts).map_err(|e| Error::Config(e.to_string()))?
     } else {
+        require_usable_server(nodes, plan)?;
         gen_mihomo::from_nodes(nodes, plan, bridges, opts)
     };
     if sanitize { gen_mihomo::sanitize_for_service(&yaml).map_err(|e| Error::Config(e.to_string())) } else { Ok(yaml) }
@@ -478,7 +494,7 @@ fn subscription_guard(ticket: &Weak<()>) -> impl Fn(&str) -> bool + Sync {
 
 /// Preserve the original parser and trust stripping for single-address profiles.
 /// With alternatives, skip unusable responses and keep trying.
-fn parse_update(mut sub: fetch::Subscription, fallback: Option<(CorePreference, &str)>) -> Result<(fetch::Subscription, subscription::Parsed)> {
+fn parse_update(mut sub: fetch::Subscription, fallback: Option<(CorePreference, &str, &Path)>) -> Result<(fetch::Subscription, subscription::Parsed)> {
     let mut parsed = subscription::parse(&sub.body)?;
     if let Some((_, stripped)) = subscription::without_xray_certificate_authorities(&sub.body, parsed.format) {
         sub.body = stripped;
@@ -486,24 +502,80 @@ fn parse_update(mut sub: fetch::Subscription, fallback: Option<(CorePreference, 
             parsed = subscription::parse(&sub.body)?;
         }
     }
-    let Some((core, primary)) = fallback else { return Ok((sub, parsed)) };
+    let Some((core, primary, cores_dir)) = fallback else { return Ok((sub, parsed)) };
     let core = effective_core(core);
-    let usable = |node: &Node| {
-        if (node.server.trim().is_empty() || node.port == 0) && !matches!(node.protocol, kova_core::model::Protocol::XrayOutbound { .. }) {
-            return false;
-        }
-        match core {
-            CorePreference::Auto => [CoreKind::Mihomo, CoreKind::Xray, CoreKind::Shoes].into_iter().any(|kind| compat::supports(kind, node)),
-            CorePreference::Mihomo => compat::supports(CoreKind::Mihomo, node),
-            CorePreference::Xray => compat::supports(CoreKind::Xray, node),
-        }
-    };
-    if parsed.nodes.iter().any(usable)
+    if parsed.format == Format::Clash {
+        // The node parser alone doesn't check the whole YAML document. Exercise
+        // the same merge and sanitization without user rules, files or downloads.
+        let opts = RuntimeOptions {
+            secret: "validation-only-0000".into(),
+            presets: Vec::new(),
+            apply_rules_to_clash_profiles: false,
+            without_geodata: true,
+            ..Default::default()
+        };
+        gen_mihomo::merge_clash(&sub.body, &opts)
+            .and_then(|merged| gen_mihomo::sanitize_for_service(&merged))
+            .map_err(|e| Error::Config(e.to_string()))?;
+    }
+    if has_update_server(&parsed.nodes, core, cores_dir)
         || (parsed.format == Format::Clash && core != CorePreference::Xray && has_subscription_provider(&sub.body, primary))
     {
         return Ok((sub, parsed));
     }
     Err(subscription::ParseError::Empty.into())
+}
+
+/// Only helpers that launch can actually use count towards a fallback.
+/// The front core can be installed separately. Shoes installs on demand,
+/// whereas launch drops Xray bridges if the sidecar is missing.
+fn has_update_server(nodes: &[Node], core: CorePreference, cores_dir: &Path) -> bool {
+    let plan = compat::plan(nodes, core);
+    let mut skipped: std::collections::HashSet<_> = plan.dropped.iter().map(|(name, _)| name).collect();
+    if plan.needs_sidecar() && !cores::binary_path(cores_dir, CoreKind::Xray).is_file() {
+        skipped.extend(&plan.bridged);
+    }
+    if !plan.shoes.is_empty() && !cores::available(CoreKind::Shoes) && !cores::binary_path(cores_dir, CoreKind::Shoes).is_file() {
+        skipped.extend(&plan.shoes);
+    }
+    let mut usable = false;
+    for node in nodes {
+        if skipped.contains(&node.name) {
+            continue;
+        }
+        let endpoint = !node.server.trim().is_empty() && node.port != 0;
+        // Xray loads every generated outbound, even if a different server
+        // is selected. One invalid raw entry can prevent the whole core starting.
+        if let kova_core::model::Protocol::XrayOutbound { kind, raw } = &node.protocol {
+            let valid = match kind.as_str() {
+                "masque" => valid_masque_endpoint(&raw["settings"], node),
+                "vless" | "vmess" | "trojan" | "shadowsocks" | "socks" | "http" | "wireguard" | "hysteria" => endpoint,
+                _ => false,
+            };
+            if !valid {
+                return false;
+            }
+        }
+        usable |= endpoint;
+    }
+    usable
+}
+
+/// The generic Xray parser also reads servers[0] and vnext[0]. MASQUE needs
+/// the endpoint directly in settings, matching the server used for routing.
+fn valid_masque_endpoint(settings: &serde_json::Value, node: &Node) -> bool {
+    use kova_core::lookup::{Query, authority};
+
+    let Some(address) = settings["address"].as_str() else { return false };
+    let port = &settings["port"];
+    let port = port.as_u64().and_then(|n| u16::try_from(n).ok()).or_else(|| port.as_str()?.parse().ok());
+    if node.port == 0 || port != Some(node.port) || address != node.server || address.trim() != address {
+        return false;
+    }
+    if let Some(ip) = address.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    matches!(Query::parse(&authority(address, node.port)), Some(Query::Address { .. }))
 }
 
 /// A Clash subscription can consist entirely of providers. Inspect their definitions
@@ -678,6 +750,8 @@ pub struct Engine {
     speed_runs: std::sync::Mutex<udp::SpeedRuns>,
     udp_test: Arc<Mutex<()>>,
     udp_interrupt: watch::Sender<udp::Interruption>,
+    /// Android VPN activation interrupts HTTPS checks but allows ongoing UDP tests.
+    tcp_interrupt: watch::Sender<()>,
     /// Android: the DNS servers of the network the phone is on (see `set_network_dns`).
     network_dns: std::sync::RwLock<Vec<String>>,
     /// The kill switch is holding: the connection dropped and the system proxy stays on
@@ -1104,6 +1178,7 @@ impl Engine {
         }
         remove_stale_scratch(&paths.runtime_dir(), ".update.");
         remove_stale_scratch(&paths.runtime_dir(), ".udp-test.");
+        crate::geodata::migrate_custom_markers(&paths.cores_dir());
         let settings = Settings::load(&paths);
         let profiles = ProfileIndex::load(&paths);
         let (events, _) = broadcast::channel(2048);
@@ -1138,6 +1213,7 @@ impl Engine {
             speed_runs: Default::default(),
             udp_test: Arc::new(Mutex::new(())),
             udp_interrupt: watch::channel(udp::Interruption::Stopped).0,
+            tcp_interrupt: watch::channel(()).0,
             network_dns: Default::default(),
             holding: Default::default(),
             held_tun: Default::default(),
@@ -1157,7 +1233,9 @@ impl Engine {
     pub fn set_tun_fd(&self, fd: Option<i32>) {
         let mut current = self.tun_fd.lock().unwrap();
         if fd.is_some() {
-            self.interrupt_node_speeds(None);
+            // Serialize activation with the last check before publishing a speed row.
+            let _runs = self.speed_runs.lock().unwrap();
+            self.tcp_interrupt.send_replace(());
         }
         *current = fd;
     }
@@ -1220,7 +1298,9 @@ impl Engine {
         if new.kill_switch && !s.kill_switch {
             self.udp_interrupt.send_replace(udp::Interruption::KillSwitch);
         }
-        if new.active_profile != s.active_profile || new.core.anti_dpi != s.core.anti_dpi || new.core.tun.enabled != s.core.tun.enabled {
+        if new.active_profile != s.active_profile || new.core.anti_dpi != s.core.anti_dpi || new.core.tun.enabled != s.core.tun.enabled
+            || new.core.hidden_countries != s.core.hidden_countries || new.core.hidden_protocols != s.core.hidden_protocols
+        {
             self.interrupt_node_speeds(None);
         } else if new.combined_skip != s.combined_skip {
             self.interrupt_node_speeds(Some(COMBINED));
@@ -1436,13 +1516,16 @@ impl Engine {
             self.apply_network_choice(false).await;
         }
         if !self.status().running {
-            // A core left for direct connections takes no changes: any to the core's options
-            // but the mode (TUN, LAN sharing, ...), or turning keeping it off, ends it.
-            if drain::differ_beyond_mode(&old.core, &new.core) || (old.keep_direct && !new.keep_direct) {
-                self.end_draining().await;
+            // A launch may already have copied the old settings. Wait for it to
+            // publish its run before deciding there is no live change to apply.
+            let mut run = self.run.lock().await;
+            if run.is_none() {
+                if drain::differ_beyond_mode(&old.core, &new.core) || (old.keep_direct && !new.keep_direct) {
+                    self.stop_draining(&mut run).await;
+                }
+                self.set_status(|s| s.mixed_port = new.core.mixed_port);
+                return geodata_error.map_or(Ok(()), Err);
             }
-            self.set_status(|s| s.mixed_port = new.core.mixed_port);
-            return geodata_error.map_or(Ok(()), Err);
         }
         let proxy_changed = old.system_proxy != new.system_proxy || old.proxy_bypass != new.proxy_bypass;
         // Settings that need lists the installed files don't have must not cost the
@@ -1760,27 +1843,35 @@ impl Engine {
                 return Err(Error::Other("The profile changed during the update".into()));
             }
             self.pending_updates.lock().unwrap().remove(id);
-            let (sub, parsed) = result.inspect_err(|_| {
+            let record_failure = |_: &Error| {
                 let mut failures = self.update_failures.lock().unwrap();
                 let f = failures.entry(id.to_string()).or_default();
                 *f = (f.0.saturating_add(1), now());
-            })?;
-            self.interrupt_node_speeds(Some(id));
-            self.paths.write_body(id, &sub.body)?;
+            };
+            let (sub, parsed) = result.inspect_err(record_failure)?;
+            let previous = e.clone();
             e.format = parsed.format;
             e.node_count = parsed.nodes.len();
             e.updated_at = now();
-            let usage = sub.usage.as_ref().filter(|_| sub.complete_usage);
-            self.history.record_usage(history_generation, id, e.updated_at, usage);
             e.usage = sub.usage.or(e.usage.take());
             e.warnings = parsed.warnings;
-            e.support_url = sub.support_url.or(e.support_url.take());
-            // The provider withdraws a message by no longer sending it.
+            // A missing or rejected link withdraws the previous provider link.
+            e.support_url = sub.support_url;
             e.announce = sub.announce;
+            e.sanitize_metadata();
+            let updated = e.clone();
+            if let Err(error) = idx.save_update(&self.paths, id, &sub.body) {
+                *idx.get_mut(id).expect("profile still locked") = previous;
+                record_failure(&error);
+                return Err(error);
+            }
+            self.interrupt_node_speeds(Some(id));
+            let usage = updated.usage.as_ref().filter(|_| sub.complete_usage);
+            self.history.record_usage(history_generation, id, updated.updated_at, usage);
             self.update_failures.lock().unwrap().remove(id);
-            e.clone()
+            updated
         };
-        self.save_profiles(Some(id))?;
+        self.profiles_changed(Some(id));
         self.reload_if_changed(id).await?;
         Ok(updated)
     }
@@ -1813,12 +1904,13 @@ impl Engine {
             return parse_update(sub, None);
         }
         let addresses = subscription_addresses(url, backup_urls)?;
+        let cores_dir = self.paths.cores_dir();
         let origin = addresses[0].origin();
         for address in addresses {
             let same = address.origin() == origin;
             let (headers, device) = if same { (own_headers.as_slice(), device.as_str()) } else { (&[][..], "") };
             let result = self.fetch_update_address(address.as_str(), *via_proxy, headers, device, ticket).await;
-            if let Ok(update) = result.and_then(|sub| parse_update(sub, Some((p.core, url)))) {
+            if let Ok(update) = result.and_then(|sub| parse_update(sub, Some((p.core, url, &cores_dir)))) {
                 return Ok(update);
             }
         }
@@ -1915,13 +2007,22 @@ impl Engine {
             let mut idx = self.profiles.write().unwrap();
             let p = idx.get_mut(id).ok_or_else(|| Error::Other("profile not found".into()))?;
             // Check the final pair together, before even a name or core change takes effect.
-            if let Source::Remote { url, backup_urls, .. } = &p.source
+            let previous = p.clone();
+            if let Source::Remote { url, backup_urls, headers, user_agent, .. } = &mut p.source
                 && (patch.url.is_some() || patch.backup_urls.is_some())
             {
                 let primary = patch.url.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(url);
-                subscription_addresses(primary, patch.backup_urls.as_deref().unwrap_or(backup_urls))?;
+                let addresses = subscription_addresses(primary, patch.backup_urls.as_deref().unwrap_or(backup_urls))?;
+                if primary != url.as_str() {
+                    if !reqwest::Url::parse(url).is_ok_and(|old| old.origin() == addresses[0].origin()) {
+                        // Only explicit replacements below belong to the new origin.
+                        headers.clear();
+                        *user_agent = None;
+                    }
+                    p.support_url = None;
+                    *url = primary.to_string();
+                }
             }
-            let previous = p.clone();
             if let Some(n) = patch.name.filter(|n| !n.trim().is_empty()) {
                 p.name = n.trim().to_string();
             }
@@ -1929,12 +2030,9 @@ impl Engine {
             if let Some(c) = patch.core {
                 p.core = c;
             }
-            if let Source::Remote { url, backup_urls, user_agent, update_hours, via_proxy, headers } = &mut p.source {
+            if let Source::Remote { backup_urls, user_agent, update_hours, via_proxy, headers, .. } = &mut p.source {
                 if let Some(h) = patch.headers {
                     *headers = h.into_iter().map(|h| crate::store::Header { name: h.name.trim().into(), value: h.value.trim().into() }).collect();
-                }
-                if let Some(u) = patch.url.filter(|u| !u.trim().is_empty()) {
-                    *url = u.trim().to_string();
                 }
                 if let Some(addresses) = patch.backup_urls {
                     *backup_urls = addresses.into_iter().map(|s| s.trim().to_string()).collect();
@@ -1949,6 +2047,7 @@ impl Engine {
                     *via_proxy = v;
                 }
             }
+            p.sanitize_metadata();
             let updated = p.clone();
             if let Err(error) = idx.save(&self.paths) {
                 *idx.get_mut(id).expect("profile still locked") = previous;
@@ -2069,6 +2168,7 @@ impl Engine {
                 self.paths.approve_xray_body(&id, incoming)?;
             }
             let mut p = bp.profile;
+            p.sanitize_metadata();
             let old = std::mem::replace(&mut p.id, id.clone());
             ids.insert(old, id);
             let mut profiles = self.profiles.write().unwrap();
@@ -2615,7 +2715,7 @@ impl Engine {
     }
 
     pub fn profile_nodes(&self, id: &str) -> Result<Vec<NodeView>> {
-        Ok(self.stored_profile_nodes(id)?.iter().map(NodeView::of).collect())
+        self.probe_node_views(id)
     }
 
     fn stored_profile_nodes(&self, id: &str) -> Result<Vec<Node>> {
@@ -3077,6 +3177,41 @@ impl Engine {
         }
     }
 
+    /// Remember the run that requested TUN, even if TUN failed to come up.
+    /// Elevation and service readiness can take a while. Leave the watchdog
+    /// and user disconnects free to take the run down during setup.
+    #[cfg(any(windows, test))]
+    pub async fn repair_service<T>(&self, setup: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        let epoch = self.stop_epoch();
+        let original = {
+            let mut run = self.run.lock().await;
+            self.stop_draining(&mut run).await;
+            let id = run.as_ref().map(|r| r.id).filter(|_| self.settings().core.tun.enabled);
+            if id.is_some() {
+                self.invalidate_node_checks();
+            }
+            id
+        };
+        let result = setup.await?;
+        if let Some(id) = original {
+            let run = self.run.lock().await;
+            if self.stop_epoch() != epoch || !self.settings().core.tun.enabled {
+                return Ok(result);
+            }
+            // The watchdog may have removed the original run during setup.
+            // Leave any replacement alone.
+            match run.as_ref() {
+                Some(r) if r.id == id => self.restart_locked_at(run, epoch).await?,
+                None => {
+                    drop(run);
+                    self.start_at(epoch).await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+
     /// Re-apply config. The system proxy stays pointed at us across the short gap.
     pub async fn restart(&self) -> Result<()> {
         self.restart_at(self.stop_epoch()).await
@@ -3476,6 +3611,7 @@ impl Engine {
         let asset_env: [(&str, &Path); 1] = [("XRAY_LOCATION_ASSET", cores_dir.as_path())];
 
         if plan.front == CoreKind::Xray {
+            require_usable_server(&nodes, &plan)?;
             if opts.tun.enabled {
                 opts.tun.enabled = false;
                 warning = Some("TUN mode needs the Mihomo core; this profile runs on Xray only".to_string());
@@ -4167,6 +4303,8 @@ impl Engine {
             return None;
         }
         let r = guard.take()?;
+        // Background checks outlive the watchdog and own a clone of the old API.
+        self.invalidate_node_checks();
         let settings = self.settings();
         let kill_switch = settings.kill_switch;
         // One brought back with TUN counts as having had it, also when that is what failed.
@@ -4781,6 +4919,49 @@ fn shoes_drop_reason(available: bool, failure: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Engine, parse_log, live_favorites, shoes_drop_reason};
+
+    #[test]
+    fn generated_profiles_need_a_server_after_core_and_helper_selection() {
+        use super::{Bridges, CorePreference, Format, RuntimeOptions, compat, mihomo_config, require_usable_server, subscription};
+
+        let opts = RuntimeOptions::default();
+        let generate = |nodes: &[super::Node], plan: &super::Plan| {
+            mihomo_config(Format::Links, "", nodes, plan, &Bridges::new(), &opts, false)
+        };
+        let link = "masque://edge.example:443?headers=%7B%22Authorization%22%3A%22Basic%20dTpw%22%7D";
+        let nodes = subscription::parse(link).unwrap().nodes;
+        assert!(generate(&nodes, &compat::plan(&nodes, CorePreference::Mihomo)).is_err());
+        assert!(require_usable_server(&nodes, &compat::plan(&nodes, CorePreference::Xray)).is_ok());
+
+        // Auto keeps the original plan for live reload, including missing helpers.
+        let mut plan = compat::plan(&nodes, CorePreference::Auto);
+        let missing = plan.bridged.pop().unwrap();
+        plan.dropped.push((missing, "needs Xray".into()));
+        assert!(generate(&nodes, &plan).unwrap_err().to_string().contains("needs Xray"));
+
+        let mixed = subscription::parse(&format!("{link}\ntrojan://pw@other.example:443#Other")).unwrap().nodes;
+        let yaml = generate(&mixed, &plan).unwrap();
+        let parsed = subscription::parse(&yaml).unwrap();
+        assert_eq!(parsed.nodes.len(), 1);
+        assert_eq!(parsed.nodes[0].name, "Other");
+
+        let native = subscription::parse("mierus://u:p@h?profile=M&port=443&protocol=TCP").unwrap().nodes;
+        assert!(require_usable_server(&native, &compat::plan(&native, CorePreference::Xray)).is_err());
+    }
+
+    #[test]
+    fn native_clash_providers_and_explicit_direct_do_not_need_generated_servers() {
+        use super::{Bridges, CorePreference, Format, RuntimeOptions, compat, mihomo_config, subscription};
+
+        for body in [
+            "proxy-providers:\n  sub: {type: file, path: sub.yaml}\nproxy-groups:\n  - {name: Main, type: select, use: [sub]}\n",
+            "proxies:\n  - {name: Local, type: direct}\nrules:\n  - MATCH,DIRECT\n",
+        ] {
+            let nodes = subscription::parse(body).unwrap().nodes;
+            let plan = compat::plan(&nodes, CorePreference::Auto);
+            mihomo_config(Format::Clash, body, &nodes, &plan, &Bridges::new(), &RuntimeOptions::default(), false).unwrap();
+        }
+    }
 
     #[test]
     fn confirms_fake_ip_from_the_merged_mihomo_config() {
@@ -5474,6 +5655,256 @@ rules:
 }
 
 #[cfg(test)]
+mod subscription_tests {
+    use super::update_tests::{set, site};
+    use super::{Engine, ProfileIndex, ProfilePatch, Source, update_retry_delay};
+    use crate::store::Header;
+
+    const FIRST: &str = "trojan://pw@a.example:443#First";
+    const SECOND: &str = "trojan://pw@b.example:443#Second";
+
+    #[tokio::test]
+    async fn primary_credentials_follow_only_the_same_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", FIRST);
+        let id = e.add_profile(&format!("{base}/sub"), None).await.unwrap().id;
+        for other in ["http://sub.example:443/b", "https://other.example/b", "https://sub.example:444/b"] {
+            let patch = ProfilePatch {
+                url: Some("https://sub.example/a".into()),
+                headers: Some(vec![Header { name: "X-Token".into(), value: "private".into() }]),
+                user_agent: Some("private-agent".into()),
+                ..Default::default()
+            };
+            e.edit_profile(&id, patch).await.unwrap();
+            let patch = ProfilePatch { url: Some("https://SUB.example:443/b".into()), ..Default::default() };
+            let same = e.edit_profile(&id, patch).await.unwrap();
+            assert!(matches!(same.source, Source::Remote { headers, user_agent: Some(ua), .. }
+                if headers.len() == 1 && ua == "private-agent"));
+            let patch = ProfilePatch { url: Some(other.into()), ..Default::default() };
+            let changed = e.edit_profile(&id, patch).await.unwrap();
+            assert!(matches!(&changed.source, Source::Remote { headers, user_agent: None, .. } if headers.is_empty()));
+            assert_eq!(ProfileIndex::load(&e.paths).profiles[0], changed);
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_skips_unmergeable_clash_and_invalid_masque_endpoints() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", FIRST);
+        let id = e.add_profile(&format!("{base}/sub"), None).await.unwrap().id;
+        let patch = ProfilePatch { backup_urls: Some(vec![format!("{base}/backup")]), ..Default::default() };
+        e.edit_profile(&id, patch).await.unwrap();
+        set(&pages, "/backup", SECOND);
+
+        let clash = "proxies:\n  - {name: A, type: trojan, server: a.example, port: 443, password: pw}\n";
+        // The node parser sees a valid server. The merge detects the conflicting keys.
+        let conflict = format!("{clash}listeners:\n  - {{name: A, NAME: B}}\n");
+        assert_eq!(super::subscription::parse(&conflict).unwrap().nodes.len(), 1);
+        set(&pages, "/sub", conflict);
+        e.update_profile(&id).await.unwrap();
+        assert_eq!(e.profile_content(&id).unwrap(), SECOND);
+
+        // Only file presence is consulted. No core is started during validation.
+        std::fs::write(e.paths.cores_dir().join(super::cores::binary_name(super::CoreKind::Xray)), []).unwrap();
+        let masque = |settings| json!({"outbounds":[{"protocol":"masque", "settings":settings}]}).to_string();
+        for settings in [
+            json!({"port":443}), json!({"address":"a.example"}), json!({"address":" ", "port":443}),
+            json!({"address":"bad host", "port":443}), json!({"address":12, "port":443}),
+            json!({"address":"a.example", "port":0}), json!({"address":"a.example", "port":65536}),
+            json!({"servers":[{"address":"a.example", "port":443}]}),
+        ] {
+            set(&pages, "/sub", masque(settings));
+            e.update_profile(&id).await.unwrap();
+            assert_eq!(e.profile_content(&id).unwrap(), SECOND);
+        }
+        for valid in [clash.to_string(), masque(json!({"address":"2001:db8::1", "port":443}))] {
+            set(&pages, "/sub", valid.clone());
+            e.update_profile(&id).await.unwrap();
+            assert_eq!(e.profile_content(&id).unwrap(), valid);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn auto_fallback_requires_a_usable_server_after_helper_selection() {
+        use super::{CoreKind, cores};
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        let xray = "vless://id@x.example:443?type=xhttp&path=/x#Xray";
+        // An initial import can precede installation of the cores.
+        set(&pages, "/first", xray);
+        e.add_profile(&format!("{base}/first"), None).await.unwrap();
+        set(&pages, "/sub", FIRST);
+        let id = e.add_profile(&format!("{base}/sub"), None).await.unwrap().id;
+        let patch = ProfilePatch { backup_urls: Some(vec![format!("{base}/mirror")]), ..Default::default() };
+        let saved = e.edit_profile(&id, patch).await.unwrap();
+        pages.lock().unwrap().remove("/sub");
+        set(&pages, "/mirror", xray);
+        assert!(e.update_profile(&id).await.is_err());
+        assert_eq!(e.profile_content(&id).unwrap(), FIRST);
+        assert_eq!(e.profiles().into_iter().find(|p| p.id == id).unwrap(), saved);
+
+        let mixed = format!("{xray}\n{SECOND}");
+        set(&pages, "/mirror", mixed.clone());
+        e.update_profile(&id).await.unwrap();
+        assert_eq!(e.profile_content(&id).unwrap(), mixed);
+
+        std::fs::write(e.paths.cores_dir().join(cores::binary_name(CoreKind::Xray)), []).unwrap();
+        for bad in [
+            r#"{"outbounds":[{"protocol":"bogus"}]}"#,
+            r#"{"outbounds":[{"protocol":"bogus","settings":{"address":"x.example","port":443}}]}"#,
+            r#"{"outbounds":[{"protocol":"hysteria"}]}"#,
+            r#"{"outbounds":[{"protocol":"trojan","settings":{"address":"a.example","port":443,"password":"pw"}},{"protocol":"bogus"}]}"#,
+        ] {
+            set(&pages, "/mirror", bad);
+            assert!(e.update_profile(&id).await.is_err());
+            assert_eq!(e.profile_content(&id).unwrap(), mixed);
+        }
+        set(&pages, "/mirror", xray);
+        e.update_profile(&id).await.unwrap();
+        assert_eq!(e.profile_content(&id).unwrap(), xray);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mixed_fallback_checks_every_raw_outbound_that_will_run() {
+        use super::{CoreKind, CorePreference, cores, has_update_server, subscription};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let native = json!({"protocol":"trojan", "settings":{"address":"a.example", "port":443, "password":"pw"}});
+        let mixed = |raw| subscription::parse(&json!({"outbounds":[native, raw]}).to_string()).unwrap().nodes;
+        let auto = |nodes: &[super::Node]| has_update_server(nodes, CorePreference::Auto, dir.path());
+        let unknown = mixed(json!({"protocol":"bogus", "settings":{"address":"x.example", "port":443}}));
+        assert_eq!(unknown.len(), 2);
+        // No sidecar, so only the native server reaches the generated config.
+        assert!(auto(&unknown));
+        std::fs::write(dir.path().join(cores::binary_name(CoreKind::Xray)), []).unwrap();
+        let malformed = mixed(json!({"protocol":"masque", "settings":{"port":443}}));
+        let valid = mixed(json!({"protocol":"masque", "settings":{"address":"x.example", "port":443}}));
+        for core in [CorePreference::Auto, CorePreference::Xray] {
+            assert!(!has_update_server(&unknown, core, dir.path()));
+            assert!(!has_update_server(&malformed, core, dir.path()));
+            assert!(has_update_server(&valid, core, dir.path()));
+        }
+        assert!(has_update_server(&unknown, CorePreference::Mihomo, dir.path()));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn fallback_allows_installed_or_on_demand_shoes() {
+        use super::{CoreKind, CorePreference, cores, has_update_server, subscription};
+
+        let dir = tempfile::tempdir().unwrap();
+        let nodes = subscription::parse("naive+https://user:pw@a.example:443#N").unwrap().nodes;
+        let usable = || has_update_server(&nodes, CorePreference::Auto, dir.path());
+        assert_eq!(usable(), cores::available(CoreKind::Shoes));
+        std::fs::write(dir.path().join(cores::binary_name(CoreKind::Shoes)), []).unwrap();
+        assert!(usable());
+        assert!(!has_update_server(&nodes, CorePreference::Mihomo, dir.path()));
+    }
+
+    #[tokio::test]
+    async fn provider_links_are_withdrawn_and_checked_against_unused_mirrors() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        let link = "https://provider.example/help";
+        let mirror = "https://mirror.example/sub?token=backup-secret";
+        let body = format!("#support-url: {link}\n{FIRST}");
+        set(&pages, "/sub", body.clone());
+        let p = e.add_profile(&format!("{base}/sub"), None).await.unwrap();
+        assert_eq!(p.support_url.as_deref(), Some(link));
+        let patch = ProfilePatch { backup_urls: Some(vec![mirror.into()]), ..Default::default() };
+        e.edit_profile(&p.id, patch).await.unwrap();
+        set(&pages, "/sub", SECOND);
+        assert!(e.update_profile(&p.id).await.unwrap().support_url.is_none());
+        set(&pages, "/sub", body.clone());
+        assert_eq!(e.update_profile(&p.id).await.unwrap().support_url.as_deref(), Some(link));
+        let reflected = "https://MIRROR.example:443/sub?token=backup-secret#help";
+        set(&pages, "/sub", format!("#profile-web-page-url: {reflected}\n#announce: Try {reflected} instead\n{FIRST}"));
+        let updated = e.update_profile(&p.id).await.unwrap();
+        assert!(updated.support_url.is_none() && updated.announce.is_none());
+        assert_eq!(ProfileIndex::load(&e.paths).profiles[0], updated);
+        set(&pages, "/sub", body);
+        e.update_profile(&p.id).await.unwrap();
+        let patch = ProfilePatch { url: Some(format!("{base}/other")), ..Default::default() };
+        assert!(e.edit_profile(&p.id, patch).await.unwrap().support_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_scrubs_legacy_link_errors_and_reflected_mirrors_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", FIRST);
+        e.add_profile(&format!("{base}/sub"), None).await.unwrap();
+        let mut backup = crate::backup::read(&e.export_backup(None).unwrap(), None).unwrap();
+        let p = &mut backup.profiles[0].profile;
+        let Source::Remote { backup_urls, .. } = &mut p.source else { unreachable!() };
+        let mirror = "https://mirror.example/private-path";
+        backup_urls.push(mirror.into());
+        p.name = format!("New subscription {mirror}");
+        p.support_url = Some(mirror.into());
+        p.announce = Some(format!("Try {mirror} instead"));
+        let valid = "Line 4: invalid SOCKS link: bad port";
+        p.warnings = vec!["socks://user:private@host:x: invalid SOCKS link: bad port `x`".into(), valid.into()];
+
+        let restored = Engine::new(dir.path().join("restored")).unwrap();
+        assert_eq!(restored.import_backup(backup, false).await.unwrap(), (1, 0));
+        let p = &restored.profiles()[0];
+        assert_eq!(p.name, "127.0.0.1");
+        assert!(p.support_url.is_none() && p.announce.is_none());
+        assert_eq!(p.warnings, ["Invalid share link", valid]);
+        assert_eq!(ProfileIndex::load(&restored.paths).profiles[0], *p);
+    }
+
+    #[tokio::test]
+    async fn index_failure_rolls_back_the_download_and_delays_retry() {
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let (base, pages) = site().await;
+        set(&pages, "/sub", FIRST);
+        let id = e.add_profile(&format!("{base}/sub"), None).await.unwrap().id;
+        e.profiles.write().unwrap().get_mut(&id).unwrap().updated_at = 0;
+        let previous = e.profiles();
+        let path = e.paths.profile_body(&id);
+        let bytes = fs::read(&path).unwrap();
+        set(&pages, "/sub", format!("#support-url: https://provider.example/new\n#subscription-userinfo: upload=1; download=2; total=50\n{SECOND}"));
+        let index = e.paths.profiles_index();
+        fs::remove_file(&index).unwrap();
+        fs::create_dir(&index).unwrap();
+        assert!(e.update_profile(&id).await.is_err());
+        assert_eq!(e.profiles(), previous);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let (count, at) = e.update_failures.lock().unwrap()[&id];
+        assert_eq!(count, 1);
+        assert!(e.profiles_due_at(at).is_empty());
+        assert_eq!(e.profiles_due_at(at + update_retry_delay(count, 12)), std::slice::from_ref(&id));
+
+        fs::remove_file(&path).unwrap();
+        assert!(e.update_profile(&id).await.is_err());
+        assert!(!path.exists());
+        assert_eq!(e.profiles(), previous);
+        assert_eq!(e.update_failures.lock().unwrap()[&id].0, 2);
+        fs::remove_dir(&index).unwrap();
+        e.update_profile(&id).await.unwrap();
+        assert!(e.update_failures.lock().unwrap().is_empty());
+        assert_eq!(ProfileIndex::load(&e.paths).profiles, e.profiles());
+    }
+}
+
+#[cfg(test)]
 mod update_tests {
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -5551,6 +5982,86 @@ mod update_tests {
             Ok((run, kova_core::compat::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }))
         };
         e.start_with(e.stop_epoch(), |_| launch).await
+    }
+
+    #[tokio::test]
+    async fn stall_setting_saved_during_launch_is_applied_to_the_published_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        fake_start(&e, false, false, None).await.unwrap();
+
+        // Stage the old launch just before it publishes under the run lock.
+        let mut run = e.run.lock().await;
+        let launched = run.take().unwrap();
+        e.set_status(|s| { s.running = false; s.busy = true; });
+        let mut save = std::pin::pin!(e.apply_settings(|s| s.core.switch_on_stall = true));
+        assert!(futures_util::poll!(save.as_mut()).is_pending());
+        assert!(e.settings().core.switch_on_stall);
+        *run = Some(launched);
+        e.set_status(|s| { s.running = true; s.busy = false; });
+        drop(run);
+
+        // A restart is required to allocate listeners. This fixture has no
+        // profile, so launch stops before looking for a core.
+        assert_eq!(save.await.unwrap_err().to_string(), "Add a profile first");
+        assert!(!e.status().running);
+    }
+
+    #[tokio::test]
+    async fn repair_retries_requested_tun_even_after_watchdog_teardown() {
+        for dropped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let e = kill_switched(dir.path());
+            e.settings.write().unwrap().kill_switch = false;
+            e.settings.write().unwrap().core.tun.enabled = true;
+            // The local fallback can be running without the requested TUN.
+            fake_start(&e, true, !dropped, None).await.unwrap();
+            let id = e.run_id().await.unwrap();
+            let result = e.repair_service(async {
+                assert!(e.run.try_lock().is_ok(), "setup must allow disconnects");
+                if dropped {
+                    e.take_down(id, "service stopped".into()).await;
+                    assert!(!e.status().running);
+                }
+                Ok(())
+            }).await;
+            // Both paths must reach launch, which needs a profile.
+            assert_eq!(result.unwrap_err().to_string(), "Add a profile first");
+        }
+    }
+
+    #[tokio::test]
+    async fn repair_respects_disconnect_and_never_replaces_a_new_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        e.settings.write().unwrap().core.tun.enabled = true;
+        e.repair_service(async { Ok(()) }).await.unwrap();
+        fake_start(&e, true, false, None).await.unwrap();
+        let id = e.run_id().await.unwrap();
+        let failed = e.repair_service(async { Err::<(), _>(crate::Error::Other("setup failed".into())) }).await;
+        assert!(failed.is_err());
+        assert_eq!(e.run_id().await, Some(id));
+
+        e.repair_service(async {
+            e.settings.write().unwrap().core.tun.enabled = false;
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(e.run_id().await, Some(id));
+        e.settings.write().unwrap().core.tun.enabled = true;
+
+        let replacement = e.repair_service(async {
+            assert!(e.run.try_lock().is_ok());
+            e.take_down(id, "service stopped".into()).await;
+            fake_start(&e, true, false, None).await?;
+            Ok(e.run_id().await.unwrap())
+        }).await.unwrap();
+        assert_eq!(e.run_id().await, Some(replacement));
+
+        e.repair_service(async {
+            e.take_down(replacement, "service stopped".into()).await;
+            e.disconnect().await
+        }).await.unwrap();
+        assert!(!e.status().running);
     }
 
     #[cfg(windows)]
