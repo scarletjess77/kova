@@ -24,7 +24,8 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       startsWith(github.head_ref, 'release/')
     runs-on: windows-2025
-    timeout-minutes: 20
+    # Allow for 16-minute builds and slow initial CIM queries on hosted runners.
+    timeout-minutes: 30
     defaults:
       run:
         shell: pwsh
@@ -138,7 +139,7 @@ jobs:
           }
 
           function Get-KovaService {
-            Get-CimInstance -ClassName Win32_Service -Filter "Name = 'KovaService'" -OperationTimeoutSec 5
+            Get-CimInstance -ClassName Win32_Service -Filter "Name = 'KovaService'" -OperationTimeoutSec 60
           }
 
           function Test-Removed {
@@ -288,7 +289,7 @@ jobs:
             if (-not $running -or $running.State -ne 'Running' -or $running.ProcessId -eq 0) {
               throw 'The verified service did not reach Running.'
             }
-            $process = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($running.ProcessId)" -OperationTimeoutSec 5
+            $process = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $($running.ProcessId)" -OperationTimeoutSec 60
             if (-not $process -or $process.ExecutablePath -ne $serviceExe) {
               throw 'The service did not start the verified installed executable.'
             }
