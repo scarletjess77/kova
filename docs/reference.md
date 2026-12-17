@@ -159,9 +159,16 @@ The dialog has tabs:
 - **Another device**: shows a QR code and an address on your local network. A phone on the same Wi-Fi opens the page, pastes the subscription, and Kova adds it. The page works once and for 10 minutes. It is the default tab on Android TV.
 - **Name** (optional): taken from the subscription if empty.
 
-It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 subscriptions, and share links of `vless`, `vmess`, `trojan`, `ss`, `hysteria2` (`hy2`), `tuic`, `mierus`, `wireguard`, `anytls`, `socks` and `naive+https`. Kova also opens `kova://` links, which fill in this dialog; you still press **Import**.
+It understands Clash/Mihomo YAML, sing-box JSON, Xray JSON, WireGuard `.conf`, base64 subscriptions, and share links of `vless`, `vmess`, `trojan`, `ss`, `hysteria2` (`hy2`), `tuic`, `mierus`, `sudoku`, `wireguard`, `anytls`, `socks` and `naive+https`. Kova also opens `kova://` links, which fill in this dialog; you still press **Import**.
 
 Mieru import supports only simple `mierus://` links for Mihomo. Include a username, password and `profile`. Kova pairs each `port` with the `protocol` in the same position and creates one server per pair. For example, `port=443&port=8000-8010&protocol=TCP&protocol=UDP` creates two servers, one using TCP on port 443 and one using UDP on ports 8000–8010. Kova allows up to 64 port/transport pairs per link and 65,535 ports across all Mieru links in one import. Each port in a range counts separately, and repeated ports count again. Kova skips the entire link if adding it would exceed either limit. Omit `mtu` or set it to `0` or `1400`. Other MTU values and full `mieru://` links are unsupported.
+
+Kova imports Sudoku short links (`sudoku://`) only for Mihomo. Full Sudoku client configurations are unsupported. The part after `sudoku://` is JSON encoded as Base64URL without padding. It must include the host (`h`), numeric port (`p`) and shared key (`k`). The name (`n`) is optional. Kova ignores the local proxy port (`m`).
+
+- The cipher (`e`) can be `aes-128-gcm`, `chacha20-poly1305` or `none`. If `e` is omitted, empty (`""`) or set to `none`, Sudoku’s own encryption (AEAD) is disabled. HTTPS traffic stays encrypted.
+- Kova preserves the table mode (`a`), custom table (`t`) or rotating tables (`ts`) and HTTP masking settings.
+- Kova enables UDP and sets padding to 5–15. It turns on `enable-pure-downlink` unless the link enables packed downlink (`x`).
+- Each encoded payload can be up to 16 KiB, and each rotation can include up to 16 custom tables. All Sudoku links in one import can use up to 256 tables in total. Each server without rotation counts as one table. Kova skips the entire link if adding it would exceed any limit.
 
 A subscription must be at most 20 MB. When it comes from a link, Kova takes the name and update interval from the provider if given (default 12 hours).
 

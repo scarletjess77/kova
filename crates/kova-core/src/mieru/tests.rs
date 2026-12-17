@@ -83,7 +83,7 @@ fn rejects_invalid_authorities_and_counts_decoded_bytes() {
 fn each_port_number_has_at_most_five_digits() {
     for spec in ["000001", "000001-2", "1-000002", "00000000000000000000000001-9"] {
         let link = ONE.replace("443", spec);
-        assert!(matches!(subscription::parse(&link), Err(ParseError::Mieru(reason)) if reason.contains("invalid port")));
+        assert!(matches!(subscription::parse(&link), Err(ParseError::ShareLink { scheme: "Mieru", reason }) if reason.contains("invalid port")));
     }
     let node = parse_link(&ONE.replace("443", "00001-00002")).unwrap();
     assert_eq!(node.port, 1);
@@ -97,7 +97,7 @@ fn invalid_queries_reject_the_whole_line() {
         "profile=p&port=0&protocol=TCP", "profile=p&port=65536&protocol=TCP", "profile=p&port=443&protocol=tcp",
         "profile=p&port=443&protocol=QUIC", "profile=p&port=1&port=2&protocol=UDP", "profile=p&port=1&protocol=UDP&protocol=TCP",
     ] {
-        assert!(matches!(subscription::parse(&format!("mierus://u:p@h?{query}")), Err(ParseError::Mieru(_))));
+        assert!(matches!(subscription::parse(&format!("mierus://u:p@h?{query}")), Err(ParseError::ShareLink { scheme: "Mieru", .. })));
     }
     for extra in [
         "&profile=p", "&%70rofile=p", "&mtu=0&mtu=0", "&port=2-1&protocol=TCP", "&port=0-1&protocol=UDP",
@@ -126,7 +126,7 @@ fn sole_error_and_mixed_list_warnings_never_quote_secrets() {
         let raw = format!("# header\n\n  {link}\n # footer");
         for body in [&raw, &STANDARD.encode(&raw)] {
             let err = subscription::parse(body).unwrap_err();
-            assert!(matches!(err, ParseError::Mieru(_)));
+            assert!(matches!(err, ParseError::ShareLink { scheme: "Mieru", .. }));
             let message = err.to_string();
             assert!(message.starts_with("invalid Mieru link: "));
             assert!(message.contains(detail));
@@ -166,7 +166,7 @@ fn expansion_limits_apply_to_whole_lines_and_across_the_list() {
         format!("{full}&traffic-pattern={}", STANDARD.encode([8, 1].repeat(2048))),
     ] {
         let error = subscription::parse(&too_big).unwrap_err();
-        assert!(matches!(error, ParseError::Mieru(reason) if reason.starts_with("too many") || reason.starts_with("too much")));
+        assert!(matches!(error, ParseError::ShareLink { scheme: "Mieru", reason } if reason.starts_with("too many") || reason.starts_with("too much")));
     }
     let raw = format!("{}\ntrojan://test@example.org:443#last", format!("{full}\n").repeat(70));
     let parsed = subscription::parse(&raw).unwrap();
@@ -187,7 +187,7 @@ fn expanded_ports_are_charged_per_binding_and_per_accepted_line() {
 
     let half = ONE.replace("443", "1-32768");
     for link in [format!("{full}&port=1&protocol=UDP"), format!("{half}&port=1-32768&protocol=TCP")] {
-        assert!(matches!(subscription::parse(&link), Err(ParseError::Mieru(reason)) if reason.contains("too many ports")));
+        assert!(matches!(subscription::parse(&link), Err(ParseError::ShareLink { scheme: "Mieru", reason }) if reason.contains("too many ports")));
     }
 
     // One slot left after the first two overlapping ranges. Reject the entire
@@ -256,7 +256,8 @@ proptest! {
         link.push_str("#Label");
         if width > usize::from(u16::MAX) {
             let error = subscription::parse(&link).unwrap_err();
-            prop_assert!(matches!(error, ParseError::Mieru(reason) if reason.contains("too many ports")));
+            let over_limit = matches!(error, ParseError::ShareLink { scheme: "Mieru", reason } if reason.contains("too many ports"));
+            prop_assert!(over_limit);
             return Ok(());
         }
         let parsed = subscription::parse(&link).unwrap();

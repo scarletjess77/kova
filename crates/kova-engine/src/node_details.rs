@@ -202,6 +202,9 @@ pub fn details(n: &Node) -> NodeDetails {
         }
         Protocol::Other { kind, raw: r } | Protocol::XrayOutbound { kind, raw: r } => {
             f.plain(label::KIND, kind.clone());
+            if kind == "sudoku" && matches!(n.protocol, Protocol::Other { .. }) {
+                f.opt(label::CIPHER, r.get("aead-method").and_then(Value::as_str));
+            }
             let mut shown = r.clone();
             mask(&mut shown);
             raw = serde_json::to_string_pretty(&shown).ok();
@@ -415,6 +418,33 @@ mod tests {
             let shown = d.raw.unwrap();
             assert!(!shown.contains("privatepw"));
             assert_eq!(serde_json::from_str::<Value>(&shown).unwrap()["password"], MASK);
+        }
+    }
+
+    #[test]
+    fn sudoku_shows_only_explicit_ciphers_and_masks_the_key() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let encoded = URL_SAFE_NO_PAD.encode(r#"{"h":"example.org","p":443,"k":"client-secret"}"#);
+        let link = parse_link(&format!("sudoku://{encoded}")).unwrap();
+        let mut native = serde_json::json!({
+            "name": "Native", "type": "sudoku", "server": "h", "port": 443, "key": "client-secret"
+        });
+        let implicit = kova_core::clash::from_clash(&native).unwrap();
+        assert!(get(&details(&implicit), "Cipher").is_empty());
+        native["aead-method"] = "aes-128-gcm".into();
+        let explicit = kova_core::clash::from_clash(&native).unwrap();
+        for (node, cipher) in [(link, "none"), (explicit, "aes-128-gcm")] {
+            let d = details(&node);
+            let fields = get(&d, "Cipher");
+            assert_eq!(fields.len(), 1);
+            assert_eq!(fields[0].value, cipher);
+            assert!(!fields[0].secret);
+            assert!(get(&d, "Share link").is_empty());
+            assert!(d.fields.iter().all(|f| !f.value.contains("client-secret")));
+            let shown = d.raw.unwrap();
+            assert!(!shown.contains("client-secret"));
+            assert_eq!(serde_json::from_str::<Value>(&shown).unwrap()["key"], MASK);
         }
     }
 

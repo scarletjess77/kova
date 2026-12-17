@@ -1,8 +1,6 @@
 //! Import Mieru simple links. Each binding is a separate Mihomo proxy.
 //! Keep all parse errors independent of the supplied text, including the query.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
-
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use serde_json::json;
@@ -59,26 +57,6 @@ fn credential(s: &str) -> Result<String, &'static str> {
     Ok(value)
 }
 
-fn server(host: &str) -> Option<String> {
-    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        ip.parse::<Ipv6Addr>().ok()?;
-        return Some(ip.to_string());
-    }
-    if host.parse::<Ipv4Addr>().is_ok() {
-        return Some(host.to_string());
-    }
-    let ascii = idna::domain_to_ascii(host).ok()?;
-    let name = ascii.strip_suffix('.').unwrap_or(&ascii);
-    if !crate::smart::is_dns_name(name)
-        || name.contains('_')
-        || name.split('.').any(|l| l.starts_with('-') || l.ends_with('-'))
-        || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-    {
-        return None;
-    }
-    Some(ascii)
-}
-
 fn port(s: &str) -> Option<u16> {
     if s.len() > 5 || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -113,7 +91,7 @@ pub(crate) fn parse(rest: &str, budget: &mut Budget) -> Result<Vec<Node>, &'stat
     let (username, password) = user.split_once(':').ok_or("missing password")?;
     let username = credential(username)?;
     let password = credential(password)?;
-    let server = server(host).ok_or("expected a hostname or IP address without a port")?;
+    let server = crate::links::simple_host(host).ok_or("expected a hostname or IP address without a port")?;
 
     // Unlike the generic link query, these two lists are positional and allow repeats.
     let mut ports = Vec::new();
@@ -199,12 +177,8 @@ pub(crate) fn parse(rest: &str, budget: &mut Budget) -> Result<Vec<Node>, &'stat
     let mut nodes = Vec::with_capacity(ports.len());
     for (spec, protocol) in ports.into_iter().zip(protocols) {
         let mut entry = proxy.clone();
-        let mut label = if multiple { format!("{name}:{spec}/{protocol}") } else { name.to_string() };
-        // A prefix and suffix also protect country groups and their fastest selectors.
-        if !crate::gen_mihomo::rule_server_name(&label) {
-            label = format!("Mieru ({})", label.replace(',', " -"));
-        }
-        entry["name"] = label.into();
+        let label = if multiple { format!("{name}:{spec}/{protocol}") } else { name.to_string() };
+        entry["name"] = crate::links::simple_name("Mieru", label).into();
         entry["transport"] = protocol.into();
         if let Some(number) = port(&spec) {
             entry["port"] = number.into();

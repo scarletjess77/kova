@@ -20,6 +20,7 @@ pub mod singbox;
 pub mod xray_json;
 pub mod smart;
 pub mod subscription;
+mod sudoku;
 mod yaml;
 
 pub use compat::{CoreKind, CorePreference, Plan};

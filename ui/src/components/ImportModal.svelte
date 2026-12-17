@@ -81,7 +81,7 @@
     else onclose();
   });
 
-  const SCHEMES = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|mierus|wireguard|wg|anytls|socks5?|naive\+https):\/\//im;
+  const SCHEMES = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|mierus|sudoku|wireguard|wg|anytls|socks5?|naive\+https):\/\//im;
   let clipLinks = $derived(clip ? clip.split(/\s+/).filter((l) => SCHEMES.test(l)).length : 0);
   let clipIsUrl = $derived(!!clip && /^https?:\/\/\S+$/.test(clip.trim()));
 
@@ -218,7 +218,7 @@
     <div>
       <div class="eyebrow">{t('Understands')}</div>
       <div class="fmt">
-        {#each ['Clash / Mihomo YAML', 'sing-box JSON', t('Base64 subscriptions'), 'vless://', 'vmess://', 'trojan://', 'ss://', 'hy2://', 'tuic://', 'mierus://', 'anytls://', 'wireguard://'] as f (f)}
+        {#each ['Clash / Mihomo YAML', 'sing-box JSON', t('Base64 subscriptions'), 'vless://', 'vmess://', 'trojan://', 'ss://', 'hy2://', 'tuic://', 'mierus://', 'sudoku://', 'anytls://', 'wireguard://'] as f (f)}
           <span class="chip" class:mono={f.endsWith('//')}>{f}</span>
         {/each}
       </div>

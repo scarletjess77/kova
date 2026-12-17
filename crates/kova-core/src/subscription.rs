@@ -45,8 +45,10 @@ pub struct Parsed {
 pub enum ParseError {
     #[error("the content has no proxies we can read")]
     Empty,
-    #[error("invalid Mieru link: {0}")]
-    Mieru(String),
+    /// A single invalid share link whose parser reports a reason safe to display.
+    /// Both the scheme label and the reason exclude user input and credentials.
+    #[error("invalid {scheme} link: {reason}")]
+    ShareLink { scheme: &'static str, reason: String },
     #[error("invalid Clash config: {0}")]
     Clash(String),
     #[error("Kova cannot apply all certificates in this Xray import. Remove certificates from unsupported or unused TLS settings and try again")]
@@ -99,13 +101,15 @@ pub fn parse(body: &str) -> Result<Parsed, ParseError> {
     // Profiles and reports display at most 20 warnings, including the summary.
     const MAX_LINE_WARNINGS: usize = 20;
     let mut omitted = 0usize;
-    let mut budget = crate::mieru::Budget::default();
+    let mut budget = links::Budget::default();
     let mut lines = text.lines().map(str::trim).enumerate().filter(|(_, l)| !l.is_empty() && !l.starts_with('#')).peekable();
     while let Some((index, line)) = lines.next() {
         match links::parse_line(line, &mut budget) {
             Ok(entries) => nodes.extend(entries),
-            Err(links::LinkError::Invalid { scheme: "Mieru", reason }) if nodes.is_empty() && warnings.is_empty() && lines.peek().is_none() => {
-                return Err(ParseError::Mieru(reason));
+            Err(links::LinkError::Invalid { scheme, reason })
+                if matches!(scheme, "Mieru" | "Sudoku") && nodes.is_empty() && warnings.is_empty() && lines.peek().is_none() =>
+            {
+                return Err(ParseError::ShareLink { scheme, reason });
             }
             Err(_) if warnings.len() >= MAX_LINE_WARNINGS => omitted += 1,
             // Even the first few characters or a malformed scheme can contain credentials.

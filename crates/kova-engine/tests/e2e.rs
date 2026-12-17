@@ -2207,11 +2207,9 @@ async fn counted(port: u16) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsi
     (front, count)
 }
 
-/// Keep both cores separate from the app and its health checks. After shared core
-/// setup, all traffic uses numeric loopback addresses (no DNS).
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "downloads cores and runs real processes"]
-async fn mierus_link_carries_http_over_tcp() {
+/// After shared core setup, run the first imported endpoint over numeric loopback only.
+/// Additional endpoints are checked with -t only, never used for traffic.
+async fn check_tcp_link(mut listener: serde_json::Value, link: impl FnOnce(u16) -> String, check_import: impl FnOnce(&[serde_json::Value])) {
     use serde_json::json;
     use std::sync::atomic::Ordering;
 
@@ -2229,15 +2227,13 @@ async fn mierus_link_carries_http_over_tcp() {
     let tcp_port = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let target = target_server().await;
     let route = |via: &str| format!("AND,((NETWORK,TCP),(IP-CIDR,127.0.0.1/32,no-resolve),(DST-PORT,{target})),{via}");
-    let password = uuid::Uuid::new_v4().simple();
     let server_dir = tempfile::tempdir().unwrap();
     let port = tcp_port();
+    listener["listen"] = "127.0.0.1".into();
+    listener["port"] = port.into();
     let mut server = command(server_dir.path(), json!({
         "mode": "rule",
-        "listeners": [{
-            "name": "local-mieru", "type": "mieru", "listen": "127.0.0.1", "port": port,
-            "transport": "TCP", "users": { "kova": format!("test@{password}") }
-        }],
+        "listeners": [listener],
         "rules": [route("DIRECT"), "MATCH,REJECT"]
     })).spawn().unwrap();
     listening(&mut server, &[port]).await;
@@ -2245,39 +2241,25 @@ async fn mierus_link_carries_http_over_tcp() {
     // Only the imported TCP outbound knows the relay port. Readiness probes go
     // straight to the listeners so a direct HTTP request cannot satisfy the count.
     let (relay, connections) = counted(port).await;
-    let link = format!(
-        "mierus://k%6Fva:test%40{password}@127.0.0.1?profile=Example&port={relay}&port=8000-8010&protocol=TCP&protocol=UDP&mtu=1400"
-    );
-    let parsed = kova_core::subscription::parse(&link).unwrap();
+    let parsed = kova_core::subscription::parse(&link(relay)).unwrap();
     assert!(parsed.warnings.is_empty(), "{:?}", parsed.warnings);
-    let [first, second] = parsed.nodes.as_slice() else { panic!("expected both Mieru endpoints") };
-    let tcp = kova_core::clash::to_clash(first);
-    let udp = kova_core::clash::to_clash(second);
-    for endpoint in [&tcp, &udp] {
-        assert_eq!(endpoint["type"], "mieru");
-        assert_eq!(endpoint["server"], "127.0.0.1");
-        assert_eq!(endpoint["username"], "kova");
-        assert_eq!(endpoint["password"], format!("test@{password}"));
-        assert_eq!(endpoint["udp"], true);
-    }
-    assert_eq!(tcp["transport"], "TCP");
+    let proxies: Vec<_> = parsed.nodes.iter().map(kova_core::clash::to_clash).collect();
+    check_import(&proxies);
+    let tcp = &proxies[0];
+    assert_eq!(tcp["server"], "127.0.0.1");
     assert_eq!(tcp["port"], relay);
-    assert!(tcp.get("port-range").is_none());
-    assert_eq!(udp["transport"], "UDP");
-    assert_eq!(udp["port-range"], "8000-8010");
-    assert!(udp.get("port").is_none());
 
-    // Validate the pair together, but never start a core with the UDP range.
     let client_dir = tempfile::tempdir().unwrap();
-    let check = command(client_dir.path(), json!({ "proxies": [tcp, udp] })).arg("-t").output().await.unwrap();
-    assert!(check.status.success(), "{}{}", String::from_utf8_lossy(&check.stdout), String::from_utf8_lossy(&check.stderr));
-
+    if proxies.len() > 1 {
+        let result = command(client_dir.path(), json!({ "proxies": proxies })).arg("-t").output().await.unwrap();
+        assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    }
     let proxy = tcp_port();
     let mut client = command(client_dir.path(), json!({
         "mode": "rule",
         "listeners": [{ "name": "local-http", "type": "http", "listen": "127.0.0.1", "port": proxy }],
         "proxies": [tcp],
-        "rules": [route(&first.name), "MATCH,REJECT"]
+        "rules": [route(&parsed.nodes[0].name), "MATCH,REJECT"]
     })).spawn().unwrap();
     listening(&mut client, &[proxy]).await;
     assert_eq!(connections.load(Ordering::SeqCst), 0);
@@ -2288,9 +2270,72 @@ async fn mierus_link_carries_http_over_tcp() {
         .build().unwrap();
     let response = http.get(format!("http://127.0.0.1:{target}/")).send().await.unwrap().error_for_status().unwrap();
     assert_eq!(response.text().await.unwrap(), "hello from target");
-    assert!(connections.load(Ordering::SeqCst) > 0, "HTTP bypassed the Mieru listener");
+    assert!(connections.load(Ordering::SeqCst) > 0, "HTTP bypassed the {} listener", tcp["type"]);
     client.kill().await.unwrap();
     server.kill().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads missing cores and runs pinned Mihomo"]
+async fn mierus_link_carries_http_over_tcp() {
+    let password = uuid::Uuid::new_v4().simple();
+    let listener = serde_json::json!({
+        "name": "local-mieru", "type": "mieru",
+        "transport": "TCP", "users": { "kova": format!("test@{password}") }
+    });
+    let link = |relay| format!(
+        "mierus://k%6Fva:test%40{password}@127.0.0.1?profile=Example&port={relay}&port=8000-8010&protocol=TCP&protocol=UDP&mtu=1400"
+    );
+    check_tcp_link(listener, link, |proxies| {
+        let [tcp, udp] = proxies else { panic!("expected both Mieru endpoints") };
+        for endpoint in proxies {
+            assert_eq!(endpoint["type"], "mieru");
+            assert_eq!(endpoint["server"], "127.0.0.1");
+            assert_eq!(endpoint["username"], "kova");
+            assert_eq!(endpoint["password"], format!("test@{password}"));
+            assert_eq!(endpoint["udp"], true);
+        }
+        assert_eq!(tcp["transport"], "TCP");
+        assert!(tcp.get("port-range").is_none());
+        assert_eq!(udp["transport"], "UDP");
+        assert_eq!(udp["port-range"], "8000-8010");
+        assert!(udp.get("port").is_none());
+    }).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads missing cores and runs pinned Mihomo"]
+async fn sudoku_link_carries_http_over_tcp() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use serde_json::json;
+
+    let key = uuid::Uuid::new_v4().simple().to_string();
+    let listener = json!({
+        "name": "local-sudoku", "type": "sudoku", "key": key,
+        "table-type": "prefer_ascii", "aead-method": "chacha20-poly1305",
+        "padding-min": 5, "padding-max": 15,
+        "enable-pure-downlink": true, "disable-http-mask": true
+    });
+    let link = |relay| {
+        let payload = json!({
+            "n": "Sudoku", "h": "127.0.0.1", "p": relay, "k": key,
+            "a": "ascii", "e": "chacha20-poly1305", "hd": true
+        });
+        format!("sudoku://{}", URL_SAFE_NO_PAD.encode(payload.to_string()))
+    };
+    check_tcp_link(listener, link, |proxies| {
+        let [tcp] = proxies else { panic!("expected one Sudoku endpoint") };
+        assert_eq!(tcp["name"], "Sudoku");
+        assert_eq!(tcp["type"], "sudoku");
+        assert_eq!(tcp["key"], key);
+        assert_eq!(tcp["udp"], true);
+        assert_eq!(tcp["table-type"], "prefer_ascii");
+        assert_eq!(tcp["aead-method"], "chacha20-poly1305");
+        assert_eq!(tcp["padding-min"], 5);
+        assert_eq!(tcp["padding-max"], 15);
+        assert_eq!(tcp["enable-pure-downlink"], true);
+        assert_eq!(tcp["http-mask"], false);
+    }).await;
 }
 
 /// Disconnecting with "keep direct connections alive": the core stays in Direct mode for

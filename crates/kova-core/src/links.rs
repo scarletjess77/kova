@@ -1,7 +1,8 @@
 //! Share links: `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`, `tuic://`,
-//! `wireguard://`, `anytls://`, `socks://`, in both directions. Mieru simple links are import-only.
+//! `wireguard://`, `anytls://`, `socks://`, in both directions. Mieru and Sudoku simple links are import-only.
 
 use std::collections::HashMap;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use base64::Engine;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
@@ -22,9 +23,16 @@ fn invalid(scheme: &'static str, reason: impl Into<String>) -> LinkError {
     LinkError::Invalid { scheme, reason: reason.into() }
 }
 
+/// Shared across a subscription, including repeated links.
+#[derive(Default)]
+pub(crate) struct Budget {
+    mieru: crate::mieru::Budget,
+    sudoku_tables: usize,
+}
+
 /// Parse one share link into a [`Node`].
 pub fn parse_link(s: &str) -> Result<Node, LinkError> {
-    let mut nodes = parse_line(s, &mut crate::mieru::Budget::default())?;
+    let mut nodes = parse_line(s, &mut Budget::default())?;
     if nodes.len() != 1 {
         return Err(invalid("Mieru", "multiple bindings require subscription import"));
     }
@@ -32,7 +40,7 @@ pub fn parse_link(s: &str) -> Result<Node, LinkError> {
 }
 
 /// One subscription line can describe multiple Mieru port bindings.
-pub(crate) fn parse_line(s: &str, budget: &mut crate::mieru::Budget) -> Result<Vec<Node>, LinkError> {
+pub(crate) fn parse_line(s: &str, budget: &mut Budget) -> Result<Vec<Node>, LinkError> {
     let s = s.trim();
     let (scheme, rest) = s.split_once("://").ok_or(LinkError::NotALink)?;
     match scheme.to_ascii_lowercase().as_str() {
@@ -46,7 +54,8 @@ pub(crate) fn parse_line(s: &str, budget: &mut crate::mieru::Budget) -> Result<V
         "anytls" => parse_anytls(s),
         "socks" | "socks5" => parse_socks(s),
         "naive+https" | "naive" => parse_naive(s),
-        "mierus" => return crate::mieru::parse(rest, budget).map_err(|reason| invalid("Mieru", reason)),
+        "sudoku" => crate::sudoku::parse(rest, &mut budget.sudoku_tables).map_err(|reason| invalid("Sudoku", reason)),
+        "mierus" => return crate::mieru::parse(rest, &mut budget.mieru).map_err(|reason| invalid("Mieru", reason)),
         "mieru" => Err(invalid("Mieru", "full mieru:// profiles are unsupported. Use a simple mierus:// link")),
         other => Err(LinkError::Scheme(other.to_string())),
     }
@@ -55,10 +64,10 @@ pub(crate) fn parse_line(s: &str, budget: &mut crate::mieru::Budget) -> Result<V
 
 /// Rewrite only the query value that supplied the parsed XHTTP options.
 pub(crate) fn without_certificate_authorities(line: &str) -> Option<(usize, String)> {
-    // Mieru cannot carry XHTTP settings. Never expand its bindings again outside
-    // the subscription's shared import budget.
+    // These simple links cannot carry XHTTP settings. Avoid parsing them
+    // again outside the subscription's shared import budget.
     let (scheme, _) = line.trim_start().split_once(':')?;
-    if scheme.eq_ignore_ascii_case("mierus") || scheme.eq_ignore_ascii_case("mieru") {
+    if scheme.eq_ignore_ascii_case("mierus") || scheme.eq_ignore_ascii_case("mieru") || scheme.eq_ignore_ascii_case("sudoku") {
         return None;
     }
     let Transport::Xhttp { extra: Some(mut extra), .. } = parse_link(line).ok()?.transport else { return None };
@@ -87,6 +96,36 @@ pub(crate) fn without_certificate_authorities(line: &str) -> Option<(usize, Stri
 
 // ---------------------------------------------------------------------------------------
 // Generic URI pieces
+
+/// A DNS name, IPv4 address or bracketed IPv6 address, without a port.
+pub(crate) fn simple_host(host: &str) -> Option<String> {
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        ip.parse::<Ipv6Addr>().ok()?;
+        return Some(ip.to_string());
+    }
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Some(host.to_string());
+    }
+    let ascii = idna::domain_to_ascii(host).ok()?;
+    let name = ascii.strip_suffix('.').unwrap_or(&ascii);
+    if !crate::smart::is_dns_name(name)
+        || name.contains('_')
+        || name.split('.').any(|l| l.starts_with('-') || l.ends_with('-'))
+        || name.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    Some(ascii)
+}
+
+/// Keep simple-link names usable as rule targets, including country selectors.
+pub(crate) fn simple_name(kind: &str, name: String) -> String {
+    if crate::gen_mihomo::rule_server_name(&name) {
+        name
+    } else {
+        format!("{kind} ({})", name.replace(',', " -"))
+    }
+}
 
 struct Uri {
     user: Option<String>,
@@ -692,7 +731,7 @@ fn enc(s: &str) -> String {
     utf8_percent_encode(s, COMPONENT).to_string()
 }
 
-fn host_for_uri(h: &str) -> String {
+pub(crate) fn host_for_uri(h: &str) -> String {
     if h.contains(':') { format!("[{h}]") } else { h.to_string() }
 }
 

@@ -159,9 +159,16 @@
 - **其他设备**：显示一个二维码和你局域网中的地址。同一 Wi-Fi 下的手机打开该页面、粘贴订阅，Kova 就会添加它。该页面只能用一次，有效期 10 分钟。在 Android TV 上它是默认标签页。
 - **名称**（可选）：留空则取自订阅。
 
-它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 订阅，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`（`hy2`）、`tuic`、`mierus`、`wireguard`、`anytls`、`socks` 和 `naive+https` 分享链接。Kova 还能打开 `kova://` 链接，它会填好这个对话框；仍需你按 **导入**。
+它能理解 Clash/Mihomo YAML、sing-box JSON、Xray JSON、WireGuard `.conf`、base64 订阅，以及 `vless`、`vmess`、`trojan`、`ss`、`hysteria2`（`hy2`）、`tuic`、`mierus`、`sudoku`、`wireguard`、`anytls`、`socks` 和 `naive+https` 分享链接。Kova 还能打开 `kova://` 链接，它会填好这个对话框；仍需你按 **导入**。
 
 Mieru 仅支持导入 `mierus://` 简易链接，使用 Mihomo 内核。链接中必须包含用户名、密码和 `profile`。Kova 按顺序将第一个 `port` 与第一个 `protocol` 配对，第二个与第二个配对，依此类推，每对生成一台服务器。例如，`port=443&port=8000-8010&protocol=TCP&protocol=UDP` 会生成两台服务器，一台使用 TCP 端口 443，另一台使用 UDP 端口范围 8000–8010。每条链接最多包含 64 组端口与传输协议配对，每次导入的所有 Mieru 链接合计最多包含 65,535 个端口。端口范围内的每个端口单独计数，重复出现的端口重复计数。如果添加某条链接会超出任一限制，Kova 会跳过整条链接。可省略 `mtu`，也可设为 `0` 或 `1400`。不支持其他 MTU 值或 `mieru://` 完整链接。
+
+Kova 仅支持为 Mihomo 内核导入 Sudoku 短链接（`sudoku://`），不支持导入完整的 Sudoku 客户端配置。`sudoku://` 后面是用 Base64URL 编码的 JSON，末尾不加填充符 `=`。必填字段为主机地址（`h`）、数字类型的端口（`p`）和共享密钥（`k`）。名称（`n`）可选。Kova 会忽略本地代理端口（`m`）。
+
+- 加密算法（`e`）可设为 `aes-128-gcm`、`chacha20-poly1305` 或 `none`。若省略 `e`，或将其设为空字符串（`""`）或 `none`，Sudoku 本身不会对流量进行加密（AEAD）。HTTPS 流量仍受加密保护。
+- Kova 会保留编码表模式（`a`）、自定义编码表（`t`）或多表轮换设置（`ts`）以及 HTTP 伪装设置。
+- Kova 会启用 UDP，将填充范围设为 5–15，并默认启用 `enable-pure-downlink`，除非链接中启用了下行数据打包（`x`）。
+- 每条链接编码后的数据最多为 16 KiB，每组轮换表最多包含 16 张自定义编码表。每次导入的所有 Sudoku 链接合计最多使用 256 张表，未启用轮换的服务器每台按 1 张表计算。如果添加某条链接会超出任一限制，Kova 会跳过整条链接。
 
 订阅最大 20 MB。当它来自链接时，如果服务商给出了名称和更新间隔，Kova 会采用（默认 12 小时）。
 
