@@ -59,7 +59,7 @@ fn preferred_adapters(routes: &[Route]) -> BTreeMap<Uuid, Kind> {
 
 fn default_route(row: &MIB_IPFORWARD_ROW2) -> Option<Family> {
     let prefix = &row.DestinationPrefix;
-    if prefix.PrefixLength != 0 || row.Loopback || row.ValidLifetime == 0 {
+    if prefix.PrefixLength != 0 || row.Loopback != 0 || row.ValidLifetime == 0 {
         return None;
     }
     // SAFETY: the family is the union's common initial field. Only inspect the

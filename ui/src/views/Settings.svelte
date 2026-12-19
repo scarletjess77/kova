@@ -272,9 +272,9 @@
   let GEO_LABEL = $derived<Record<string, string>>({ default: t('Standard (MetaCubeX)'), runetfreedom: t('Russia (runetfreedom)') });
   const geoSourceName = (id: string) => GEO_LABEL[id] ?? (id.startsWith('custom') ? t('Custom') : id);
 
-  async function setGeo(source: GeoSource, ok: string) {
+  async function setGeo(source: GeoSource) {
     geoBusy = true;
-    await app.saveSettings((x) => (x.core.geodata = source), ok);
+    await app.saveSettings((x) => (x.core.geodata = source), t('Routing data is ready'));
     geoBusy = false;
     customOpen = false;
     await loadGeo();
@@ -287,7 +287,7 @@
       return;
     }
     customOpen = false;
-    if (kind !== s?.core.geodata.kind) void setGeo({ kind } as GeoSource, t('Routing data downloaded and checked'));
+    if (kind !== s?.core.geodata.kind) void setGeo({ kind } as GeoSource);
   }
   async function updateGeo() {
     geoBusy = true;
@@ -402,7 +402,7 @@
           </div>
           <div class="actions gap">
             <button class="btn primary" class:busy={geoBusy} disabled={geoBusy || !draft.geoip.trim() || !draft.geosite.trim()}
-              onclick={() => setGeo({ kind: 'custom', geoip: draft.geoip.trim(), geosite: draft.geosite.trim() }, t('Custom routing data downloaded'))}>{#if geoBusy}<Icon name="refresh" />{t('Downloading…')}{:else}{t('Download and use')}{/if}</button>
+              onclick={() => setGeo({ kind: 'custom', geoip: draft.geoip.trim(), geosite: draft.geosite.trim() })}>{#if geoBusy}<Icon name="refresh" />{t('Preparing…')}{:else}{t('Apply')}{/if}</button>
             <button class="btn ghost" onclick={() => (customOpen = false)}>{t('Cancel')}</button>
           </div>
         {/if}
@@ -418,7 +418,7 @@
           {/if}
         {/if}
         {#if !customOpen}
-          <div class="actions gap"><button class="btn" class:busy={geoBusy} disabled={geoBusy} onclick={updateGeo}><Icon name="refresh" />{geoBusy ? t('Downloading…') : t('Update now')}</button></div>
+          <div class="actions gap"><button class="btn" class:busy={geoBusy} disabled={geoBusy} onclick={updateGeo}><Icon name="refresh" />{geoBusy ? t('Preparing…') : t('Update now')}</button></div>
         {/if}
       </FoldCard>
   {/snippet}

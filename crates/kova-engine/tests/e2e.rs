@@ -1349,7 +1349,7 @@ async fn quality_check_goes_through_the_proxy() {
         let (target, reached) = keepalive_target().await;
         let mut s = engine.settings();
         s.system_proxy = false;
-        s.core.mixed_port = free_port();
+        s.core.mixed_port = free_port_pair();
         s.core.presets.clear();
         s.core.test_url = format!("http://127.0.0.1:{target}/generate_204");
         // Everything through the server, the local test address too.

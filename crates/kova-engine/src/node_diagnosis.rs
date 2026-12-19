@@ -90,7 +90,7 @@ pub(crate) fn dial_failure(line: &str) -> Option<DiagnosisStatus> {
 }
 
 fn tls_connector() -> Option<tokio_rustls::TlsConnector> {
-    let builder = rustls::ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
+    let builder = rustls::ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
         .with_safe_default_protocol_versions().ok()?;
     #[cfg(not(target_os = "android"))]
     let verified = {

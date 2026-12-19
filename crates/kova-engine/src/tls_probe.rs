@@ -55,7 +55,7 @@ pub async fn leaf_sha256(addr: SocketAddr, name: &str, fragment: bool, limit: Du
 }
 
 async fn probe(addr: SocketAddr, name: &str, fragment: bool) -> Option<String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let recorder = Arc::new(Recorder { leaf: Mutex::new(None), schemes: provider.signature_verification_algorithms.supported_schemes() });
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
