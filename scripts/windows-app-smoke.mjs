@@ -1464,7 +1464,7 @@ if (UPGRADE) {
   await attach({ pid: Number(pid) });
   assert.equal(await invoke('plugin:app|version'), '0.8.1');
   await verifyData();
-  assert.equal(await ps(`(Get-Process -Id ${pid}).Path`).toLowerCase(), APP.toLowerCase());
+  assert.equal((await ps(`(Get-Process -Id ${pid}).Path`)).toLowerCase(), APP.toLowerCase());
   log(`0.8.0 PID ${old.pid} → 0.8.1 PID ${pid}: profile, selection, language, disabled rule and IDs preserved`);
   process.exit(0);
 }
