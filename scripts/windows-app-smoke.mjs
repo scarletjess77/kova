@@ -1419,7 +1419,7 @@ if (UPGRADE) {
   await configureWebView();
   assert.ok(elevated, 'expected an elevated runner');
   await launch();
-  assert.equal(await invoke('plugin:app|version'), '0.8.0');
+  assert.equal(await invoke('plugin:app|version'), '0.8.1');
   const { id } = await addSmokeProfile();
   assert.ok(id);
   await invoke('set_active_profile', { id });
@@ -1448,24 +1448,24 @@ if (UPGRADE) {
 
   await verifyData();
   const update = await invoke('check_update', {}, 90000);
-  assert.equal(update?.version, '0.8.1');
+  assert.equal(update?.version, '0.8.2');
   const old = app;
   try {
     await invoke('install_update', {}, 240000);
   } catch (error) {
     if (error.message !== 'install_update: the DevTools connection closed') throw error;
   }
-  await within(old.exited, 30000, '0.8.0 exit');
+  await within(old.exited, 30000, '0.8.1 exit');
   const [running, pid] = await poll(async () => {
     const value = await ps(`(Get-Process -Name kova | Where-Object Path -EQ ${quoted(APP)}).Id`);
     return [/^\d+$/.test(value) && Number(value) !== old.pid, value];
   }, 120000);
   assert.ok(running, `missing automatic relaunch: ${pid}`);
   await attach({ pid: Number(pid) });
-  assert.equal(await invoke('plugin:app|version'), '0.8.1');
+  assert.equal(await invoke('plugin:app|version'), '0.8.2');
   await verifyData();
   assert.equal((await ps(`(Get-Process -Id ${pid}).Path`)).toLowerCase(), APP.toLowerCase());
-  log(`0.8.0 PID ${old.pid} → 0.8.1 PID ${pid}: profile, selection, language, disabled rule and IDs preserved`);
+  log(`0.8.1 PID ${old.pid} → 0.8.2 PID ${pid}: profile, selection, language, disabled rule and IDs preserved`);
   process.exit(0);
 }
 

@@ -1,4 +1,4 @@
-name: Windows 0.8.1 verification
+name: Windows 0.8.2 verification
 on:
   push:
     branches: [qa/upgrade-082]
@@ -35,8 +35,8 @@ jobs:
             throw 'Expected a clean runner'
           }
           Set-Location $env:RUNNER_TEMP
-          foreach ($version in '0.8.0','0.8.1') {
-            if ($version -eq '0.8.0' -and $env:METHOD -eq 'winget') { continue }
+          foreach ($version in '0.8.1','0.8.2') {
+            if ($version -eq '0.8.1' -and $env:METHOD -eq 'winget') { continue }
             $name = "Kova_$($version)_Windows.exe"
             $release = Invoke-RestMethod "https://api.github.com/repos/scarletjess77/kova/releases/tags/v$version"
             $asset = @($release.assets | Where-Object name -CEQ $name)
@@ -44,7 +44,7 @@ jobs:
             Invoke-WebRequest "https://github.com/scarletjess77/kova/releases/download/v$version/$name" -OutFile $name
             if ("sha256:$((Get-FileHash $name).Hash)" -ne $asset[0].digest) { throw "Bad digest for $name" }
           }
-          & "$env:ProgramFiles\7-Zip\7z.exe" e Kova_0.8.1_Windows.exe kova.exe -opayload -y
+          & "$env:ProgramFiles\7-Zip\7z.exe" e Kova_0.8.2_Windows.exe kova.exe -opayload -y
           if (-not (Test-Path payload\kova.exe)) { throw 'Missing reference executable' }
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -52,11 +52,11 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install 0.8.0 and update through the installed WebView
+      - name: Install 0.8.1 and update through the installed WebView
         if: matrix.method == 'updater'
         shell: pwsh
         run: |
-          $setup = Start-Process "$env:RUNNER_TEMP\Kova_0.8.0_Windows.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
+          $setup = Start-Process "$env:RUNNER_TEMP\Kova_0.8.1_Windows.exe" -ArgumentList '/S' -WindowStyle Hidden -Wait -PassThru
           if ($setup.ExitCode -ne 0) { throw "Setup exited $($setup.ExitCode)" }
           node scripts/windows-app-smoke.mjs --upgrade
 
@@ -77,7 +77,9 @@ jobs:
             if ($package.PackageFamilyName -ne 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe') { throw 'Unexpected WinGet publisher' }
             $env:Path = "$($package.InstallLocation);$env:Path"
           }
-          winget.exe install --id scarletjess77.Kova --exact --version 0.8.1 --source winget --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
+          winget.exe show --id scarletjess77.Kova --exact --versions --source winget --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw "WinGet show exited $LASTEXITCODE" }
+          winget.exe install --id scarletjess77.Kova --exact --version 0.8.2 --source winget --silent --disable-interactivity --accept-package-agreements --accept-source-agreements
           if ($LASTEXITCODE -ne 0) { throw "WinGet exited $LASTEXITCODE" }
           if ((Test-Path "$env:APPDATA\app.kova.client") -or (Test-Path "$env:LOCALAPPDATA\app.kova.client") -or
               (Get-Process kova -ErrorAction SilentlyContinue)) { throw 'Unexpected app launch or user data' }
@@ -87,8 +89,8 @@ jobs:
         run: |
           $app = Get-Item "$env:ProgramFiles\Kova\kova.exe"
           $hash = (Get-FileHash $app.FullName).Hash
-          if ($app.VersionInfo.ProductVersion -cne '0.8.1' -or
+          if ($app.VersionInfo.ProductVersion -cne '0.8.2' -or
               $hash -ne (Get-FileHash "$env:RUNNER_TEMP\payload\kova.exe").Hash) {
             throw "Unexpected installed version $($app.VersionInfo.ProductVersion) or SHA-256 $hash"
           }
-          Write-Host "Verified Kova 0.8.1 SHA-256 $hash"
+          Write-Host "Verified Kova 0.8.2 SHA-256 $hash"
