@@ -1,0 +1,125 @@
+name: QA 0.8.2 startup recovery
+
+on:
+  push:
+    branches: [qa/upgrade-082]
+    paths: [.github/workflows/qa-startup-082.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 508bcbfc0b9c22fecf415b3ab6269efb5521f5cd
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - run: npm ci
+      - run: npm run tauri -- build --debug --no-bundle -- --locked
+
+      - name: Check the English recovery dialog and retry with saved Russian settings
+        shell: powershell
+        timeout-minutes: 4
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ('${{ runner.environment }}' -ne 'github-hosted') { throw 'Requires a disposable hosted runner' }
+          if ((Get-UICulture).TwoLetterISOLanguageName -ne 'en') { throw 'Expected English system UI' }
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          $exe = (Resolve-Path -LiteralPath 'target/debug/kova.exe').Path
+          $env:KOVA_DATA_DIR = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
+          $null = New-Item -ItemType Directory -Path $env:KOVA_DATA_DIR
+          $file = Join-Path $env:KOVA_DATA_DIR 'settings.json'
+          $seed = @{
+            language = 'ru'
+            device_id = [guid]::NewGuid().ToString('N')
+            core = @{
+              secret = [guid]::NewGuid().ToString('N')
+              local_password = [guid]::NewGuid().ToString('N')
+            }
+            system_proxy = $false
+            check_updates = $false
+            connect_on_launch = $false
+          }
+          [IO.File]::WriteAllText($file, ($seed | ConvertTo-Json -Depth 4))
+          $before = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+          $expected = 'Kova could not open its data. Check file permissions and available space, then reopen Kova.'
+
+          function Wait-KovaWindow($process, [bool]$dialog) {
+            $root = [Windows.Automation.AutomationElement]::RootElement
+            $owner = [Windows.Automation.PropertyCondition]::new(
+              [Windows.Automation.AutomationElement]::ProcessIdProperty, [int]$process.Id)
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            while ($timer.Elapsed.TotalSeconds -lt 45) {
+              if ($process.HasExited) { throw "Early exit $($process.ExitCode)" }
+              foreach ($window in $root.FindAll([Windows.Automation.TreeScope]::Children, $owner)) {
+                $info = $window.Current
+                if ($info.Name -cne 'Kova' -or $info.IsOffscreen) { continue }
+                if (($info.ClassName -eq '#32770') -ne $dialog) { continue }
+                if (-not $dialog) { return }
+                $controls = $window.FindAll([Windows.Automation.TreeScope]::Descendants,
+                  [Windows.Automation.Condition]::TrueCondition)
+                $found = $false
+                $ok = $null
+                foreach ($control in $controls) {
+                  if ($control.Current.Name -ceq $expected) { $found = $true }
+                  if ($control.Current.Name -ceq 'OK' -and
+                      $control.Current.ControlType -eq [Windows.Automation.ControlType]::Button) {
+                    $ok = $control
+                  }
+                }
+                if ($found -and $ok) {
+                  $ok.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                  return
+                }
+              }
+              Start-Sleep -Milliseconds 250
+            }
+            throw "Timed out waiting for Kova window (recovery dialog = $dialog)"
+          }
+
+          $app = $null
+          try {
+            $share = [IO.FileShare]::Write -bor [IO.FileShare]::Delete
+            $lock = [IO.File]::Open($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+            try {
+              $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+              Wait-KovaWindow $app $true
+              if (-not $app.WaitForExit(15000) -or $app.ExitCode -ne 1) {
+                throw 'Expected exit code 1 after dismissing the recovery dialog'
+              }
+            } finally {
+              $lock.Dispose()
+            }
+            if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -cne $before) {
+              throw 'Startup failure changed settings.json'
+            }
+
+            $app.Dispose()
+            $app = $null
+            $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+            Wait-KovaWindow $app $false
+            if ($app.WaitForExit(3000)) { throw 'Relaunch exited unexpectedly' }
+            $saved = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($saved.language -cne 'ru' -or $saved.device_id -cne $seed.device_id -or
+                $saved.core.secret -cne $seed.core.secret -or
+                $saved.core.local_password -cne $seed.core.local_password) {
+              throw 'Saved settings did not survive relaunch'
+            }
+          } finally {
+            if ($app) {
+              if (-not $app.HasExited) {
+                $app.Kill()
+                $app.WaitForExit()
+              }
+              $app.Dispose()
+            }
+          }

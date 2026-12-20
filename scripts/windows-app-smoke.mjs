@@ -31,6 +31,7 @@ const dns = await import('node:dns/promises');
 const { randomBytes } = await import('node:crypto');
 
 const ACCOUNT = process.env.KOVA_SMOKE_ACCOUNT || 'admin';
+const UPGRADE = process.argv.includes('--upgrade');
 const STANDARD = ACCOUNT === 'standard';
 const TUN_READY = process.env.KOVA_SMOKE_TUN_READY === '1';
 const TAG = process.env.KOVA_SMOKE_TAG ?? '';
@@ -756,7 +757,7 @@ function startAsRunner() {
     // used instead). And an elevated Kova would run Mihomo itself: this makes it use the
     // service, as it does for a user without administrator rights.
     delete env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS;
-    env.KOVA_FORCE_SERVICE = '1';
+    if (!UPGRADE) env.KOVA_FORCE_SERVICE = '1';
   } else {
     env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = BROWSER_ARGS;
   }
@@ -790,6 +791,10 @@ async function launch() {
   // DevTools port, and the app finds its own way to the service.
   const started = STANDARD ? await startAsUser(APP, '', INSTALL) : startAsRunner();
   Object.assign(started, { launchedAt, cdp: null });
+  await attach(started);
+}
+
+async function attach(started) {
   app = started;
 
   const [up, why] = await poll(async () => {
@@ -891,6 +896,13 @@ async function setup() {
   if (!reachable.includes(REACH[0])) throw new Error(`the runner can't reach GitHub before the test: ${first.text}`);
   log(`internet before: ${first.text}`);
 
+  await configureWebView();
+  // The installer leaves the service running.
+  await stopService();
+  await startServers();
+}
+
+async function configureWebView() {
   elevated = (await ps("[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)")) === 'True';
   log(`this script runs elevated: ${elevated}; account for Kova: ${ACCOUNT}`);
   if (elevated || STANDARD) {
@@ -899,10 +911,6 @@ $key = ${quoted(WEBVIEW_POLICY)}
 if (-not (Test-Path -LiteralPath $key)) { New-Item -Path $key -Force | Out-Null }
 New-ItemProperty -LiteralPath $key -Name 'kova.exe' -Value ${quoted(BROWSER_ARGS)} -PropertyType String -Force | Out-Null`);
   }
-
-  // The installer leaves the service running.
-  await stopService();
-  await startServers();
 }
 
 async function checkStart() {
@@ -1001,9 +1009,13 @@ async function assertStillOnline() {
   if (now.none) await abort('the runner lost its internet connection when TUN started');
 }
 
-async function checkConnect() {
+async function addSmokeProfile() {
   const links = SERVERS.map((s) => `ss://${Buffer.from(`aes-128-gcm:${s.password}`).toString('base64url')}@127.0.0.1:${s.port}#${encodeURIComponent(s.name)}`);
-  const profile = await invoke('add_profile', { input: links.join('\n'), name: 'Smoke' }, 30000);
+  return invoke('add_profile', { input: links.join('\n'), name: 'Smoke' }, 30000);
+}
+
+async function checkConnect() {
+  const profile = await addSmokeProfile();
   const nodes = await invoke('profile_nodes', { id: profile.id });
   record(2, 'two ss:// servers can be added', profile.node_count === 2 && SERVERS.every((s) => nodes.some((n) => n.name === s.name && n.port === s.port)),
     `profile ${profile.id}: ${nodes.map((n) => `${n.name} ${n.protocol} ${n.server}:${n.port}`).join(', ')}`);
@@ -1397,6 +1409,64 @@ async function abort(why) {
   if (!finishing) record('abort', why, false, 'the remaining checks were not run');
   await finish();
   await new Promise(() => {});
+}
+
+// Disposable runner only. Never enter the connection tests or their cleanup.
+if (UPGRADE) {
+  const { default: assert } = await import('node:assert/strict');
+  assert.equal(process.env.GITHUB_REF, 'refs/heads/qa/upgrade-082');
+  assert.equal(ACCOUNT, 'admin');
+  await configureWebView();
+  assert.ok(elevated, 'expected an elevated runner');
+  await launch();
+  assert.equal(await invoke('plugin:app|version'), '0.8.0');
+  const { id } = await addSmokeProfile();
+  assert.ok(id);
+  await invoke('set_active_profile', { id });
+  const { settings } = await state();
+  const device = settings.device_id;
+  assert.ok(device);
+  const language = settings.language === 'ru' ? 'en' : 'ru';
+  const rule = { kind: 'domain', value: DOMAIN, target: 'DIRECT', disabled: true };
+  settings.language = language;
+  settings.check_updates = false;
+  settings.core.custom_rules = [rule];
+  await invoke('save_settings', { settings });
+  await invoke('select_proxy', { group: 'Proxy', name: SERVERS[1].name });
+
+  async function verifyData() {
+    const { profiles, settings: saved } = await state();
+    assert.ok(saved.device_id === device, 'device ID changed');
+    assert.equal(saved.active_profile, id);
+    assert.ok(profiles.some((p) => p.id === id && p.name === 'Smoke'));
+    const nodes = await invoke('profile_nodes', { id });
+    assert.deepEqual(nodes.map((n) => n.name).sort(), SERVERS.map((s) => s.name));
+    assert.equal(saved.selections[`${id}/Proxy`], SERVERS[1].name);
+    assert.equal(saved.language, language);
+    assert.deepEqual(saved.core.custom_rules, [rule]);
+  }
+
+  await verifyData();
+  const update = await invoke('check_update', {}, 90000);
+  assert.equal(update?.version, '0.8.1');
+  const old = app;
+  try {
+    await invoke('install_update', {}, 240000);
+  } catch (error) {
+    if (error.message !== 'install_update: the DevTools connection closed') throw error;
+  }
+  await within(old.exited, 30000, '0.8.0 exit');
+  const [running, pid] = await poll(async () => {
+    const value = await ps(`(Get-Process -Name kova | Where-Object Path -EQ ${quoted(APP)}).Id`);
+    return [/^\d+$/.test(value) && Number(value) !== old.pid, value];
+  }, 120000);
+  assert.ok(running, `missing automatic relaunch: ${pid}`);
+  await attach({ pid: Number(pid) });
+  assert.equal(await invoke('plugin:app|version'), '0.8.1');
+  await verifyData();
+  assert.equal(await ps(`(Get-Process -Id ${pid}).Path`).toLowerCase(), APP.toLowerCase());
+  log(`0.8.0 PID ${old.pid} → 0.8.1 PID ${pid}: profile, selection, language, disabled rule and IDs preserved`);
+  process.exit(0);
 }
 
 process.on('uncaughtException', (e) => { abort(`unexpected error: ${e.stack ?? e}`); });
