@@ -1263,6 +1263,18 @@ pub fn restore_proxy_cli() -> Option<i32> {
     })
 }
 
+fn when_ready(
+    handler: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool,
+) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool {
+    move |invoke| {
+        if invoke.message.webview_ref().try_state::<Arc<Engine>>().is_none() {
+            invoke.resolver.reject("Kova is not ready");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     {
@@ -1316,8 +1328,24 @@ pub fn run() {
             };
             logfile::start(&dir);
             tracing::info!("Kova {} starting", env!("CARGO_PKG_VERSION"));
-            let first_run = !kova_engine::store::Paths::new(&dir).map(|p| p.settings().exists()).unwrap_or(true);
-            let engine = Engine::new_with_local_data(dir, history_dir).map_err(|e| e.to_string())?;
+            let opened = kova_engine::store::Paths::new(&dir).map_err(Error::from).and_then(|paths| {
+                let first_run = matches!(paths.settings().try_exists(), Ok(false));
+                Engine::new_with_local_data(dir, history_dir).map(|engine| (engine, first_run))
+            });
+            let (engine, first_run) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    // Tauri panics on a setup error. Let the event loop show the dialog
+                    // and exit without starting any workers or exposing app commands.
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    tracing::error!("could not open Kova data: {error}");
+                    let message = tr(i18n::lang(&Settings::default()), i18n::STARTUP_ERROR, &[]);
+                    let handle = app.handle().clone();
+                    app.dialog().message(message).title("Kova").kind(MessageDialogKind::Error)
+                        .show(move |_| handle.exit(1));
+                    return Ok(());
+                }
+            };
             if first_run {
                 first_run_presets(&engine);
             }
@@ -1348,7 +1376,7 @@ pub fn run() {
             tauri::async_runtime::spawn(background(handle, engine));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(when_ready(tauri::generate_handler![
             get_state,
             page_visible,
             #[cfg(desktop)]
@@ -1449,11 +1477,18 @@ pub fn run() {
             service_uninstall,
             window_action,
             quit,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("failed to build Kova");
 
     app.run(|app, e| {
+        if app.try_state::<Arc<Engine>>().is_none() {
+            #[cfg(target_os = "android")]
+            if let RunEvent::Exit = e {
+                android::end_process();
+            }
+            return;
+        }
         // Android: the window was closed (swiped away from the recent apps). While
         // connected Kova keeps running without it, as the VPN does; opened again, it gets
         // a new window (`android::reopen_window`).

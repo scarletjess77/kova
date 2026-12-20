@@ -34,7 +34,10 @@ pub fn lang(s: &Settings) -> Lang {
     }
 }
 
+pub const STARTUP_ERROR: &str = "Kova could not open its data. Check file permissions and available space, then reopen Kova.";
+
 const RU: &[(&str, &str)] = &[
+    (STARTUP_ERROR, "Не удалось открыть данные Kova. Проверьте права доступа к файлам и свободное место на диске, затем снова запустите Kova."),
     ("Connect", "Подключить"),
     ("Disconnect", "Отключить"),
     ("Routing mode", "Режим маршрутизации"),
@@ -63,6 +66,7 @@ const RU: &[(&str, &str)] = &[
 ];
 
 const FA: &[(&str, &str)] = &[
+    (STARTUP_ERROR, "باز کردن داده‌های Kova ممکن نشد. مجوزهای فایل و فضای خالی را بررسی کنید و سپس Kova را دوباره باز کنید."),
     ("Connect", "اتصال"),
     ("Disconnect", "قطع اتصال"),
     ("Routing mode", "حالت مسیریابی"),
@@ -91,6 +95,7 @@ const FA: &[(&str, &str)] = &[
 ];
 
 const ZH: &[(&str, &str)] = &[
+    (STARTUP_ERROR, "Kova 无法打开应用数据。请检查文件权限和可用空间，然后重新打开 Kova。"),
     ("Connect", "连接"),
     ("Disconnect", "断开连接"),
     ("Routing mode", "路由模式"),

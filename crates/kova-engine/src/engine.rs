@@ -1179,8 +1179,8 @@ impl Engine {
         remove_stale_scratch(&paths.runtime_dir(), ".update.");
         remove_stale_scratch(&paths.runtime_dir(), ".udp-test.");
         crate::geodata::migrate_custom_markers(&paths.cores_dir());
-        let settings = Settings::load(&paths);
-        let profiles = ProfileIndex::load(&paths);
+        let settings = Settings::try_load(&paths)?;
+        let profiles = ProfileIndex::try_load(&paths)?;
         let (events, _) = broadcast::channel(2048);
         let smart = crate::smart::Smart::load(paths.learned());
         let history = history::History::open(history_root, &paths.root);

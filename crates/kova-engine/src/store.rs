@@ -9,7 +9,9 @@
 //! <root>/runtime/               generated configs, Mihomo home (cache.db, geodata)
 //! ```
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use kova_core::compat::CorePreference;
 use kova_core::options::RuntimeOptions;
@@ -139,20 +141,72 @@ pub fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.{}.{n}.tmp", std::process::id()))
 }
 
-/// The file's contents, or the defaults when it is missing or damaged. A damaged file is
-/// moved aside as `<name>.broken` (the latest one kept) before the next save replaces it,
-/// so what it held can still be recovered by hand.
+// Legacy load returns a plain value, so remember which files yielded a fallback
+// across Paths instances. Only a successful load makes that file writable again.
+static NEEDS_RELOAD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn state_key(path: &Path) -> PathBuf {
+    // The file itself may be locked or missing.
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+}
+
+fn require_reload(path: &Path) {
+    let key = state_key(path);
+    NEEDS_RELOAD.lock().unwrap().insert(key);
+}
+
+fn loaded(path: &Path) {
+    let key = state_key(path);
+    NEEDS_RELOAD.lock().unwrap().remove(&key);
+}
+
+fn check_writable(path: &Path) -> Result<(), Error> {
+    let key = state_key(path);
+    if NEEDS_RELOAD.lock().unwrap().contains(&key) {
+        return Err(Error::Other(format!("Reload {} before saving after a failed load", path.display())));
+    }
+    Ok(())
+}
+
+/// The learned cache is disposable even when it cannot be read or moved aside.
 pub(crate) fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
-    match std::fs::read(path) {
-        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-            let name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    load_json(path, std::fs::read(path)).unwrap_or_default()
+}
+
+fn read_state<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> std::io::Result<T> {
+    let bytes = std::fs::read(path);
+    #[cfg(windows)]
+    let bytes = {
+        let mut result = bytes;
+        for delay in [25, 50, 100] {
+            // ERROR_SHARING_VIOLATION can clear while another handle closes.
+            if !matches!(&result, Err(e) if e.raw_os_error() == Some(32)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            result = std::fs::read(path);
+        }
+        result
+    };
+    load_json(path, bytes)
+}
+
+/// Only a missing file or a successfully preserved damaged file permits defaults.
+fn load_json<T: for<'de> Deserialize<'de> + Default>(path: &Path, bytes: std::io::Result<Vec<u8>>) -> std::io::Result<T> {
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(value),
+        Err(e) => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
             let aside = path.with_file_name(format!("{name}.broken"));
-            let _ = std::fs::remove_file(&aside);
-            let kept = std::fs::rename(path, &aside).is_ok();
-            tracing::warn!("{} is unreadable ({e}); using defaults{}", path.display(), if kept { format!(", the file is kept as {}", aside.display()) } else { String::new() });
-            T::default()
-        }),
-        Err(_) => T::default(),
+            std::fs::rename(path, &aside)?;
+            tracing::warn!("{} is damaged ({e}), kept as {}", path.display(), aside.display());
+            Ok(T::default())
+        }
     }
 }
 
@@ -291,20 +345,42 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// On failure, return temporary settings without writing them to disk.
     pub fn load(paths: &Paths) -> Self {
-        let mut s: Settings = read_json(&paths.settings());
-        if s.core.secret.is_empty() || s.core.local_password.is_empty() || s.device_id.is_empty() {
-            for v in [&mut s.core.secret, &mut s.core.local_password, &mut s.device_id] {
-                if v.is_empty() {
-                    *v = uuid::Uuid::new_v4().simple().to_string();
-                }
-            }
-            let _ = s.save(paths);
-        }
-        s
+        Self::try_load(paths).unwrap_or_else(|_| {
+            require_reload(&paths.settings());
+            let mut settings = Self::default();
+            settings.fill_missing_ids();
+            settings
+        })
     }
+
+    pub(crate) fn try_load(paths: &Paths) -> Result<Self, Error> {
+        let path = paths.settings();
+        let mut settings: Self = read_state(&path)?;
+        if settings.fill_missing_ids() {
+            // Persist only the freshly read state before lifting any save block.
+            write_json(&path, &settings)?;
+        }
+        loaded(&path);
+        Ok(settings)
+    }
+
+    fn fill_missing_ids(&mut self) -> bool {
+        let mut changed = false;
+        for value in [&mut self.core.secret, &mut self.core.local_password, &mut self.device_id] {
+            if value.is_empty() {
+                *value = uuid::Uuid::new_v4().simple().to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn save(&self, paths: &Paths) -> Result<(), Error> {
-        write_json(&paths.settings(), self)
+        let path = paths.settings();
+        check_writable(&path)?;
+        write_json(&path, self)
     }
 }
 
@@ -428,10 +504,18 @@ const PRIMARY_ALERT: &str = "The subscription address was saved on another compu
 
 impl ProfileIndex {
     /// The profiles, with subscription addresses opened (see [`crate::secret`]).
+    /// On failure, return an empty index in memory only.
     pub fn load(paths: &Paths) -> Self {
+        Self::try_load(paths).unwrap_or_else(|_| {
+            require_reload(&paths.profiles_index());
+            Self::default()
+        })
+    }
+
+    pub(crate) fn try_load(paths: &Paths) -> Result<Self, Error> {
         // A different account may be unable to open some secrets. Keep the
         // original sources for automatic rewrites, including every mirror slot.
-        let mut stored: Self = read_json(&paths.profiles_index());
+        let mut stored: Self = read_state(&paths.profiles_index())?;
         let mut idx = Self { profiles: stored.profiles.clone() };
         let mut rewrite = false;
         for (p, original) in idx.profiles.iter_mut().zip(&mut stored.profiles) {
@@ -499,7 +583,8 @@ impl ProfileIndex {
                 if crate::secret::is_sealed(value) { Ok(value.to_owned()) } else { crate::secret::seal(value) }
             });
         }
-        idx
+        loaded(&paths.profiles_index());
+        Ok(idx)
     }
 
     /// Called under the profiles write lock. Keep the original bytes until the
@@ -545,6 +630,7 @@ impl ProfileIndex {
 
     /// Save the profiles with subscription addresses sealed.
     pub fn save(&self, paths: &Paths) -> Result<(), Error> {
+        check_writable(&paths.profiles_index())?;
         let previous = match std::fs::read(paths.profiles_index()) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(std::io::Error::other)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
@@ -651,6 +737,106 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.path().join("settings.txt")).unwrap(), "outside");
         paths.remove_body("0a1b2c3d4e5f");
         assert!(paths.read_body("0a1b2c3d4e5f").is_err());
+    }
+
+    #[test]
+    fn first_launch_persists_identity_and_starts_without_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path()).unwrap();
+        let first = Settings::load(&paths);
+        assert!(!first.device_id.is_empty());
+        assert_eq!(Settings::load(&paths).device_id, first.device_id);
+        assert!(ProfileIndex::load(&paths).profiles.is_empty());
+    }
+
+    #[test]
+    fn denied_read_is_not_a_first_launch() {
+        let denied = std::io::ErrorKind::PermissionDenied;
+        let result = load_json::<Settings>(Path::new("settings.json"), Err(denied.into()));
+        assert_eq!(result.unwrap_err().kind(), denied);
+    }
+
+    #[test]
+    fn damaged_state_must_be_preserved_before_using_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path()).unwrap();
+        for path in [paths.settings(), paths.profiles_index()] {
+            std::fs::write(&path, b"{").unwrap();
+            std::fs::create_dir(path.with_extension("json.broken")).unwrap();
+        }
+        assert!(Settings::try_load(&paths).is_err());
+        assert!(ProfileIndex::try_load(&paths).is_err());
+        assert_eq!(std::fs::read(paths.settings()).unwrap(), b"{");
+        assert_eq!(std::fs::read(paths.profiles_index()).unwrap(), b"{");
+    }
+
+    #[test]
+    fn failed_legacy_load_blocks_only_that_file_until_reloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path()).unwrap();
+        let aside = paths.settings().with_extension("json.broken");
+        std::fs::write(paths.settings(), b"{").unwrap();
+        std::fs::create_dir(&aside).unwrap();
+        let fallback = Settings::load(&paths);
+        assert!(!fallback.core.secret.is_empty());
+        assert_eq!(fallback.language, "system");
+
+        ProfileIndex::default().save(&paths).unwrap();
+        let other = Paths::new(dir.path().join("other")).unwrap();
+        Settings::load(&other).save(&other).unwrap();
+        std::fs::remove_dir(&aside).unwrap();
+        assert!(fallback.save(&paths).is_err());
+        assert_eq!(std::fs::read(paths.settings()).unwrap(), b"{");
+
+        let recovered = Settings::try_load(&paths).unwrap();
+        assert_eq!(std::fs::read(aside).unwrap(), b"{");
+        recovered.save(&paths).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sharing_violation_preserves_state_until_retry() {
+        use std::io::Read;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        fn check_lock<T>(
+            paths: &Paths,
+            path: PathBuf,
+            load: impl Fn(&Paths) -> T,
+            save: impl Fn(&T, &Paths) -> Result<(), Error>,
+        ) {
+            let before = std::fs::read(&path).unwrap();
+            // Deny reads but allow writes and replacement, as in the reset case.
+            let mut lock = std::fs::File::options().read(true).share_mode(6).open(&path).unwrap();
+            let fallback = load(paths);
+            assert!(save(&fallback, paths).is_err());
+            assert!(matches!(crate::Engine::new(&paths.root), Err(Error::Io(e)) if e.raw_os_error() == Some(32)));
+            // A replacement would be readable even while the old handle is locked.
+            assert_eq!(std::fs::read(&path).unwrap_err().raw_os_error(), Some(32));
+            let mut held = Vec::new();
+            lock.read_to_end(&mut held).unwrap();
+            assert_eq!(held, before);
+            drop(lock);
+            let retry = Paths::new(&paths.root).unwrap();
+            assert!(save(&fallback, &retry).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            let reopened = load(&retry);
+            save(&reopened, paths).unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path()).unwrap();
+        let mut settings = Settings::load(&paths);
+        settings.language = "ru".into();
+        settings.save(&paths).unwrap();
+        ProfileIndex::default().save(&paths).unwrap();
+
+        check_lock(&paths, paths.settings(), Settings::load, Settings::save);
+        check_lock(&paths, paths.profiles_index(), ProfileIndex::load, ProfileIndex::save);
+        let reopened = Settings::try_load(&paths).unwrap();
+        assert_eq!(reopened.device_id, settings.device_id);
+        assert_eq!(reopened.language, "ru");
+        assert!(ProfileIndex::try_load(&paths).unwrap().profiles.is_empty());
     }
 
     #[test]
