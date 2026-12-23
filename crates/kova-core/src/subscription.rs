@@ -78,7 +78,7 @@ pub fn parse(body: &str) -> Result<Parsed, ParseError> {
         return finish(Format::WireGuard, &mut vec![node], warnings);
     }
     if looks_like_clash(body) {
-        let doc: Value = serde_yaml_ng::from_str(body).map_err(|e| ParseError::Clash(e.to_string()))?;
+        let doc = clash::profile(body).map_err(ParseError::Clash)?;
         let mut nodes = Vec::new();
         let mut warnings = Vec::new();
         for p in doc.get("proxies").and_then(Value::as_array).into_iter().flatten() {
@@ -122,7 +122,7 @@ pub fn parse(body: &str) -> Result<Parsed, ParseError> {
                 }
             }
             Err(links::LinkError::Invalid { scheme, reason })
-                if matches!(scheme, "MASQUE" | "Mieru" | "Sudoku" | "TrustTunnel") && first && lines.peek().is_none() =>
+                if matches!(scheme, "MASQUE" | "Mieru" | "Sudoku" | "TrustTunnel" | "Hysteria2" | "WireGuard") && first && lines.peek().is_none() =>
             {
                 return Err(ParseError::ShareLink { scheme, reason });
             }
@@ -266,7 +266,16 @@ fn wireguard_conf(body: &str) -> Option<(Node, Vec<String>)> {
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
-            get.insert((section.clone(), k.trim().to_ascii_lowercase()), v.trim().to_string());
+            let key = (section.clone(), k.trim().to_ascii_lowercase());
+            if section == "interface" && key.1 == "address" {
+                let addresses = get.entry(key).or_default();
+                if !addresses.is_empty() {
+                    addresses.push(',');
+                }
+                addresses.push_str(v.trim());
+            } else {
+                get.insert(key, v.trim().to_string());
+            }
         }
     }
     let field = |sec: &str, k: &str| get.get(&(sec.to_string(), k.to_string())).cloned().filter(|v| !v.is_empty());
@@ -284,6 +293,9 @@ fn wireguard_conf(body: &str) -> Option<(Node, Vec<String>)> {
         .filter(|r| r.len() == 3)
         .unwrap_or_default();
     let addresses: Vec<String> = field("interface", "address").map(|a| a.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()).unwrap_or_default();
+    if addresses.is_empty() {
+        return None;
+    }
     let host = host.trim_matches(['[', ']']).to_string();
     let node = Node {
         name: if host.contains("cloudflareclient.com") || host.starts_with("162.159.") { "Cloudflare WARP".into() } else { format!("WireGuard {host}") },
@@ -502,7 +514,7 @@ mod tests {
         let tls = json!({"certificates": [{"certificate": ["test root"]}]});
         for stream in [
             json!({"network": "raw", "tlsSettings": tls}),
-            json!({"network": "xhttp", "xhttpSettings": {"downloadSettings": {"security": "tls", "tlsSettings": tls}}}),
+            json!({"network": "xhttp", "xhttpSettings": {"mode": "stream-one", "downloadSettings": {"security": "tls", "tlsSettings": tls}}}),
             json!({"network": "xhttp", "xhttpSettings": {"mode": "stream-one", "extra": {"downloadSettings": {"security": "tls", "tlsSettings": tls}}}}),
         ] {
             let raw = json!({"outbounds": [{"protocol": "trojan", "settings": {"address": "example.com", "port": 443, "password": "test"}, "streamSettings": stream}]}).to_string();
@@ -510,6 +522,99 @@ mod tests {
             assert!(matches!(without_certificate_authorities(&raw, &parsed), Err(ParseError::XrayAuthorities)));
             assert_eq!(without_xray_certificate_authorities(&raw, parsed.format).unwrap().0, 1);
         }
+    }
+
+    #[test]
+    fn inline_xhttp_options_are_kept_and_certificates_require_review() {
+        let raw = r#"{"outbounds":[{"protocol":"trojan","settings":{"address":"a.example","port":443,"password":"pw"},
+            "streamSettings":{"network":"xhttp","xhttpSettings":{"path":"/path","xPaddingBytes":"100-200",
+                "downloadSettings":{"security":"tls","tlsSettings":{"serverName":"d.example","certificates":[{"certificate":["test root"]}]}}}}}]}"#;
+        let parsed = parse(raw).unwrap();
+        let (count, stripped) = without_certificate_authorities(raw, &parsed).unwrap().unwrap();
+        assert_eq!(count, 1);
+        for (profile, trusted) in [(parsed, true), (parse(&stripped).unwrap(), false)] {
+            let out = crate::gen_xray::outbound(&profile.nodes[0]).unwrap();
+            let x = &out["streamSettings"]["xhttpSettings"];
+            assert_eq!(x["path"], "/path");
+            assert_eq!(x["extra"]["xPaddingBytes"], "100-200");
+            let tls = &x["extra"]["downloadSettings"]["tlsSettings"];
+            assert_eq!(tls["serverName"], "d.example");
+            assert_eq!(tls.get("certificates").is_some(), trusted);
+        }
+    }
+
+    #[test]
+    fn clash_merges_are_applied_before_listing_servers_and_groups() {
+        let raw = "tpl: &tpl {type: hysteria2, port: 443, password: pw, up: 1 Gbps}\n\
+            proxies: [{<<: *tpl, name: A, server: a.example}]\n\
+            group: &group {type: select, proxies: [A]}\n\
+            proxy-groups: [{<<: *group, name: Main}]";
+        let parsed = parse(raw).unwrap();
+        assert_eq!(clash::to_clash(&parsed.nodes[0])["up"], "1000 Mbps");
+        assert_eq!(clash::groups(raw)[0].members, ["A"]);
+    }
+
+    #[test]
+    fn names_unsuitable_as_rule_targets_still_match_saved_selections() {
+        let p = parse("trojan://pw@a.example:443#Amsterdam%2C%20NL").unwrap();
+        assert_eq!(p.nodes[0].name, "Amsterdam, NL");
+        assert!(!crate::gen_mihomo::rule_server_name(&p.nodes[0].name));
+    }
+
+    #[test]
+    fn names_for_generated_profiles_do_not_collide_with_groups() {
+        let raw = ["Auto", "Proxy", "Fallback", "DIRECT", "REJECT", "Trojan (Auto)", "US · fastest"]
+            .map(|name| format!("trojan://pw@a.example:443#{name}")).join("\n");
+        let p = parse(&raw).unwrap();
+        let mut names = std::collections::HashSet::new();
+        for n in p.nodes {
+            assert!(crate::gen_mihomo::rule_server_name(&n.name));
+            assert!(names.insert(n.name));
+        }
+    }
+
+    #[test]
+    fn unsupported_transports_are_skipped_with_reasons() {
+        let mut raw = "trojan://pw@a.example\nvless://id@a?type=kcp\nvless://id@a?type=quic\nvless://id@a?headerType=http".to_string();
+        for opt in [r#""net":"kcp""#, r#""type":"http""#] {
+            let data = format!(r#"{{"add":"a","port":443,"id":"u",{opt}}}"#);
+            raw.push_str(&format!("\nvmess://{}", base64::engine::general_purpose::STANDARD.encode(data)));
+        }
+        let p = parse(&raw).unwrap();
+        assert_eq!(p.nodes.len(), 1);
+        assert_eq!(p.warnings.len(), 5);
+    }
+
+    #[test]
+    fn singbox_list_and_scalar_fields_plugins_and_port_ranges() {
+        let raw = r#"{"outbounds":[
+            {"type":"trojan","server":"a","server_port":443,"password":"pw","tls":{"enabled":true,"alpn":"h2"},"transport":{"type":"ws","headers":{"Host":["cdn.example"]}}},
+            {"type":"wireguard","server":"b","server_port":443,"private_key":"p","peer_public_key":"q","local_address":"10.0.0.1/32"},
+            {"type":"shadowsocks","server":"c","server_port":443,"method":"aes-128-gcm","password":"p","plugin":"obfs-local","plugin_opts":"obfs=tls;obfs-host=cdn.example"},
+            {"type":"hysteria2","server":"d","password":"pw","server_ports":["1000:2000","3000:4000"]},
+            {"type":"vmess","server":"e","server_port":443,"uuid":"id","transport":{"type":"quic"}}
+        ]}"#;
+        let p = parse(raw).unwrap();
+        assert_eq!(p.warnings.len(), 1);
+        assert!(p.warnings[0].contains("unsupported"));
+        let nodes: Vec<_> = p.nodes.iter().map(clash::to_clash).collect();
+        assert_eq!(nodes[0]["ws-opts"]["headers"]["Host"], "cdn.example");
+        assert_eq!(nodes[0]["alpn"][0], "h2");
+        assert_eq!(nodes[1]["ip"], "10.0.0.1");
+        assert_eq!(nodes[2]["plugin"], "obfs");
+        assert_eq!(nodes[2]["plugin-opts"]["mode"], "tls");
+        assert_eq!(nodes[3]["ports"], "1000-2000,3000-4000");
+    }
+
+    #[test]
+    fn repeated_wireguard_addresses_survive_and_missing_addresses_are_skipped() {
+        let conf = "[Interface]\nPrivateKey=p\nAddress=10.0.0.2/32\nAddress=fd00::2/128\n[Peer]\nPublicKey=q\nEndpoint=a.example:443";
+        let n = clash::to_clash(&parse(conf).unwrap().nodes[0]);
+        assert_eq!(n["ip"], "10.0.0.2");
+        assert_eq!(n["ipv6"], "fd00::2");
+        let p = parse("wireguard://p@a.example:443?publickey=q\ntrojan://pw@b.example:443").unwrap();
+        assert_eq!(p.nodes.len(), 1);
+        assert!(p.warnings[0].contains("missing local address"));
     }
 
     #[test]

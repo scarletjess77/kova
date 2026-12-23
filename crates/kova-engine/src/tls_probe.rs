@@ -90,13 +90,19 @@ async fn probe(addr: SocketAddr, name: &str, fragment: bool) -> Option<String> {
         if n == 0 {
             return None;
         }
-        conn.read_tls(&mut &buf[..n]).ok()?;
-        // A failure after the certificate was seen still leaves the pin.
-        let processed = conn.process_new_packets();
-        if let Some(pin) = recorder.leaf.lock().unwrap().take() {
-            return Some(pin);
+        // rustls can consume only part of a socket read, especially for long chains.
+        let mut pending = &buf[..n];
+        while !pending.is_empty() {
+            if conn.read_tls(&mut pending).ok()? == 0 {
+                return None;
+            }
+            // A failure after the certificate was seen still leaves the pin.
+            let processed = conn.process_new_packets();
+            if let Some(pin) = recorder.leaf.lock().unwrap().take() {
+                return Some(pin);
+            }
+            processed.ok()?;
         }
-        processed.ok()?;
     }
 }
 

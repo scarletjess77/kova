@@ -43,6 +43,7 @@ class KovaVpnService : VpnService() {
         var networkDns: List<String> = emptyList()
             private set
 
+        @Volatile
         private var instance: KovaVpnService? = null
         private var pending: OpenRequest? = null
         private const val CHANNEL = "vpn"
@@ -60,6 +61,9 @@ class KovaVpnService : VpnService() {
                 done(null, e.message ?: e.toString())
             }
         }
+
+        fun screenOn(): Boolean =
+            instance?.getSystemService(android.os.PowerManager::class.java)?.isInteractive ?: true
 
         fun close() {
             val attempt = pending
@@ -83,15 +87,11 @@ class KovaVpnService : VpnService() {
             KovaWidget.refresh(context)
         }
 
-        /**
-         * Disconnect from outside the window (the tile, the notification): through Kova,
-         * so the core stops too, or when Kova isn't there to ask, by closing the VPN.
-         */
         fun requestStop() {
-            // With Kova's window closed the Rust side can stop its cores but can't reach
-            // this service, so the VPN closes here too.
-            val delivered = Actions.send(Actions.DISCONNECT, keep = false)
-            if (!delivered || !MainActivity.isOpen()) close()
+            // Rust owns the descriptor. Keep showing the VPN until Rust closes it
+            // and calls close(), even if no window is open.
+            Actions.queue.send(Actions.DISCONNECT)
+            if (!active && pending == null) close()
         }
     }
 
@@ -135,7 +135,7 @@ class KovaVpnService : VpnService() {
             return
         }
         waiting = true
-        if (!Actions.send(Actions.CONNECT, keep = true)) {
+        if (!Actions.queue.send(Actions.CONNECT)) {
             try {
                 startActivity(MainActivity.connectIntent(this).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (_: Exception) {
@@ -218,7 +218,10 @@ class KovaVpnService : VpnService() {
     override fun onRevoke() {
         // Android can revoke the VPN from a Binder thread.
         Handler(Looper.getMainLooper()).post {
-            if (instance === this) close()
+            if (instance === this) {
+                Actions.queue.send(Actions.DISCONNECT)
+                close()
+            }
         }
     }
 
@@ -271,7 +274,7 @@ class KovaVpnService : VpnService() {
                 }
                 if (kind != lastNetwork) {
                     lastNetwork = kind
-                    Actions.send("network:$kind", keep = true)
+                    Actions.queue.send("network:$kind")
                 }
             }
 
@@ -285,7 +288,7 @@ class KovaVpnService : VpnService() {
             override fun onAvailable(network: Network) {
                 if (networkLost) {
                     networkLost = false
-                    Actions.send("network:back", keep = true)
+                    Actions.queue.send("network:back")
                 }
             }
 
@@ -295,7 +298,7 @@ class KovaVpnService : VpnService() {
                 val dns = underlyingDns(cm, network, lp)
                 if (dns.isNotEmpty() && dns != lastDns) {
                     lastDns = dns
-                    Actions.send("dns:" + dns.joinToString(","), keep = true)
+                    Actions.queue.send("dns:" + dns.joinToString(","))
                 }
             }
         }

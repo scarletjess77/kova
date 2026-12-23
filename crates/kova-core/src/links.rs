@@ -222,7 +222,11 @@ fn split_uri(s: &str, scheme: &'static str) -> Result<Uri, LinkError> {
     let mut map = HashMap::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        map.insert(decode(k).to_ascii_lowercase(), decode(v));
+        let key = decode(k).to_ascii_lowercase();
+        if scheme == "Hysteria2" && key == "pinsha256" && map.contains_key(&key) {
+            return Err(invalid(scheme, "duplicate certificate pin"));
+        }
+        map.insert(key, decode(v));
     }
     Ok(Uri { user, pass, host, port_spec, query: map, name })
 }
@@ -287,10 +291,10 @@ fn csv(s: Option<String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn transport_from(u: &Uri) -> Transport {
+fn transport_from(u: &Uri, scheme: &'static str) -> Result<Transport, LinkError> {
     let path = u.q(&["path"]).unwrap_or_default();
     let host = u.q(&["host"]);
-    match u.q(&["type", "network"]).as_deref().unwrap_or("tcp") {
+    Ok(match u.q(&["type", "network"]).as_deref().unwrap_or("tcp") {
         "ws" | "websocket" => Transport::Ws { path: or_root(path), host },
         "grpc" | "gun" => Transport::Grpc {
             service_name: u.q(&["serviceName", "service_name"]).unwrap_or(path),
@@ -303,8 +307,10 @@ fn transport_from(u: &Uri) -> Transport {
             mode: u.q(&["mode"]),
             extra: u.q(&["extra"]).and_then(|e| serde_json::from_str(&e).ok()),
         },
-        _ => Transport::Tcp,
-    }
+        "tcp" | "raw" if u.q(&["headerType"]).is_none_or(|h| h == "none") => Transport::Tcp,
+        "tcp" | "raw" => return Err(invalid(scheme, "unsupported TCP header")),
+        _ => return Err(invalid(scheme, "unsupported transport")),
+    })
 }
 
 fn or_root(p: String) -> String {
@@ -348,7 +354,7 @@ fn parse_vless(s: &str) -> Result<Node, LinkError> {
             flow: u.q(&["flow"]),
             encryption: u.q(&["encryption"]).filter(|e| e != "none"),
         },
-        transport: transport_from(&u),
+        transport: transport_from(&u, "VLESS")?,
         tls: tls_from(&u, false),
         udp: true,
         mux: None,
@@ -363,7 +369,7 @@ fn parse_trojan(s: &str) -> Result<Node, LinkError> {
         server: u.host.clone(),
         port: u.port("Trojan")?,
         protocol: Protocol::Trojan { password },
-        transport: transport_from(&u),
+        transport: transport_from(&u, "Trojan")?,
         tls: tls_from(&u, true),
         udp: true,
         mux: None,
@@ -384,7 +390,7 @@ fn parse_vmess(s: &str) -> Result<Node, LinkError> {
                 alter_id: 0,
                 cipher: u.q(&["encryption", "scy"]).unwrap_or_else(|| "auto".into()),
             },
-            transport: transport_from(&u),
+            transport: transport_from(&u, "VMess")?,
             tls: tls_from(&u, false),
             udp: true,
             mux: None,
@@ -408,7 +414,9 @@ fn parse_vmess(s: &str) -> Result<Node, LinkError> {
         "h2" | "http" => Transport::H2 { path: or_root(path), host },
         "httpupgrade" => Transport::HttpUpgrade { path: or_root(path), host },
         "xhttp" | "splithttp" => Transport::Xhttp { path: or_root(path), host, mode: None, extra: None },
-        _ => Transport::Tcp,
+        "tcp" | "raw" | "" if str_of("type").is_none_or(|h| h.is_empty() || h == "none") => Transport::Tcp,
+        "tcp" | "raw" | "" => return Err(invalid("VMess", "unsupported TCP header")),
+        _ => return Err(invalid("VMess", "unsupported transport")),
     };
     let tls = match str_of("tls").as_deref() {
         Some("tls") => Some(Tls {
@@ -452,7 +460,7 @@ fn parse_ss(s: &str) -> Result<Node, LinkError> {
     let full = if body.contains('@') {
         body.to_string()
     } else {
-        b64_text(body).ok_or_else(|| invalid("Shadowsocks", "could not decode"))?
+        b64_text(&decode(body)).ok_or_else(|| invalid("Shadowsocks", "could not decode"))?
     };
     let (userinfo, hostport) = full.rsplit_once('@').ok_or_else(|| invalid("Shadowsocks", "missing server"))?;
     // SIP002 base64-encodes `method:password`; SS-2022 links percent-encode it instead.
@@ -462,7 +470,7 @@ fn parse_ss(s: &str) -> Result<Node, LinkError> {
         if plain.contains(':') {
             plain
         } else {
-            b64_text(userinfo).ok_or_else(|| invalid("Shadowsocks", "bad credentials"))?
+            b64_text(&plain).ok_or_else(|| invalid("Shadowsocks", "bad credentials"))?
         }
     };
     let (method, password) = creds.split_once(':').ok_or_else(|| invalid("Shadowsocks", "bad credentials"))?;
@@ -521,7 +529,7 @@ fn sip003_escape(s: &str) -> String {
     out
 }
 
-fn parse_sip003_plugin(spec: &str) -> Option<SsPlugin> {
+pub(crate) fn parse_sip003_plugin(spec: &str) -> Option<SsPlugin> {
     let parts = split_unescaped(spec, ';');
     let name = sip003_unescape(parts.first()?);
     let name = name.trim();
@@ -573,7 +581,14 @@ fn parse_hy2(s: &str) -> Result<Node, LinkError> {
     let u = split_uri(s, "Hysteria2")?;
     let password = u.secret().ok_or_else(|| invalid("Hysteria2", "missing password"))?;
     // `host:443,20000-30000` or `?mport=20000-30000` means port hopping.
-    let hop = u.port_spec.split_once(',').map(|(_, r)| r.to_string()).or_else(|| u.q(&["mport", "ports"]));
+    let hop = match u.port_spec.split_once(',') {
+        Some((base, rest)) if !base.contains('-') => Some(rest.to_string()),
+        _ if u.port_spec.contains('-') => Some(u.port_spec.clone()),
+        _ => u.q(&["mport", "ports"]),
+    };
+    let pin = u.query.get("pinsha256")
+        .map(|raw| normalise_pin(raw).ok_or_else(|| invalid("Hysteria2", "invalid certificate pin")))
+        .transpose()?;
     Ok(Node {
         name: u.name.clone(),
         server: u.host.clone(),
@@ -593,7 +608,7 @@ fn parse_hy2(s: &str) -> Result<Node, LinkError> {
             fingerprint: None,
             insecure: u.flag(&["insecure", "allowInsecure"]),
             reality: None,
-            pin: None,
+            pin,
             ech: None,
         }),
         udp: true,
@@ -638,10 +653,13 @@ fn parse_wireguard(s: &str) -> Result<Node, LinkError> {
     let public_key = u
         .q(&["publickey", "public_key", "peer_public_key", "pbk"])
         .ok_or_else(|| invalid("WireGuard", "missing peer public key"))?;
-    let addresses = csv(u.q(&["address", "ip", "addresses", "local_address"]))
+    let addresses: Vec<_> = csv(u.q(&["address", "ip", "addresses", "local_address"]))
         .into_iter()
         .map(|a| if a.contains('/') { a } else if a.contains(':') { format!("{a}/128") } else { format!("{a}/32") })
         .collect();
+    if addresses.is_empty() {
+        return Err(invalid("WireGuard", "missing local address"));
+    }
     let reserved = u
         .q(&["reserved"])
         .map(|r| {
@@ -886,6 +904,9 @@ pub fn to_link(n: &Node) -> Option<String> {
         }
         Protocol::Hysteria2 { password, obfs, obfs_password, ports, .. } => {
             tls_simple(&mut q);
+            if let Some(pin) = n.tls.as_ref().and_then(|tls| tls.pin.as_ref()) {
+                q.push("pinSHA256", pin.clone());
+            }
             q.push("obfs", obfs.clone().unwrap_or_default());
             q.push("obfs-password", obfs_password.clone().unwrap_or_default());
             q.push("mport", ports.clone().unwrap_or_default());
@@ -1028,6 +1049,8 @@ mod tests {
     fn ss_sip002_and_legacy_and_2022() {
         let a = parse_link("ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ@198.51.100.1:8388#A").unwrap();
         assert!(matches!(&a.protocol, Protocol::Shadowsocks { method, password, .. } if method == "aes-256-gcm" && password == "password"));
+        let padded = parse_link("ss://YWVzLTEyOC1nY206dGVzdA%3D%3D@a.example:443").unwrap();
+        assert!(matches!(padded.protocol, Protocol::Shadowsocks { password, .. } if password == "test"));
         let legacy = format!("ss://{}#B", base64::engine::general_purpose::STANDARD.encode("chacha20-ietf-poly1305:pw@198.51.100.2:443"));
         let b = parse_link(&legacy).unwrap();
         assert_eq!(b.server, "198.51.100.2");
@@ -1039,8 +1062,27 @@ mod tests {
     }
 
     #[test]
+    fn hysteria2_pin_survives_import_generation_and_sharing() {
+        let pin = "ab".repeat(32);
+        let link = format!("hysteria2://pw@a.example:443/?insecure=1&sni=a.example&pinSHA256={}", pin.to_uppercase());
+        let node = parse_link(&link).unwrap();
+        assert_eq!(crate::clash::to_clash(&node)["fingerprint"], pin);
+        let exported = to_link(&node).unwrap();
+        assert!(exported.contains("pinSHA256="));
+        assert_eq!(parse_link(&exported).unwrap().tls, node.tls);
+        for bad in ["", "xyz", "ab&pinSHA256="] {
+            assert!(parse_link(&format!("hy2://pw@a.example?insecure=1&pinSHA256={bad}")).is_err());
+        }
+    }
+
+    #[test]
     fn hysteria2_port_hopping() {
         let n = parse_link("hy2://secret@203.0.113.87:443,20000-30000/?sni=example.com&obfs=salamander&obfs-password=pw&insecure=1#DE").unwrap();
+        for ports in ["20000-30000", "20000-30000,443"] {
+            let node = parse_link(&format!("hy2://secret@a.example:{ports}")).unwrap();
+            assert_eq!(node.port, 20000);
+            assert_eq!(crate::clash::to_clash(&node)["ports"], ports);
+        }
         assert_eq!(n.port, 443);
         assert!(matches!(&n.protocol, Protocol::Hysteria2 { ports: Some(p), obfs: Some(o), .. } if p == "20000-30000" && o == "salamander"));
         assert!(n.tls.unwrap().insecure);

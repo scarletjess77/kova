@@ -34,6 +34,26 @@ class MainActivity : TauriActivity() {
     @JvmStatic
     fun isOpen(): Boolean = live > 0
 
+    // Direct JNI calls from Rust. These methods must work without an activity.
+    @JvmStatic
+    fun takeVpnAction(): String = Actions.queue.take()
+
+    @JvmStatic
+    fun vpnActive(): Boolean = KovaVpnService.active
+
+    @JvmStatic
+    fun screenOn(): Boolean = KovaVpnService.screenOn()
+
+    @JvmStatic
+    fun stopVpn() {
+      android.os.Handler(android.os.Looper.getMainLooper()).post { KovaVpnService.close() }
+    }
+
+    @JvmStatic
+    fun vpnDetails(node: String, speeds: String) {
+      android.os.Handler(android.os.Looper.getMainLooper()).post { KovaVpnService.setDetails(node, speeds) }
+    }
+
     private const val PREFS = "kova.window"
     private const val FULL_SCREEN = "full_screen"
     private const val BAR_COLOR = "bar_color"
@@ -95,14 +115,17 @@ class MainActivity : TauriActivity() {
     }
     // Closed from the recent apps while connected, Kova keeps running for the VPN; opened
     // again, it needs its page in this new window.
-    if (opened) Actions.send(Actions.WINDOW, keep = true)
+    // Merge the intent with a pending always-on request before waking the
+    // consumer. Connecting needs the restored page.
+    connectIfAsked(intent)
+    Actions.queue.window(open = true, recreate = opened)
     opened = true
     applyFullScreen()
-    connectIfAsked(intent)
   }
 
   override fun onDestroy() {
     live--
+    if (!isOpen()) Actions.queue.window(open = false)
     super.onDestroy()
   }
 
@@ -145,6 +168,6 @@ class MainActivity : TauriActivity() {
     if (intent?.component?.className != "app.kova.client.Connect" || intent.getBooleanExtra(HANDLED, false)) return
     intent.putExtra(HANDLED, true)
     // Waits for Kova to be ready when it is only just starting.
-    Actions.send(Actions.CONNECT, keep = true)
+    Actions.queue.send(Actions.CONNECT)
   }
 }

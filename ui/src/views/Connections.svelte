@@ -201,7 +201,7 @@
       <tbody>
         {#each shown as r (r.id)}
           <tr>
-            <td><span class="host selectable">{r.host}</span><span class="muted">:{r.port}</span> <span class="chip mono">{r.network}</span></td>
+            <td><bdi dir="ltr"><span class="host selectable">{r.host}</span><span class="muted">:{r.port}</span></bdi> <span class="chip mono">{r.network}</span></td>
             <td class="muted">{r.process || '—'}</td>
             <td><span class="rt">{r.rule}</span></td>
             <td><span class="pol" class:direct={isDirect(r)} class:proxy={!isDirect(r)}>{r.chains.map(displayName).join(' › ')}</span></td>

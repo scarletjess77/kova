@@ -3,7 +3,7 @@
   import { api, COMBINED, type CorePreference, type Profile } from '../lib/api';
   import { subscriptionFailure } from '../lib/errors';
   import { daysUntil, fmtAgo, fmtDate, warningCount } from '../lib/format';
-  import { t, tn } from '../lib/i18n.svelte';
+  import { i18n, t, tn } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
   import EditorModal from '../components/EditorModal.svelte';
   import ShareModal from '../components/ShareModal.svelte';
@@ -302,6 +302,9 @@
             {#if sel.source.kind === 'remote'}
               <div class="fld"><label for="pf-every">{t('Auto-update')}</label>
                 <select id="pf-every" class="input" value={String(sel.source.update_hours)} onchange={(e) => edit({ update_hours: Number(e.currentTarget.value) })}>
+                  {#if ![0, 1, 3, 6, 12, 24, 48, 72].includes(sel.source.update_hours)}
+                    <option value={String(sel.source.update_hours)}>{new Intl.NumberFormat(i18n.lang, { style: 'unit', unit: 'hour', unitDisplay: 'long' }).format(sel.source.update_hours)}</option>
+                  {/if}
                   <option value="0">{t('Off')}</option><option value="1">{t('Every hour')}</option><option value="3">{t('Every 3 hours')}</option><option value="6">{t('Every 6 hours')}</option><option value="12">{t('Every 12 hours')}</option><option value="24">{t('Every day')}</option><option value="48">{t('Every 2 days')}</option><option value="72">{t('Every 3 days')}</option>
                 </select></div>
             {/if}

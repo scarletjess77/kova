@@ -40,7 +40,7 @@ proxy-providers:
   more:
     type: "http"
     url: "https://sub.example/list"
-    exclude-filter: "🇷🇺|^\\s*RU(?:[\\s\\d\\-_|·.]|$)|(?i:russia|россия)"
+    exclude-filter: "🇷🇺|^\\s*RU(?:[\\s\\d\\-_|·.]|$)|(?:^|[^\\p{L}])(?i:russia|россия)(?:[^\\p{L}]|$)"
 ntp:
   enable: true
   server: "time.example"

@@ -20,8 +20,11 @@
   const QR_LIMIT = 2000;
   let svg = $derived.by(() => {
     if (!text || text.length > QR_LIMIT || profile.format === 'clash' || profile.format === 'sing-box' || profile.format === 'xray') return null;
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.length > QR_LIMIT) return null;
     const qr = qrcode(0, 'L');
-    qr.addData(text, 'Byte');
+    // The generator reads one low byte per character in Byte mode.
+    qr.addData(String.fromCharCode(...bytes), 'Byte');
     qr.make();
     return qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
   });

@@ -86,6 +86,40 @@ fn transport_of(p: &Value) -> Transport {
     }
 }
 
+/// Mihomo's rates are decimal. The node model stores whole Mbps.
+fn mbps(raw: &str) -> Option<u32> {
+    let raw = raw.trim();
+    let end = raw.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(raw.len());
+    let rate = raw[..end].parse::<f64>().ok()?;
+    let scale = match raw[end..].trim().to_ascii_lowercase().as_str() {
+        "gbps" => 1000.0,
+        "" | "mbps" => 1.0,
+        "kbps" => 0.001,
+        "bps" => 0.000001,
+        _ => return None,
+    };
+    let mbps = (rate * scale).round();
+    (mbps >= 1.0 && mbps <= u32::MAX as f64).then_some(mbps as u32)
+}
+
+pub(crate) fn server_type(kind: &str) -> bool {
+    !["direct", "reject", "reject-drop", "pass", "dns", "compatible"].iter().any(|action| action.eq_ignore_ascii_case(kind.trim()))
+}
+
+/// The combined list uses only servers, never policy actions from standalone profiles.
+pub fn is_server(node: &Node) -> bool {
+    match &node.protocol {
+        Protocol::XrayOutbound { .. } => true, // Opaque outbounds can supply their own endpoint.
+        Protocol::Other { kind, .. } => server_type(kind) && !node.server.trim().is_empty(),
+        _ => !node.server.trim().is_empty(),
+    }
+}
+
+pub(crate) fn profile(raw: &str) -> Result<Value, String> {
+    let doc = crate::gen_mihomo::server_lists(raw).map_err(|e| e.to_string())?;
+    serde_json::to_value(doc).map_err(|e| e.to_string())
+}
+
 /// Convert one Clash proxy mapping. Unknown types become [`Protocol::Other`].
 pub fn from_clash(p: &Value) -> Result<Node, String> {
     let name = s(p, "name").ok_or("proxy without a name")?;
@@ -127,8 +161,8 @@ pub fn from_clash(p: &Value) -> Result<Node, String> {
                 obfs: s(p, "obfs"),
                 obfs_password: s(p, "obfs-password"),
                 ports: s(p, "ports"),
-                up_mbps: s(p, "up").and_then(|x| x.split_whitespace().next().and_then(|n| n.parse().ok())),
-                down_mbps: s(p, "down").and_then(|x| x.split_whitespace().next().and_then(|n| n.parse().ok())),
+                up_mbps: s(p, "up").and_then(|x| mbps(&x)),
+                down_mbps: s(p, "down").and_then(|x| mbps(&x)),
             },
             Transport::Tcp,
             tls_of(p, true),
@@ -430,7 +464,7 @@ pub struct ClashGroup {
 
 /// The proxy groups of a Clash config, in file order. Empty if it can't be read.
 pub fn groups(raw: &str) -> Vec<ClashGroup> {
-    let Ok(doc) = serde_yaml_ng::from_str::<Value>(raw) else { return Vec::new() };
+    let Ok(doc) = profile(raw) else { return Vec::new() };
     doc.get("proxy-groups")
         .and_then(Value::as_array)
         .into_iter()

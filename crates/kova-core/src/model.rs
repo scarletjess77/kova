@@ -400,6 +400,9 @@ pub fn dedupe_names(nodes: &mut [Node]) {
         if n.name.trim().is_empty() {
             n.name = format!("{}:{}", n.server, n.port);
         }
+        if crate::gen_mihomo::reserved_server_name(&n.name) {
+            n.name = crate::links::simple_name(&n.protocol_label(), std::mem::take(&mut n.name));
+        }
         if let Some(mut i) = used.get(n.name.as_str()).copied() {
             while used.contains_key(format!("{} {i}", n.name).as_str()) {
                 i += 1;

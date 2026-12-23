@@ -481,11 +481,12 @@ impl Service {
         // The lock keeps a refresh from installing another copy until this run has linked
         // its files (see `refresh_geodata_later`).
         let geo = GEO.lock().await;
-        match geodata::ensure(&cores_dir, source, None).await {
-            Ok((_, true)) => self.log("Downloaded routing data for the Kova service"),
-            Ok((_, false)) => {}
+        match tokio::time::timeout(Duration::from_secs(20), geodata::ensure(&cores_dir, source, None)).await {
+            Ok(Ok((_, true))) => self.log("Downloaded routing data for the Kova service"),
+            Ok(Ok((_, false))) => {}
             // Not fatal: Mihomo can still fetch its own copy from geox-url.
-            Err(e) => self.log(&format!("routing data download failed: {e}")),
+            Ok(Err(e)) => self.log(&format!("routing data download failed: {e}")),
+            Err(_) => self.log("routing data download timed out"),
         }
 
         self.stop_core(None).await;

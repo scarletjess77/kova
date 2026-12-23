@@ -102,6 +102,7 @@ pub(super) fn refresh(bundle: &Path, installed: &Path, digest: &str, verify: imp
 /// Seed only missing files. Once either half comes from the installer, the
 /// old source and verification flag no longer describe the installed pair.
 pub(super) fn seed_data(bundle: &Path, installed: &Path) {
+    let mut copied = 0;
     for name in kova_engine::geodata::FILES {
         let path = installed.join(name);
         if path.try_exists().unwrap_or(true) {
@@ -112,9 +113,23 @@ pub(super) fn seed_data(bundle: &Path, installed: &Path) {
             continue;
         }
         let Ok(mut output) = File::options().write(true).create_new(true).open(&path) else { continue };
-        if io::copy(&mut source, &mut output).is_err() {
+        if matches!(io::copy(&mut source, &mut output), Ok(n) if n > 0) {
+            copied += 1;
+        } else {
             drop(output);
             let _ = fs::remove_file(path);
+        }
+    }
+    // A repaired half may be paired with another source. Only identify a
+    // complete installer pair, without claiming a publisher digest check.
+    if copied == kova_engine::geodata::FILES.len() {
+        let marker = kova_engine::geodata::Marker {
+            source: kova_core::options::GeoSource::Default.id(),
+            verified: false,
+            updated_at: kova_engine::store::now(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&marker) {
+            let _ = kova_engine::store::write_atomic(&installed.join("geodata.json"), &bytes);
         }
     }
 }
@@ -307,6 +322,20 @@ mod tests {
         fs::create_dir(installed.path().join("geodata.json")).unwrap();
         seed_data(bundle.path(), installed.path());
         assert!(!installed.path().join("geoip.dat").exists());
+    }
+
+    #[tokio::test]
+    async fn a_complete_installer_pair_is_reused_offline() {
+        let bundle = tempfile::tempdir().unwrap();
+        let installed = tempfile::tempdir().unwrap();
+        for name in kova_engine::geodata::FILES {
+            fs::write(bundle.path().join(name), b"default").unwrap();
+        }
+        seed_data(bundle.path(), installed.path());
+        let source = kova_core::options::GeoSource::Default;
+        let (marker, downloaded) = kova_engine::geodata::ensure(installed.path(), &source, Some("http://127.0.0.1:1")).await.unwrap();
+        assert!(!downloaded && !marker.verified);
+        assert_eq!(marker.source, source.id());
     }
 
     #[test]

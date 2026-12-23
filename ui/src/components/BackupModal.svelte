@@ -68,7 +68,9 @@
       if (opened?.id) void api.backupCancel(opened.id);
       return;
     }
-    summary = opened ?? null;
+    // Keep the password form after a typo. An unreadable file can be replaced.
+    if (opened) summary = opened;
+    else if (!summary?.needs_password) text = null;
   }
 
   async function restore(allowAuthorities: boolean) {

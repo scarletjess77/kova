@@ -18,13 +18,26 @@ use tokio::net::TcpListener;
 
 use crate::import::{Pending, Preview};
 
-/// The address other devices on the network reach this one at: the one the system would
-/// use to go out. Connecting a UDP socket sends nothing.
+/// A full-tunnel route to the Internet can point at Kova itself. Try the
+/// local broadcast and link-local multicast routes too. UDP connect only
+/// asks the OS for a route, without transmitting a packet.
 pub fn lan_ip() -> Option<IpAddr> {
-    let s = UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("8.8.8.8:80").ok()?;
-    let ip = s.local_addr().ok()?.ip();
-    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+    lan_route(|destination| {
+        let s = UdpSocket::bind("0.0.0.0:0").ok()?;
+        if destination == "255.255.255.255" {
+            s.set_broadcast(true).ok()?;
+        }
+        s.connect((destination, 80)).ok()?;
+        Some(s.local_addr().ok()?.ip())
+    })
+}
+
+fn lan_route(mut route: impl FnMut(&str) -> Option<IpAddr>) -> Option<IpAddr> {
+    ["8.8.8.8", "255.255.255.255", "224.0.0.251"].into_iter().filter_map(&mut route).find(|ip| {
+        let IpAddr::V4(v4) = ip else { return false };
+        // Mihomo's fake-IP/TUN range and the Android VPN interface.
+        !v4.is_loopback() && !v4.is_unspecified() && !matches!(v4.octets(), [198, 18 | 19, ..] | [172, 19, 0, 1])
+    })
 }
 
 #[derive(Serialize, Clone)]
@@ -338,6 +351,15 @@ button{{margin-top:12px;width:100%;height:48px;border:0;border-radius:10px;backg
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tun_route_never_becomes_the_other_device_address() {
+        let tun = "198.18.0.1".parse().unwrap();
+        let lan = "192.168.1.5".parse().unwrap();
+        assert_eq!(lan_route(|to| Some(if to == "8.8.8.8" { tun } else { lan })), Some(lan));
+        assert_eq!(lan_route(|_| Some(tun)), None);
+        assert_eq!(lan_route(|_| None), None);
+    }
 
     /// A phone opens the page, then posts a share link; a wrong address gets nothing.
     #[tokio::test]

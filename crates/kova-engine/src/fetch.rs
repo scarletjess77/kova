@@ -268,12 +268,15 @@ pub async fn subscription_guarded(url: &str, user_agent: Option<&str>, headers: 
             return Err(Error::Refused(format!("the address {} is not allowed", current.host_str().unwrap_or_default())));
         }
         let same_origin = current.scheme() == first.scheme() && current.host_str() == first.host_str() && current.port_or_known_default() == first.port_or_known_default();
-        let mut req = c.get(current.clone()).header("x-device-os", device_os());
+        let mut req = c.get(current.clone());
+        let overrides = |name: &str| same_origin && headers.iter().any(|h| h.name.trim().eq_ignore_ascii_case(name) && h.problem().is_none());
+        if !overrides("x-device-os") {
+            req = req.header("x-device-os", device_os());
+        }
         if same_origin {
-            if !device_id.is_empty() {
+            if !device_id.is_empty() && !overrides("x-hwid") {
                 req = req.header("x-hwid", device_id);
             }
-            // The profile's own headers last, so they can replace Kova's.
             for h in headers.iter().filter(|h| h.problem().is_none()) {
                 req = req.header(h.name.trim(), h.value.trim());
             }
@@ -309,6 +312,26 @@ pub async fn subscription_guarded(url: &str, user_agent: Option<&str>, headers: 
     Ok(sub)
 }
 
+fn disposition_filename(value: &str) -> Option<String> {
+    // A quoted filename may itself contain a semicolon or an escaped quote.
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut fields = value.split(|c| {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' && quoted {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        }
+        c == ';' && !quoted
+    });
+    let (_, name) = fields.find_map(|field| field.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("filename")))?;
+    let name = name.trim();
+    let name = name.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(name);
+    Some(name.chars().take(MAX_METADATA_CHARS).collect())
+}
+
 /// The subscription's details: from the response headers, and where a header is missing,
 /// from the `#key: value` comment lines some providers put at the top of the body. A header
 /// that is there but empty counts as missing; one that is there but unusable (a support
@@ -319,7 +342,7 @@ fn assemble(h: &reqwest::header::HeaderMap, body: String) -> Subscription {
     let header = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).filter(|v| !v.trim().is_empty()).map(str::to_string);
     let inline = |k: &str| inline.get(k).cloned();
     let title = header("profile-title").or_else(|| inline("profile-title")).map(|t| decode_title(&t).chars().take(MAX_METADATA_CHARS).collect::<String>()).or_else(|| {
-        header("content-disposition").and_then(|d| d.split("filename=").nth(1).map(|f| f.trim_matches(['"', ';', ' ']).to_string()))
+        header("content-disposition").and_then(|d| disposition_filename(&d))
     });
     let userinfo = header("subscription-userinfo").or_else(|| inline("subscription-userinfo"));
     Subscription {
@@ -528,6 +551,19 @@ connection: close
         let guard = super::Guard { allow: &|u| !u.contains("localhost"), local_dns_except: None };
         let err = super::subscription_guarded(&first, None, &[], None, "", &guard).await.unwrap_err();
         assert!(matches!(err, crate::Error::Refused(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn profile_device_headers_replace_defaults_and_filename_stops_at_the_next_field() {
+        let (url, task) = serve_once("content-disposition: attachment; filename=\"My; VPN\"; filename*=utf-8''other\r\n").await;
+        let headers = ["X-HWID", "X-Device-OS"].map(|name| crate::store::Header { name: name.into(), value: "own".into() });
+        let sub = super::subscription(&url, None, &headers, None, "original").await.unwrap();
+        let request = task.await.unwrap();
+        for key in ["x-hwid", "x-device-os"] {
+            assert_eq!(request.matches(&format!("{key}:")).count(), 1);
+            assert!(request.contains(&format!("{key}: own")));
+        }
+        assert_eq!(sub.title.as_deref(), Some("My; VPN"));
     }
 
     /// The profile's own headers and the device id stay with the origin the download

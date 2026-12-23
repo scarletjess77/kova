@@ -43,6 +43,40 @@ jobs:
       # nextest doesn't run documentation examples.
       - run: cargo test --workspace --doc
 
+  # Exercise the Android-only Rust and Kotlin paths before merging. The debug
+  # APK needs neither release keys nor the downloaded proxy executables.
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: android-debug
+      - run: npm ci
+      - name: Android NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" "platforms;android-36" > /dev/null
+          echo "NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Compile Android and generate the Tauri Gradle bindings
+        run: npx tauri android build --apk --debug --target aarch64
+      - name: Android unit tests
+        working-directory: src-tauri/gen/android
+        run: bash gradlew :app:testArm64DebugUnitTest
+
   unix:
     strategy:
       fail-fast: false

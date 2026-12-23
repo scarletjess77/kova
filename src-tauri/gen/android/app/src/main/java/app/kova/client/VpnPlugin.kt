@@ -27,12 +27,6 @@ import app.tauri.plugin.PluginManager
 import java.io.ByteArrayOutputStream
 
 @InvokeArg
-class DetailsArgs {
-    var node: String = ""
-    var speeds: String = ""
-}
-
-@InvokeArg
 class BarColorArgs {
     var color: String = ""
 }
@@ -63,9 +57,7 @@ class TunnelArgs {
 }
 
 /**
- * Kova's VPN as the Rust side sees it: asking for permission, opening the interface
- * (whose descriptor Rust hands to the core), closing it, whether it is still up, the
- * installed apps to choose from, and requests from the tile and the notification.
+ * VPN operations requiring an activity. Background control uses JNI directly.
  */
 @TauriPlugin(permissions = [Permission(strings = [android.Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")])
 class VpnPlugin(private val activity: Activity) : Plugin(activity) {
@@ -112,32 +104,6 @@ class VpnPlugin(private val activity: Activity) : Plugin(activity) {
         KovaVpnService.open(current, args) { fd, error ->
             if (fd != null) invoke.resolve(JSObject().put("fd", fd).put("dns", JSArray(KovaVpnService.networkDns))) else invoke.reject(error ?: "Could not start the VPN")
         }
-    }
-
-    @Command
-    fun stop(invoke: Invoke) {
-        KovaVpnService.close()
-        invoke.resolve()
-    }
-
-    /** Whether the VPN is up, and whether the screen is on (to work less while it is off). */
-    @Command
-    fun status(invoke: Invoke) {
-        val power = current.getSystemService(android.os.PowerManager::class.java)
-        invoke.resolve(JSObject().put("active", KovaVpnService.active).put("screenOn", power?.isInteractive ?: true))
-    }
-
-    @Command
-    fun details(invoke: Invoke) {
-        val args = invoke.parseArgs(DetailsArgs::class.java)
-        KovaVpnService.setDetails(args.node, args.speeds)
-        invoke.resolve()
-    }
-
-    /** Answered with the next request from the tile, the notification or always-on. */
-    @Command
-    fun nextAction(invoke: Invoke) {
-        Actions.next(invoke)
     }
 
     @Command

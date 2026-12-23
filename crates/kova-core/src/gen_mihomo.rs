@@ -663,14 +663,30 @@ fn spell_keys(doc: &mut Yaml) -> Result<(), GenError> {
     Ok(())
 }
 
-/// Resolve merges and canonicalize settings before validating the document.
 /// Custom YAML tags are rejected because they can change how a value is interpreted.
-fn read_yaml(raw: &str) -> Result<Yaml, GenError> {
+fn merged_yaml(raw: &str) -> Result<Yaml, GenError> {
     let mut doc: Yaml = serde_yaml_ng::from_str(raw).map_err(|e| GenError::Yaml(e.to_string()))?;
     if has_tag(&doc) {
         return Err(GenError::Yaml("the profile uses YAML tags (!name), which Kova does not allow".into()));
     }
     resolve_merges(&mut doc)?;
+    Ok(doc)
+}
+
+/// Reading a server list must not depend on unrelated sections like listeners.
+/// The full merge still validates those before the profile can run.
+pub(crate) fn server_lists(raw: &str) -> Result<Yaml, GenError> {
+    let mut doc = merged_yaml(raw)?;
+    if let Yaml::Mapping(root) = &mut doc {
+        root.retain(|key, _| matches!(key.as_str(), Some("proxies" | "proxy-groups" | "proxy-providers")));
+    }
+    spell_keys(&mut doc)?;
+    Ok(doc)
+}
+
+/// Resolve merges and canonicalize settings before validating the document.
+fn read_yaml(raw: &str) -> Result<Yaml, GenError> {
+    let mut doc = merged_yaml(raw)?;
     spell_keys(&mut doc)?;
     Ok(doc)
 }
@@ -879,7 +895,7 @@ pub fn merge_clash(raw: &str, opts: &RuntimeOptions) -> Result<String, GenError>
     if opts.apply_rules_to_clash_profiles {
         // Groups for the countries rules send traffic to, from the profile's own servers.
         let servers: Vec<String> = match doc.get("proxies") {
-            Some(Yaml::Sequence(p)) => p.iter().filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(String::from)).collect(),
+            Some(Yaml::Sequence(p)) => p.iter().filter(|p| inline_server(p)).filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(String::from)).collect(),
             _ => Vec::new(),
         };
         let (countries, targets) = country_groups(&own, &servers, opts.test_url(), opts.tolerance());
@@ -1000,6 +1016,41 @@ fn clash_type_of(label: &str) -> String {
     }
 }
 
+fn visit_rule_lists(doc: &mut Mapping, mut visit: impl FnMut(&mut Vec<Yaml>)) {
+    if let Some(Yaml::Sequence(rules)) = doc.get_mut("rules") {
+        visit(rules);
+    }
+    if let Some(Yaml::Mapping(sub)) = doc.get_mut("sub-rules") {
+        for (_, list) in sub.iter_mut() {
+            if let Yaml::Sequence(rules) = list {
+                visit(rules);
+            }
+        }
+    }
+}
+
+/// The policy and any trailing options. SUB-RULE names a list, not a proxy.
+fn rule_policy(rule: &str) -> Option<&str> {
+    let (kind, rest) = rule.split_once(',')?;
+    match kind.trim().to_ascii_uppercase().as_str() {
+        "SUB-RULE" => None,
+        "MATCH" | "FINAL" => Some(rest),
+        "AND" | "OR" | "NOT" => {
+            let mut depth = 0usize;
+            for (i, c) in rest.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth = depth.checked_sub(1)?,
+                    ',' if depth == 0 => return Some(&rest[i + 1..]),
+                    _ => {}
+                }
+            }
+            None
+        }
+        _ => Some(rest.split_once(',')?.1),
+    }
+}
+
 /// Leave the servers the user hid (by country or by protocol) out of an imported profile:
 /// out of its list and its groups, and out of its server providers through their filters.
 /// A group left with none rejects rather than going around the proxy. When every server
@@ -1032,15 +1083,17 @@ fn hide_servers(doc: &mut Mapping, opts: &RuntimeOptions, main: &str) {
         }
         // Rules that sent traffic straight to a hidden server use the main group instead;
         // Mihomo refuses a config whose rule names a server it doesn't have.
-        if let Some(Yaml::Sequence(rules)) = doc.get_mut("rules") {
-            for r in rules.iter_mut() {
-                let Some(s) = r.as_str() else { continue };
-                if s.split(',').skip(1).any(|part| hidden.contains(part.trim())) {
-                    let fixed: Vec<String> = s.split(',').enumerate().map(|(i, part)| if i > 0 && hidden.contains(part.trim()) { main.to_string() } else { part.to_string() }).collect();
-                    *r = Yaml::String(fixed.join(","));
+        visit_rule_lists(doc, |rules| {
+            for rule in rules {
+                let Yaml::String(s) = rule else { continue };
+                let Some(rest) = rule_policy(s) else { continue };
+                let target = rest.split(',').next().unwrap_or_default();
+                if hidden.contains(target.trim()) {
+                    let start = s.len() - rest.len();
+                    s.replace_range(start..start + target.len(), main);
                 }
             }
-        }
+        });
         if let Some(Yaml::Sequence(groups)) = doc.get_mut("proxy-groups") {
             for g in groups {
                 let uses_more = matches!(g.get("use"), Some(Yaml::Sequence(u)) if !u.is_empty()) || g.get("include-all").and_then(Yaml::as_bool) == Some(true);
@@ -1084,14 +1137,23 @@ fn hide_servers(doc: &mut Mapping, opts: &RuntimeOptions, main: &str) {
 fn without_geodata(doc: &mut Mapping) {
     let needs_geo = |s: &str| {
         let u = s.to_ascii_uppercase();
-        u.contains("GEOSITE,") || u.contains("GEOIP,")
+        u.contains("GEOSITE,") || u.contains("GEOIP,") || u.contains("GEOSITE:") || u.contains("GEOIP:")
     };
-    if let Some(Yaml::Sequence(rules)) = doc.get_mut("rules") {
-        rules.retain(|r| !r.as_str().is_some_and(needs_geo));
+    let strip = |rules: &mut Vec<Yaml>| rules.retain(|r| !r.as_str().is_some_and(needs_geo));
+    visit_rule_lists(doc, strip);
+    for (section, keys) in [
+        ("dns", &["fake-ip-filter"][..]),
+        ("sniffer", &["skip-domain", "force-domain", "skip-src-address", "skip-dst-address"][..]),
+    ] {
+        for key in keys {
+            if let Some(Yaml::Sequence(list)) = doc.get_mut(section).and_then(|v| v.get_mut(*key)) {
+                strip(list);
+            }
+        }
     }
     if let Some(Yaml::Mapping(dns)) = doc.get_mut("dns") {
         if let Some(Yaml::Mapping(policy)) = dns.get_mut("nameserver-policy") {
-            policy.retain(|k, _| !k.as_str().is_some_and(|k| k.to_ascii_lowercase().contains("geosite:") || k.to_ascii_lowercase().contains("geoip:")));
+            policy.retain(|k, _| !k.as_str().is_some_and(needs_geo));
         }
         if let Some(Yaml::Mapping(filter)) = dns.get_mut("fallback-filter") {
             filter.insert(Yaml::String("geoip".into()), Yaml::Bool(false));
@@ -1593,10 +1655,17 @@ fn rule_field(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && !name.contains(',') && !name.contains(char::is_control)
 }
 
+const RESERVED_NAMES: &[&str] = &[PROXY, AUTO, FALLBACK, "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE", "GLOBAL", ANTI_DPI_PROXY];
+
+/// Preserve saved selections unless the name collides with a group or built-in policy.
+pub(crate) fn reserved_server_name(name: &str) -> bool {
+    RESERVED_NAMES.contains(&name)
+        || name.strip_suffix(" · fastest").is_some_and(|code| code.len() == 2 && code.bytes().all(|c| c.is_ascii_uppercase()))
+}
+
 pub(crate) fn rule_server_name(name: &str) -> bool {
     rule_field(name)
-        && ![PROXY, AUTO, FALLBACK, "DIRECT", "REJECT", "REJECT-DROP", "PASS", "PASS-RULE", "COMPATIBLE", "GLOBAL", ANTI_DPI_PROXY]
-            .iter().any(|reserved| reserved.eq_ignore_ascii_case(name))
+        && !RESERVED_NAMES.iter().any(|reserved| reserved.eq_ignore_ascii_case(name))
         && !name.starts_with(COUNTRY)
         && !name.ends_with(" · fastest")
 }
@@ -1613,6 +1682,11 @@ pub fn clash_server_targets(raw: &str, opts: &RuntimeOptions) -> Result<ServerTa
     Ok(inline_server_targets(&doc, &opts.rule_profile))
 }
 
+fn inline_server(proxy: &Yaml) -> bool {
+    proxy.get("server").and_then(Yaml::as_str).is_some_and(|s| !s.trim().is_empty())
+        && proxy.get("type").and_then(Yaml::as_str).is_some_and(crate::clash::server_type)
+}
+
 fn inline_server_targets(doc: &Mapping, profile: &str) -> ServerTargets {
     let groups: HashSet<&str> = doc.get("proxy-groups").and_then(Yaml::as_sequence).into_iter().flatten()
         .filter_map(|g| g.get("name")?.as_str()).collect();
@@ -1620,11 +1694,9 @@ fn inline_server_targets(doc: &Mapping, profile: &str) -> ServerTargets {
         .filter_map(|p| Some((p.get("name")?.as_str()?, p)));
     // Include all entries when checking for ambiguous names and identities.
     let proxies: Vec<_> = proxies.collect();
-    let names: HashSet<&str> = proxies.iter().filter(|(name, _)| rule_server_name(name) && !groups.contains(name)).filter_map(|(name, p)| {
-        p.get("server")?.as_str().filter(|s| !s.is_empty())?;
-        let kind = p.get("type")?.as_str()?;
-        (!["direct", "reject", "reject-drop", "pass", "dns", "compatible"].iter().any(|action| action.eq_ignore_ascii_case(kind))).then_some(*name)
-    }).collect();
+    let names: HashSet<&str> = proxies.iter()
+        .filter(|(name, p)| rule_server_name(name) && !groups.contains(name) && inline_server(p))
+        .map(|(name, _)| *name).collect();
     let mut targets = rule_target::server_targets(profile, proxies.into_iter().map(|(name, p)| (name, serde_json::to_value(p).ok())));
     targets.retain(|_, name| names.contains(name.as_str()));
     targets
@@ -2061,7 +2133,7 @@ rules:
             ],
             ..Default::default()
         };
-        let raw = "proxies:\n  - {name: \"🇺🇸 New York\", type: trojan, server: a, port: 443, password: x}\n  - {name: US-2 Dallas, type: trojan, server: b, port: 443, password: x}\n  - {name: \"🇩🇪 Frankfurt\", type: trojan, server: c, port: 443, password: x}\nproxy-groups:\n  - {name: Sel, type: select, proxies: [\"🇺🇸 New York\", US-2 Dallas, \"🇩🇪 Frankfurt\"]}\nrules:\n  - MATCH,Sel\n";
+        let raw = "proxies:\n  - {name: \"🇺🇸 New York\", type: trojan, server: a, port: 443, password: x}\n  - {name: US-2 Dallas, type: trojan, server: b, port: 443, password: x}\n  - {name: US-3 Direct, type: direct, server: fake.example}\n  - {name: \"🇩🇪 Frankfurt\", type: trojan, server: c, port: 443, password: x}\nproxy-groups:\n  - {name: Sel, type: select, proxies: [\"🇺🇸 New York\", US-2 Dallas, \"🇩🇪 Frankfurt\"]}\nrules:\n  - MATCH,Sel\n";
         let doc: Mapping = serde_yaml_ng::from_str(&merge_clash(raw, &o).unwrap()).unwrap();
         let us = country_group("US");
         let group = doc["proxy-groups"].as_sequence().unwrap().iter().find(|g| g["name"].as_str() == Some(us.as_str())).expect("a US group");
@@ -2075,10 +2147,34 @@ rules:
     #[test]
     fn countries_from_server_names() {
         use crate::options::country_of;
-        for (name, code) in [("🇳🇱 Amsterdam", Some("NL")), ("NL-01", Some("NL")), ("DE Frankfurt", Some("DE")), ("Германия 2", Some("DE")), ("United States", Some("US")), ("Fast node", None), ("Auto", None)] {
+        for (name, code) in [("🇳🇱 Amsterdam", Some("NL")), ("NL-01", Some("NL")), ("DE Frankfurt", Some("DE")), ("Германия 2", Some("DE")), ("United States", Some("US")), ("Fast node", None), ("Auto", None), ("Lausanne", None), ("Jerusalem", None), ("Fast USA-1", Some("US"))] {
             assert_eq!(country_of(name).as_deref(), code, "{name}");
         }
         assert_eq!(country_group("US"), "US · fastest");
+    }
+
+    #[test]
+    fn hiding_a_server_rewrites_policies_but_keeps_rule_values() {
+        let raw = r#"proxies:
+  - {name: RU, type: trojan, server: r.example, port: 443, password: x}
+  - {name: DE, type: trojan, server: d.example, port: 443, password: x}
+proxy-groups: [{name: Main, type: select, proxies: [RU, DE]}]
+rules:
+  - GEOIP,RU,DIRECT
+  - GEOIP,RU,RU,no-resolve
+  - AND,((GEOIP,RU),(NETWORK,UDP)),RU
+  - SUB-RULE,(NETWORK,TCP),RU
+  - MATCH,RU
+sub-rules:
+  RU: ['DOMAIN,x.example,RU']
+"#;
+        let opts = RuntimeOptions { hidden_countries: vec!["RU".into()], ..Default::default() };
+        let doc: Value = serde_yaml_ng::from_str(&merge_clash(raw, &opts).unwrap()).unwrap();
+        let rules = doc["rules"].as_array().unwrap();
+        for expected in ["GEOIP,RU,DIRECT", "GEOIP,RU,Main,no-resolve", "AND,((GEOIP,RU),(NETWORK,UDP)),Main", "SUB-RULE,(NETWORK,TCP),RU", "MATCH,Main"] {
+            assert!(rules.contains(&json!(expected)), "{rules:?}");
+        }
+        assert_eq!(doc["sub-rules"]["RU"][0], "DOMAIN,x.example,Main");
     }
 
     #[test]
@@ -2244,7 +2340,8 @@ proxy-groups:\n  - {name: Sel, type: select, proxies: [A, B, C]}\nrules:\n  - DO
     #[test]
     fn without_routing_data_nothing_needs_it() {
         let raw = "proxies:\n  - {name: A, type: trojan, server: a, port: 443, password: x}\nproxy-groups:\n  - {name: Sel, type: select, proxies: [A]}\n\
-dns:\n  enable: true\n  nameserver-policy:\n    'geosite:cn': [223.5.5.5]\n    'example.com': [1.1.1.1]\n  fallback-filter: {geoip: true, geoip-code: CN}\n\
+sniffer:\n  skip-domain: ['geosite:cn', example.org]\nsub-rules:\n  s: ['GEOSITE,cn,DIRECT', 'MATCH,Sel']\n\
+dns:\n  enable: true\n  fake-ip-filter: ['geosite:private', example.com]\n  nameserver-policy:\n    'geosite:cn': [223.5.5.5]\n    'example.com': [1.1.1.1]\n  fallback-filter: {geoip: true, geoip-code: CN}\n\
 rules:\n  - GEOSITE,category-games,DIRECT\n  - AND,((GEOIP,RU),(NETWORK,UDP)),DIRECT\n  - DOMAIN,mine.example,DIRECT\n  - MATCH,Sel\n";
         let mut o = opts();
         o.presets = vec![Preset::ProxyBlockedRu, Preset::DirectRu, Preset::BlockAds];
@@ -2257,6 +2354,9 @@ rules:\n  - GEOSITE,category-games,DIRECT\n  - AND,((GEOIP,RU),(NETWORK,UDP)),DI
         let doc: Value = serde_yaml_ng::from_str(&text).unwrap();
         let policies: Vec<&String> = doc["dns"]["nameserver-policy"].as_object().unwrap().keys().collect();
         assert_eq!(policies, ["example.com"]);
+        assert_eq!(doc["dns"]["fake-ip-filter"], json!(["example.com"]));
+        assert_eq!(doc["sniffer"]["skip-domain"], json!(["example.org"]));
+        assert_eq!(doc["sub-rules"]["s"], json!(["MATCH,Sel"]));
         assert_eq!(doc["dns"]["fallback-filter"]["geoip"], false);
         assert_eq!(doc["geo-auto-update"], false);
         let rules: Vec<&str> = doc["rules"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();

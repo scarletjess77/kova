@@ -355,7 +355,13 @@ fn convert(o: &Value, name: String) -> Result<Node, String> {
         }
         "xhttp" | "splithttp" => {
             let x = stream.get("xhttpSettings").or_else(|| stream.get("splithttpSettings")).cloned().unwrap_or(Value::Null);
-            Transport::Xhttp { path: s(&x, "path").unwrap_or_else(|| "/".into()), host: s(&x, "host"), mode: s(&x, "mode"), extra: x.get("extra").cloned() }
+            // Xray reads the extended settings inline when the extra object is absent.
+            let extra = x.get("extra").cloned().or_else(|| {
+                let mut inline = x.as_object()?.clone();
+                inline.retain(|key, _| !matches!(key.as_str(), "path" | "host" | "mode"));
+                (!inline.is_empty()).then_some(Value::Object(inline))
+            });
+            Transport::Xhttp { path: s(&x, "path").unwrap_or_else(|| "/".into()), host: s(&x, "host"), mode: s(&x, "mode"), extra }
         }
         "h2" | "http" => {
             let h = stream.get("httpSettings").cloned().unwrap_or(Value::Null);

@@ -76,7 +76,11 @@ impl Engine {
         let settings = self.settings();
         let st = self.status();
 
-        let has_profile = settings.active_profile.as_ref().is_some_and(|id| self.profiles().iter().any(|p| &p.id == id));
+        let has_profile = match settings.active_profile.as_deref() {
+            Some(crate::engine::COMBINED) => self.profiles().iter().any(|p| !settings.combined_skip.contains(&p.id)),
+            Some(id) => self.profiles().iter().any(|p| p.id == id),
+            None => false,
+        };
         out.push(if has_profile { check("profile", Ok, None, None) } else { check("profile", Fail, None, Some("add-profile")) });
 
         let missing: Vec<String> = self.core_status(false).await.into_iter().filter(|c| c.installed.is_none() && c.core != kova_core::CoreKind::Shoes).map(|c| c.core.label().to_string()).collect();

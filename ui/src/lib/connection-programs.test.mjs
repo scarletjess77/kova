@@ -143,6 +143,47 @@ async function mockRulesState() {
 
 const shoesBlock = { kind: 'process-name', value: 'Shoes.exe', target: 'REJECT' };
 
+test('a replacement latency test takes ownership of all pending marks', async () => {
+  const { app, api } = await mockRulesState();
+  const old = Promise.withResolvers(), current = Promise.withResolvers();
+  api.testDelays = ([name]) => name === 'a' ? old.promise : current.promise;
+  api.profileNodes = async () => [];
+  api.getProxies = async () => ({ groups: [], proxies: {} });
+  const first = app.testDelays(['a', 'b'], true);
+  const second = app.testDelays(['c'], true);
+  old.resolve({});
+  await first;
+  assert.deepEqual([...app.testing], ['c']);
+  current.resolve({ c: 42 });
+  await second;
+  assert.equal(app.testing.size, 0);
+});
+
+test('a profile refresh during consecutive saves keeps the queued edit', async () => {
+  const { app, api } = await mockRulesState();
+  let stored = JSON.parse(JSON.stringify(app.settings));
+  const pause = Promise.withResolvers();
+  api.saveSettings = async (settings) => {
+    await pause.promise;
+    stored = settings;
+    return settings;
+  };
+  api.getState = async () => ({ settings: stored, profiles: [] });
+  api.profileNodes = async () => [];
+  api.getProxies = async () => ({ groups: [], proxies: {} });
+  const first = app.saveSettings((s) => { s.core.mode = 'global'; });
+  await Promise.resolve();
+  const second = app.saveSettings((s) => { s.core.ipv6 = true; });
+  app.onEvent({ type: 'profiles' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(app.settings.core.ipv6, true);
+  pause.resolve();
+  await Promise.all([first, second]);
+  await app.refreshProxies();
+  assert.equal(stored.core.ipv6, true);
+  assert.equal(app.settings.core.mode, 'global');
+});
+
 test('shared Apply saves manual rules but rejects a Programs choice after a profile switch', async () => {
   const { app, api, notices, useProfile } = await mockRulesState();
   let saves = 0;

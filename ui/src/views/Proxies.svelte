@@ -226,14 +226,14 @@
   .now { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .grp-note { font-size: 12px; color: var(--muted); margin: 0 0 12px; display: flex; gap: 8px; align-items: center; min-height: 22px; }
   .nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
-  /* The wrapper is the card; its button selects the server, the small buttons sit over the first row. */
+  /* Keep the same width for names and latency in both server and group cards. */
   .node-wrap { position: relative; display: flex; min-width: 0; border: 1px solid var(--line); border-radius: var(--r); background: var(--panel); }
   .node { flex: 1; display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 0; border-radius: inherit; background: none; color: inherit; font: inherit; text-align: start; min-width: 0; }
   .node-wrap:hover { border-color: var(--line-2); }
   .node-wrap:has(.node[aria-pressed='true']) { border-color: var(--faint); background: var(--accent-soft); }
-  /* Room in the first row for the star and the eye. */
-  .has-acts .r1 { padding-inline-end: 48px; }
-  .acts { position: absolute; inset-inline-end: 8px; top: 9px; display: flex; gap: 0; }
+  .nodes:not(.compact) .has-acts .node { min-height: 82px; }
+  .nodes:not(.compact) .has-acts .node > :not(.r1) { padding-inline-end: 48px; }
+  .acts { position: absolute; inset-inline-end: 8px; bottom: 8px; display: flex; gap: 0; }
   .act { width: 24px; height: 24px; border: 0; border-radius: 6px; background: none; color: var(--faint); display: grid; place-items: center; padding: 0; flex: none; }
   .act :global(.i) { width: 15px; height: 15px; }
   .act.on { color: var(--fg); }
@@ -246,23 +246,25 @@
   /* Fingers need bigger targets than a pointer. */
   @media (hover: none) {
     .act { width: 30px; height: 30px; }
-    .has-acts .r1 { padding-inline-end: 64px; }
-    .acts { inset-inline-end: 6px; top: 6px; }
+    .nodes:not(.compact) .has-acts .node > :not(.r1) { padding-inline-end: 64px; }
+    .acts { inset-inline-end: 6px; bottom: 6px; }
   }
   .addr { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .btn.on { background: var(--accent-soft); border-color: var(--faint); }
-  .r1 { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .r1 { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; }
   .r1 b { font-weight: 500; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .r2 { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
   .tr { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .r3 { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--faint); }
+  .r3 { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 11px; color: var(--faint); }
   .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--line-2); }
   .dot.y { background: var(--fg); }
   .via { color: var(--muted); }
   .is-group .cc { background: var(--accent); color: var(--accent-fg); }
-  .nodes.compact { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 6px; }
+  .nodes.compact { grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); gap: 6px; }
   .nodes.compact .node { padding: 8px 10px; gap: 4px; }
-  .nodes.compact .acts { top: 5px; inset-inline-end: 6px; }
+  .nodes.compact .r1 { padding-inline-end: 50px; }
+  .nodes.compact .acts { top: 50%; transform: translateY(-50%); bottom: auto; inset-inline-end: 6px; }
+  @media (hover: none) { .nodes.compact .r1 { padding-inline-end: 64px; } }
   .nodes.compact .r2 { display: none; }
   .view-menu { position: relative; }
   .view-scrim { position: fixed; inset: 0; z-index: 19; }

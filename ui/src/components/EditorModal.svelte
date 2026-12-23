@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { api, type Profile } from '../lib/api';
+  import { api, errText, type Profile } from '../lib/api';
   import { t } from '../lib/i18n.svelte';
   import { app } from '../lib/state.svelte';
   import Icon from './Icon.svelte';
@@ -13,7 +13,7 @@
   let busy = $state(false);
 
   $effect(() => {
-    api.getProfileContent(profile.id).then((t) => { text = t; original = t; }).catch((e) => (error = String(e)));
+    api.getProfileContent(profile.id).then((t) => { text = t; original = t; }).catch((e) => (error = errText(e)));
   });
 
   const file = $derived(profile.format === 'clash' ? 'config.yaml' : profile.format === 'sing-box' || profile.format === 'xray' ? 'config.json' : profile.format === 'wireguard' ? 'wireguard.conf' : 'links.txt');
@@ -26,7 +26,7 @@
       app.notify(profile.source.kind === 'remote' ? t('Saved. The next subscription update will replace your edits.') : t('Config is valid and saved'));
       onclose();
     } catch (e) {
-      error = String(e);
+      error = errText(e);
     }
     busy = false;
   }

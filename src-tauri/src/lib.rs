@@ -744,11 +744,26 @@ fn remove_slot_pictures(dir: &std::path::Path, slot: &str) {
     let prefix = format!("{slot}-");
     if let Ok(entries) = std::fs::read_dir(dir) {
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().starts_with(&prefix) {
+            if let Some((hash, ext)) = e.file_name().to_string_lossy().strip_prefix(&prefix).and_then(|s| s.split_once('.'))
+                && hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && matches!(ext, "png" | "jpg" | "gif" | "webp")
+            {
                 let _ = std::fs::remove_file(e.path());
             }
         }
     }
+}
+
+#[test]
+fn removing_the_background_keeps_the_phone_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = dir.path().join("app-123456abcdef.png");
+    let mobile = dir.path().join("app-phone-123456abcdef.png");
+    std::fs::write(&desktop, []).unwrap();
+    std::fs::write(&mobile, []).unwrap();
+    remove_slot_pictures(dir.path(), "app");
+    assert!(!desktop.exists());
+    assert!(mobile.exists());
 }
 
 /// Keeps a picture for a look slot (the raw bytes, the slot in the `slot` header) in

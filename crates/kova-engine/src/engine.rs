@@ -732,6 +732,8 @@ pub struct Engine {
     quiet: std::sync::atomic::AtomicBool,
     /// Android: the phone is on mobile data rather than Wi-Fi (see `mobile_server`).
     on_mobile: std::sync::atomic::AtomicBool,
+    /// Main group choice before the mobile override, scoped to this core run.
+    wifi_choice: std::sync::Mutex<Option<(u64, String, String)>>,
     /// A restart after the network came back is under way.
     network_restarting: std::sync::atomic::AtomicBool,
     /// The last routing-data update, when it failed: the background updater waits an
@@ -791,6 +793,25 @@ fn free_port() -> Result<u16> {
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
         .map_err(|e| Error::Other(format!("Could not find a free local port ({e}). Security software may be blocking Kova")))
+}
+
+// Binding to port zero twice can return the same port after the first socket
+// closes. Every core and helper in one launch must get its own listener.
+fn launch_port(chosen: &mut std::collections::HashSet<u16>) -> Result<u16> {
+    for _ in 0..32 {
+        let port = free_port()?;
+        if chosen.insert(port) {
+            return Ok(port);
+        }
+    }
+    Err(Error::Other("Could not find a distinct free local port".into()))
+}
+
+fn saved_server(settings: &Settings, profile: &str) -> Option<String> {
+    settings.selections.get(&format!("{profile}/{PROXY}")).cloned().or_else(|| {
+        // Backups predating per-profile choices may only have the active Xray choice.
+        settings.xray_selection.clone().filter(|_| settings.active_profile.as_deref() == Some(profile))
+    })
 }
 
 /// How old the routing data files are (the older of the two), `None` if one is missing.
@@ -1204,6 +1225,7 @@ impl Engine {
             node_revision: watch::channel(0).0,
             quiet: Default::default(),
             on_mobile: Default::default(),
+            wifi_choice: Default::default(),
             network_restarting: Default::default(),
             geodata_failed: Default::default(),
             geodata_settle_ms: std::sync::atomic::AtomicU64::new(GEODATA_SETTLE.as_millis() as u64),
@@ -1969,14 +1991,23 @@ impl Engine {
         let next = self.profiles().first().map(|p| p.id.clone());
         let old = self.change_settings(|s| {
             s.favorites.retain(|k| !k.starts_with(&prefix));
+            s.selections.retain(|k, _| !k.starts_with(&prefix));
             if s.active_profile.as_deref() == Some(id) {
                 s.active_profile = next.clone();
+                s.xray_selection = None;
             }
             Ok(())
         })?;
         self.save_profiles(Some(id))?;
-        if old.active_profile.as_deref() == Some(id) && self.status().running {
-            if next.is_some() { self.restart().await? } else { self.stop().await? }
+        let combined = old.active_profile.as_deref() == Some(COMBINED) && !old.combined_skip.iter().any(|skip| skip == id);
+        if old.active_profile.as_deref() == Some(id) || combined {
+            if next.is_none() || (combined && self.combined_members().is_empty()) {
+                if self.run.lock().await.is_some() {
+                    self.stop().await?;
+                }
+            } else {
+                self.restart().await?;
+            }
         }
         Ok(())
     }
@@ -1991,10 +2022,8 @@ impl Engine {
             Ok(())
         })?;
         self.profiles_changed(None);
-        if self.status().running {
-            self.restart().await?;
-        }
-        Ok(())
+        // restart waits for an in-flight launch, and is a no-op when disconnected.
+        self.restart().await
     }
 
     pub async fn edit_profile(&self, id: &str, patch: ProfilePatch) -> Result<Profile> {
@@ -2218,6 +2247,9 @@ impl Engine {
                 .into_iter()
                 .filter_map(|(key, member)| {
                     let (profile, group) = key.split_once('/')?;
+                    if profile == COMBINED {
+                        return Some((key, member));
+                    }
                     Some((format!("{}/{group}", ids.get(profile)?), member))
                 })
                 .collect();
@@ -2227,14 +2259,12 @@ impl Engine {
             // A backup may contain enabled rules saved before current rule-entry validation.
             let old = self.store_settings(&here, s, Rule::saved_problem)?;
             let mut failed = self.apply_change_from(old, None).await.err();
-            if let Some(id) = active
-                && let Err(e) = self.set_active_profile(&id).await
-            {
-                failed.get_or_insert(e);
-            }
             self.change_settings(|s| {
+                if let Some(id) = &active {
+                    s.active_profile = Some(id.clone());
+                    s.xray_selection = xray_selection;
+                }
                 s.selections.extend(selections);
-                s.xray_selection = xray_selection;
                 // Like the selections: the favorites of this install stay, also one starred
                 // while the import ran, and the imported ones join.
                 for key in std::mem::take(&mut s.favorites) {
@@ -2245,6 +2275,13 @@ impl Engine {
                 s.favorites = favorites;
                 Ok(())
             })?;
+            if active.is_some() {
+                // A live core must start with the restored selections already in place.
+                self.profiles_changed(None);
+                if let Err(e) = self.restart().await {
+                    failed.get_or_insert(e);
+                }
+            }
             if let Some(e) = failed {
                 let text = format!("The backup is restored, but not all of it is in effect: {e}");
                 self.emit(Event::Log { source: "kova".into(), level: "warning".into(), message: text.clone() });
@@ -2412,7 +2449,7 @@ impl Engine {
     }
 
     async fn reload_if_active(&self, id: &str) -> Result<()> {
-        if self.in_use(id) && self.status().running {
+        if self.in_use(id) {
             self.restart().await?;
         }
         Ok(())
@@ -2774,7 +2811,10 @@ impl Engine {
         let mut taken = std::collections::HashSet::new();
         for p in self.combined_members() {
             let Ok(body) = self.profile_content(&p.id) else { continue };
-            let Ok(nodes) = nodes_for_profile(&body, false) else { continue };
+            let Ok(mut nodes) = nodes_for_profile(&body, false) else { continue };
+            // The body can change format on refresh. Check the actual nodes.
+            nodes.retain(kova_core::clash::is_server);
+            kova_core::model::dedupe_names(&mut nodes);
             for mut n in nodes {
                 if taken.contains(&n.name) {
                     let base = format!("{} · {}", n.name, p.name);
@@ -3018,6 +3058,7 @@ impl Engine {
                     // Connected on mobile data: its own server, over the saved choice.
                     if self.on_mobile.load(std::sync::atomic::Ordering::Relaxed)
                         && let Some(server) = self.settings().mobile_server {
+                            self.remember_wifi_choice(run_id, &api, &main_group).await;
                             let _ = api.select(&main_group, &server).await;
                         }
                 }
@@ -3544,12 +3585,15 @@ impl Engine {
         opts.approved_xray_authorities = self.approved_xray_body(&profile, &body);
         // Internal ports are picked fresh each run so they can't collide with other clients
         // (Clash Verge also defaults its controller to 9097) or with a leftover core.
-        opts.controller_port = free_port()?;
-        opts.xray_metrics_port = free_port()?;
+        // Xray can also use the three ports above the configured proxy port.
+        let mut reserved = (opts.mixed_port..=opts.mixed_port.saturating_add(3)).collect();
+        let mut next_port = || launch_port(&mut reserved);
+        opts.controller_port = next_port()?;
+        opts.xray_metrics_port = next_port()?;
         let mut warning = None;
         if quiet {
             // Only latency tests use it: servers without rules or routing data start fastest.
-            opts.mixed_port = free_port()?;
+            opts.mixed_port = next_port()?;
             opts.tun.enabled = false;
             opts.mode = Mode::Global;
             opts.without_geodata = true;
@@ -3625,7 +3669,8 @@ impl Engine {
                     port_available("0.0.0.0", socks_lan)?;
                 }
             }
-            let selection = match self.settings().xray_selection {
+            let selection = match saved_server(&self.settings(), &profile.id)
+                .filter(|name| name != AUTO && name != FALLBACK && nodes.iter().any(|n| n.name == *name)) {
                 Some(n) => Selection::Node(n),
                 None => Selection::Auto,
             };
@@ -3740,12 +3785,12 @@ impl Engine {
                     plan.dropped.push((b, "needs Xray, which is not installed".into()));
                 }
             } else {
-                let bridged: Vec<(&Node, u16)> = nodes.iter().filter(|n| plan.bridged.contains(&n.name)).map(|n| Ok((n, free_port()?))).collect::<Result<_>>()?;
+                let bridged: Vec<(&Node, u16)> = nodes.iter().filter(|n| plan.bridged.contains(&n.name)).map(|n| Ok((n, next_port()?))).collect::<Result<_>>()?;
                 for (n, port) in &bridged {
                     bridges.insert(n.name.clone(), *port);
                 }
                 if anti_dpi {
-                    opts.anti_dpi_port = Some(free_port()?);
+                    opts.anti_dpi_port = Some(next_port()?);
                 }
                 // In TUN mode Xray's own connections to the servers would be captured and
                 // routed back into it, and TUN would also undo Anti-DPI's small pieces.
@@ -3802,7 +3847,7 @@ impl Engine {
                     plan.dropped.push((n, why.clone()));
                 }
             } else {
-                let served: Vec<(&Node, u16)> = nodes.iter().filter(|n| plan.shoes.contains(&n.name)).map(|n| Ok((n, free_port()?))).collect::<Result<_>>()?;
+                let served: Vec<(&Node, u16)> = nodes.iter().filter(|n| plan.shoes.contains(&n.name)).map(|n| Ok((n, next_port()?))).collect::<Result<_>>()?;
                 for (n, port) in &served {
                     bridges.insert(n.name.clone(), *port);
                 }
@@ -3831,16 +3876,11 @@ impl Engine {
             let profile_rules = opts.smart_profile_rules && profile.format == Format::Clash;
             let scope = gen_mihomo::smart_scope(&opts, profile_rules);
             let password = opts.local_password.clone();
-            opts.smart = Some(SmartRuntime { lists_url, direct_port: free_port()?, proxy_port: free_port()?, password, scope });
+            opts.smart = Some(SmartRuntime { lists_url, direct_port: next_port()?, proxy_port: next_port()?, password, scope });
         }
         // To tell when Mihomo carries traffic. A latency test sends none through it. Its
         // port is none of those chosen above, which nothing listens on yet.
-        let mut chosen: Vec<u16> = [opts.mixed_port, opts.controller_port, opts.xray_metrics_port]
-            .into_iter()
-            .chain(bridges.values().copied())
-            .chain(opts.anti_dpi_port)
-            .chain(opts.smart.iter().flat_map(|s| [s.direct_port, s.proxy_port]))
-            .collect();
+        let mut chosen: Vec<u16> = reserved.into_iter().collect();
         let stall = if !quiet && opts.switch_on_stall {
             Some(switching::Listeners::allocate(&mut opts, &main_group, &mut chosen)?)
         } else {
@@ -4466,10 +4506,11 @@ impl Engine {
             })
             .collect();
         let fastest = names.iter().filter_map(|n| delays.get(n).copied().flatten().map(|d| (n.clone(), d))).min_by_key(|(_, d)| *d).map(|(n, _)| n).or_else(|| names.first().cloned()).unwrap_or_default();
-        let key = self.selection_key(PROXY);
-        let chosen = self.settings().xray_selection.or_else(|| self.settings().selections.get(&key).cloned()).unwrap_or_else(|| AUTO.to_string());
         let mut all = vec![AUTO.to_string(), FALLBACK.to_string()];
         all.extend(names.iter().cloned());
+        let settings = self.settings();
+        let chosen = saved_server(&settings, settings.active_profile.as_deref().unwrap_or_default())
+            .filter(|name| all.contains(name)).unwrap_or_else(|| AUTO.to_string());
         for (g, kind) in [(AUTO, "URLTest"), (FALLBACK, "Fallback")] {
             proxies.insert(g.into(), ProxyInfo { name: g.into(), kind: kind.into(), udp: true, alive: true, delay: delays.get(&fastest).copied().flatten() });
         }
@@ -4693,23 +4734,52 @@ impl Engine {
         self.apply_network_choice(true).await;
     }
 
+    // A native Clash selector need not contain Kova's Auto. Remember the
+    // core's actual choice, including the default of a provider-backed group.
+    async fn remember_wifi_choice(&self, id: u64, api: &Mihomo, main: &str) {
+        if self.wifi_choice.lock().unwrap().as_ref().is_some_and(|(run, group, _)| *run == id && group == main) {
+            return;
+        }
+        if let Ok(snap) = api.proxies().await
+            && let Some(group) = snap.groups.into_iter().find(|g| g.name == main && !g.now.is_empty())
+        {
+            *self.wifi_choice.lock().unwrap() = Some((id, group.name, group.now));
+        }
+    }
+
     /// Select the main group's server for the current network: the mobile-data one on
     /// mobile data (when set), else the user's own choice. `network_changed`: the phone
     /// moved to another network, so every open connection has a dead path.
     async fn apply_network_choice(&self, network_changed: bool) {
         let choice = self.changing_selection().await;
         let mobile = self.on_mobile.load(std::sync::atomic::Ordering::Relaxed);
-        let (api, main) = {
+        let (id, api, main) = {
             let run = self.run.lock().await;
             match run.as_ref() {
-                Some(r) => (r.api.clone(), r.main_group.clone()),
+                Some(r) => (r.id, r.api.clone(), r.main_group.clone()),
                 None => return,
             }
         };
         let Some(api) = api else { return };
         let (target, on_mobile_server) = match self.settings().mobile_server.filter(|_| mobile) {
-            Some(server) => (server, true),
-            None => (self.settings().selections.get(&self.selection_key(&main)).cloned().unwrap_or_else(|| AUTO.to_string()), false),
+            Some(server) => {
+                self.remember_wifi_choice(id, &api, &main).await;
+                (server, true)
+            }
+            None => {
+                let saved = self.settings().selections.get(&self.selection_key(&main)).cloned();
+                let previous = self.wifi_choice.lock().unwrap().take()
+                    .filter(|(run, group, _)| *run == id && *group == main).map(|(_, _, name)| name);
+                // A provider refresh can leave a saved choice that Mihomo rejected
+                // at startup. Prefer a live member over that obsolete name.
+                let group = api.proxies().await.ok().and_then(|snap| snap.groups.into_iter().find(|g| g.name == main));
+                let Some(target) = (match group {
+                    Some(group) => saved.into_iter().chain(previous).find(|name| group.all.contains(name))
+                        .or_else(|| group.all.into_iter().next()),
+                    None => previous.or(saved),
+                }) else { return };
+                (target, false)
+            }
         };
         if api.select(&main, &target).await.is_ok() {
             drop(choice);
@@ -5045,6 +5115,30 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         assert_eq!(super::listener_pid("127.0.0.1".parse().unwrap(), port), None);
         assert_eq!(super::listener_pid("127.0.0.2".parse().unwrap(), port), Some(std::process::id()));
+    }
+
+    #[test]
+    fn launch_ports_are_distinct_even_with_many_servers() {
+        let mut chosen = std::collections::HashSet::from([7890, 7891]);
+        for _ in 0..200 {
+            super::launch_port(&mut chosen).unwrap();
+        }
+        assert_eq!(chosen.len(), 202);
+    }
+
+    #[tokio::test]
+    async fn returning_to_an_xray_profile_restores_the_server_used_for_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::new(dir.path()).unwrap();
+        let a = engine.add_profile("trojan://pw@a.example:443#A", None).await.unwrap();
+        let b = engine.add_profile("trojan://pw@b.example:443#B", None).await.unwrap();
+        engine.set_active_profile(&a.id).await.unwrap();
+        engine.select(super::PROXY, "A").await.unwrap();
+        engine.set_active_profile(&b.id).await.unwrap();
+        assert!(super::saved_server(&engine.settings(), &b.id).is_none());
+        engine.set_active_profile(&a.id).await.unwrap();
+        assert_eq!(super::saved_server(&engine.settings(), &a.id).as_deref(), Some("A"));
+        assert_eq!(engine.proxies().await.unwrap().groups[0].now, "A");
     }
 
     #[tokio::test]
@@ -5982,6 +6076,67 @@ mod update_tests {
             Ok((run, kova_core::compat::Plan { front: CoreKind::Mihomo, bridged: Vec::new(), dropped: Vec::new(), shoes: Vec::new() }))
         };
         e.start_with(e.stop_epoch(), |_| launch).await
+    }
+
+    #[tokio::test]
+    async fn a_profile_change_during_launch_waits_for_the_published_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        fake_start(&e, false, false, None).await.unwrap();
+        let run = e.run.lock().await;
+        e.set_status(|s| { s.running = false; s.busy = true; });
+        let mut switch = std::pin::pin!(e.set_active_profile(super::COMBINED));
+        assert!(futures_util::poll!(switch.as_mut()).is_pending());
+        assert_eq!(e.settings().active_profile.as_deref(), Some(super::COMBINED));
+        e.set_status(|s| { s.running = true; s.busy = false; });
+        drop(run);
+        // The new profile is empty. Restart must stop the previous core.
+        assert!(switch.await.unwrap_err().to_string().contains("combined profiles have no servers"));
+        assert!(!e.status().running);
+    }
+
+    #[tokio::test]
+    async fn removing_the_last_included_profile_stops_the_combined_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        let a = e.add_profile("trojan://pw@a.example:443#A", None).await.unwrap();
+        let b = e.add_profile("trojan://pw@b.example:443#B", None).await.unwrap();
+        e.settings.write().unwrap().combined_skip = vec![b.id];
+        e.set_active_profile(super::COMBINED).await.unwrap();
+        fake_start(&e, false, false, None).await.unwrap();
+        e.remove_profile(&a.id).await.unwrap();
+        assert!(!e.status().running);
+        assert!(e.run_id().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn wifi_restores_a_clash_choice_without_an_auto_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = kill_switched(dir.path());
+        let (base, pages) = site().await;
+        let port = base.rsplit_once(':').unwrap().1.parse().unwrap();
+        set(&pages, "/proxies", r#"{"proxies":{"GLOBAL":{"all":["Main"]},"Main":{"type":"Selector","now":"Home","all":["Other","Home","Mobile"]}}}"#);
+        set(&pages, "/proxies/Main", "{}");
+        e.settings.write().unwrap().mobile_server = Some("Mobile".into());
+        fake_start_with(&e, false, false, None, |r| {
+            r.main_group = "Main".into();
+            r.api = Some(crate::mihomo_api::Mihomo::new(port, "test"));
+        }).await.unwrap();
+        for (saved, expected) in [(None, "Home"), (Some("Removed"), "Home"), (Some("Other"), "Other")] {
+            if let Some(name) = saved {
+                let key = e.selection_key("Main");
+                e.settings.write().unwrap().selections.insert(key, name.into());
+            }
+            e.network_changed(true).await;
+            let mut events = e.subscribe();
+            e.network_changed(false).await;
+            let mut restored = false;
+            while let Ok(event) = events.try_recv() {
+                restored |= matches!(event, super::Event::Notice { text } if text == format!("Wi-Fi: back to {expected}"));
+            }
+            assert!(restored, "saved choice: {saved:?}");
+        }
+        e.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -7248,7 +7403,7 @@ mod update_tests {
         settings.core.geodata = unreachable_source();
         settings.active_profile = Some(p.id.clone());
         settings.favorites = vec![format!("{}/A", p.id)];
-        settings.selections = HashMap::from([(format!("{}/Proxy", p.id), "A".to_string())]);
+        settings.selections = HashMap::from([(format!("{}/Proxy", p.id), "A".to_string()), ("combined/Proxy".into(), "A".into())]);
         let backup = crate::backup::Backup { kova: "0".into(), created: 1, settings, profiles: vec![crate::backup::BackupProfile { body: from.paths.read_body(&p.id).unwrap(), profile: p }] };
 
         let e = Engine::new(dir.path().join("to")).unwrap();
@@ -7260,6 +7415,7 @@ mod update_tests {
         assert_eq!(s.active_profile.as_ref(), Some(&added));
         assert_eq!(s.favorites, vec![format!("{added}/A")]);
         assert_eq!(s.selections.get(&format!("{added}/Proxy")).map(String::as_str), Some("A"));
+        assert_eq!(s.selections["combined/Proxy"], "A");
         let mut told = false;
         while let Ok(event) = events.try_recv() {
             told |= matches!(event, super::Event::Notice { text } if text.contains("not all of it is in effect"));
@@ -7435,6 +7591,19 @@ mod update_tests {
         assert!(e.edit_profile(&p.id, patch).await.is_err());
         assert_eq!(e.profiles()[0], p);
         assert_eq!(e.update_failures.lock().unwrap()[&p.id], (2, 1));
+    }
+
+    #[tokio::test]
+    async fn combined_profiles_include_servers_but_no_clash_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path()).unwrap();
+        let profile = e.add_profile("proxies:\n  - {name: Direct out, type: direct}\n  - {name: D, type: DIRECT, server: fake.example}\n", None).await.unwrap();
+        assert_eq!(e.profile_nodes(&profile.id).unwrap().len(), 2);
+        assert!(e.combined_nodes().is_err());
+        e.add_profile("trojan://pw@a.example:443#A", None).await.unwrap();
+        let nodes = e.combined_nodes().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].name, "A");
     }
 
     #[tokio::test]

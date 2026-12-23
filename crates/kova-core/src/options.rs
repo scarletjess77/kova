@@ -485,7 +485,7 @@ pub fn country_filter(codes: &[String]) -> String {
             let mut p = format!(r"{flag}|^\s*{c}(?:[\s\d\-_|·.]|$)");
             let names: Vec<&str> = COUNTRY_NAMES.iter().filter(|(_, v)| *v == c).map(|(k, _)| *k).collect();
             if !names.is_empty() {
-                p.push_str(&format!("|(?i:{})", names.join("|")));
+                p.push_str(&format!(r"|(?:^|[^\p{{L}}])(?i:{})(?:[^\p{{L}}]|$)", names.join("|")));
             }
             p
         })
@@ -507,8 +507,11 @@ pub fn country_of(name: &str) -> Option<String> {
         return Some(lead);
     }
     let lower = name.to_lowercase();
-    COUNTRY_NAMES.iter().find(|(k, _)| lower.contains(k)).map(|(_, v)| v.to_string())
+    COUNTRY_NAMES.iter().find(|(k, _)| lower.match_indices(*k).any(|(i, _)| {
+        !lower[..i].ends_with(char::is_alphabetic) && !lower[i + k.len()..].starts_with(char::is_alphabetic)
+    })).map(|(_, v)| v.to_string())
 }
+
 /// Where the traffic of known torrent clients goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

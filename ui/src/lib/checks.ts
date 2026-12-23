@@ -1,9 +1,15 @@
 import type { Check } from './api';
 import { t } from './i18n.svelte';
 import { app } from './state.svelte';
+import { friendly } from './errors';
 
 /** A check step in words: what was checked, and what the result means. */
 export function describe(c: Check): { title: string; text: string } {
+  const result = describeResult(c);
+  return c.state === 'skipped' ? { title: result.title, text: '' } : result;
+}
+
+function describeResult(c: Check): { title: string; text: string } {
   const d = c.detail ?? '';
   const ok = c.state === 'ok';
   switch (c.id) {
@@ -14,14 +20,14 @@ export function describe(c: Check): { title: string; text: string } {
     case 'internet':
       return { title: t('The network itself'), text: ok ? t('The internet works without Kova.') : t('The internet doesn’t work even without Kova, so the problem is the network: Wi-Fi, mobile data or a sign-in page.') };
     case 'running':
-      return { title: t('Connection'), text: ok ? t('Kova is connected.') : d ? t('Kova is not connected: {why}', { why: d }) : t('Kova is not connected.') };
+      return { title: t('Connection'), text: ok ? t('Kova is connected.') : d ? t('Kova is not connected: {why}', { why: friendly(d) }) : t('Kova is not connected.') };
     case 'node':
       if (c.state === 'warn') return { title: t('Server'), text: t('Direct mode is on, so no server is used at all.') };
-      return { title: t('Server'), text: ok ? t('The server answers: {detail}.', { detail: d }) : c.state === 'skipped' ? '' : t('The server {name} doesn’t answer. Choose another one.', { name: d }) };
+      return { title: t('Server'), text: ok ? t('The server answers: {detail}.', { detail: d }) : t('The server {name} doesn’t answer. Choose another one.', { name: d }) };
     case 'dns':
       return { title: t('Name lookups'), text: ok ? t('Site names are found.') : t('Site names can’t be looked up. Check the DNS servers in Settings.') };
     case 'through':
-      return { title: t('Through Kova'), text: ok ? t('Sites open through Kova.') : t('Sites don’t open through Kova: {why}', { why: d }) };
+      return { title: t('Through Kova'), text: ok ? t('Sites open through Kova.') : t('Sites don’t open through Kova: {why}', { why: friendly(d) }) };
     case 'capture':
       return { title: t('Your apps'), text: ok ? t('Apps are sent through Kova.') : t('Apps aren’t sent through Kova. Turn on System proxy or TUN mode.') };
     case 'qbittorrent-adapter':

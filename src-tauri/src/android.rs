@@ -51,24 +51,6 @@ struct Tunnel {
     dns: Vec<String>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Active {
-    active: bool,
-    #[serde(default = "yes")]
-    screen_on: bool,
-}
-
-fn yes() -> bool {
-    true
-}
-
-#[derive(Serialize)]
-struct Details {
-    node: String,
-    speeds: String,
-}
-
 fn speed(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB/s", bytes as f64 / 1024.0 / 1024.0)
@@ -87,18 +69,11 @@ struct TunnelArgs {
     label: String,
 }
 
-#[derive(Deserialize)]
-struct Action {
-    action: String,
-}
-
 /// Connecting and disconnecting run one at a time: a second tap while the permission
 /// dialog is up must not open a second interface.
 static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// Each connection's watcher stops when a newer connection starts.
 static SESSION: AtomicU64 = AtomicU64::new(0);
-/// The node last shown in the notification.
-static LAST_NODE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 pub async fn connect(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), Error> {
     // Read before anything slow (the permission dialog, the interface): a Disconnect after
@@ -130,18 +105,18 @@ pub async fn connect(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), Error>
     }
     engine.set_tun_fd(Some(t.fd));
     if engine.stop_epoch() != epoch {
-        close(app, engine).await;
+        close(engine);
         return Ok(());
     }
     engine.set_network_dns(t.dns).await;
     if let Err(e) = engine.start_for_user(epoch).await {
-        close(app, engine).await;
+        close(engine);
         return Err(e);
     }
     // Disconnect asked while this was connecting: the engine gave up and is not running.
     // The interface set up above goes, and no watcher starts.
     if !engine.status().running {
-        close(app, engine).await;
+        close(engine);
         return Ok(());
     }
     // Mihomo takes up the interface a moment after it starts. Should that fail, the
@@ -150,7 +125,7 @@ pub async fn connect(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), Error>
     let st = engine.status();
     if st.running && !st.tun_active {
         let why = st.warning.unwrap_or_else(|| "the VPN interface could not be used".into());
-        let _ = shutdown(app, engine).await;
+        let _ = shutdown(engine).await;
         return Err(Error::Core(why));
     }
     let session = SESSION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -158,49 +133,72 @@ pub async fn connect(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), Error>
     Ok(())
 }
 
-pub async fn disconnect(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), Error> {
+pub async fn disconnect(_app: &AppHandle, engine: &Arc<Engine>) -> Result<(), Error> {
     // Before waiting for a connect that holds BUSY: it gives up, then lets go.
     engine.cancel_start();
     let _one = BUSY.lock().await;
-    shutdown(app, engine).await
+    shutdown(engine).await
 }
 
-async fn shutdown(app: &AppHandle, engine: &Arc<Engine>) -> Result<(), Error> {
+async fn shutdown(engine: &Arc<Engine>) -> Result<(), Error> {
     let stopped = engine.stop().await;
-    close(app, engine).await;
+    close(engine);
     stopped
 }
 
-/// Whether Kova has a window now, asked from Android directly: `MainActivity.isOpen()`
-/// through the app's class loader, which needs no window.
-pub(crate) fn window_open() -> bool {
-    use jni::objects::{GlobalRef, JClass, JObject, JValue};
-    static CLASS: std::sync::OnceLock<Option<GlobalRef>> = std::sync::OnceLock::new();
+/// The service and action queue outlive any one activity. Use the application's
+/// class loader directly, so the watcher and listener never need a live webview.
+fn with_android<T>(f: impl FnOnce(&mut jni::JNIEnv, &jni::objects::JClass) -> jni::errors::Result<T>) -> Option<T> {
+    use jni::objects::{GlobalRef, JObject, JValue};
+    static CLASS: std::sync::OnceLock<GlobalRef> = std::sync::OnceLock::new();
     let ctx = ndk_context::android_context();
-    let Ok(vm) = (unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }) else { return false };
-    let Ok(mut env) = vm.attach_current_thread_as_daemon() else { return false };
-    let class = CLASS.get_or_init(|| {
-        let context = unsafe { JObject::from_raw(ctx.context().cast()) };
-        let found = (|| {
-            let loader = env.call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
-            let name = env.new_string("app.kova.client.MainActivity")?;
-            let class = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?.l()?;
-            env.new_global_ref(class)
-        })();
-        if found.is_err() {
-            let _ = env.exception_clear();
-        }
-        found.ok()
+    let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
+    let mut env = vm.attach_current_thread_as_daemon().ok()?;
+    // Attached worker threads are reused. Release local strings after each call.
+    let result = env.with_local_frame(12, |env| {
+        let class = match CLASS.get() {
+            Some(class) => class,
+            None => {
+                let context = unsafe { JObject::from_raw(ctx.context().cast()) };
+                let loader = env.call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+                let name = env.new_string("app.kova.client.MainActivity")?;
+                let class = env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[JValue::Object(&name)])?.l()?;
+                let class = env.new_global_ref(class)?;
+                CLASS.get_or_init(|| class)
+            }
+        };
+        f(env, class.as_obj().into())
     });
-    let Some(class) = class else { return false };
-    let class: &JClass = class.as_obj().into();
-    match env.call_static_method(class, "isOpen", "()Z", &[]).and_then(|v| v.z()) {
-        Ok(open) => open,
-        Err(_) => {
-            let _ = env.exception_clear();
-            false
-        }
+    if let Err(e) = &result {
+        let _ = env.exception_clear();
+        tracing::warn!("Android VPN call failed: {e}");
     }
+    result.ok()
+}
+
+fn android_flag(method: &str) -> Option<bool> {
+    with_android(|env, class| env.call_static_method(class, method, "()Z", &[])?.z())
+}
+
+pub(crate) fn window_open() -> bool {
+    android_flag("isOpen").unwrap_or(false)
+}
+
+fn next_action() -> Option<String> {
+    with_android(|env, class| {
+        let action = env.call_static_method(class, "takeVpnAction", "()Ljava/lang/String;", &[])?.l()?;
+        Ok(env.get_string(&action.into())?.into())
+    })
+}
+
+fn notification(node: &str, speeds: &str) {
+    use jni::objects::JValue;
+    with_android(|env, class| {
+        let node = env.new_string(node)?;
+        let speeds = env.new_string(speeds)?;
+        let args = [JValue::Object(&node), JValue::Object(&speeds)];
+        env.call_static_method(class, "vpnDetails", "(Ljava/lang/String;Ljava/lang/String;)V", &args)?.v()
+    });
 }
 
 pub(crate) fn close_fd(fd: i32) {
@@ -228,11 +226,11 @@ fn reopen_window(app: &AppHandle) -> Result<(), Error> {
 }
 
 /// Close the interface and stop the service.
-async fn close(app: &AppHandle, engine: &Arc<Engine>) {
+fn close(engine: &Arc<Engine>) {
     if let Some(fd) = engine.take_tun_fd() {
         close_fd(fd);
     }
-    let _: Result<serde_json::Value, _> = call(app, "stop", ()).await;
+    with_android(|env, class| env.call_static_method(class, "stopVpn", "()V", &[])?.v());
 }
 
 /// The VPN can end without Kova being asked (another VPN app taking over, the user
@@ -246,6 +244,7 @@ fn watch(app: AppHandle, engine: Arc<Engine>, session: u64) {
         engine.set_quiet(false);
         let mut events = engine.subscribe();
         let (mut up, mut down) = (0, 0);
+        let mut last_node = String::new();
         loop {
             // Less often while the screen is off: nobody is looking, and it saves battery.
             tokio::time::sleep(Duration::from_secs(if quiet { 6 } else { 2 })).await;
@@ -259,30 +258,29 @@ fn watch(app: AppHandle, engine: Arc<Engine>, session: u64) {
             }
             let st = engine.status();
             core_down = if !st.running && !st.busy { core_down + 1 } else { 0 };
-            let state: Option<Active> = call(&app, "status", ()).await.ok();
-            vpn_gone = if matches!(state, Some(Active { active: false, .. })) { vpn_gone + 1 } else { 0 };
-            if let Some(a) = &state
-                && quiet == a.screen_on
-            {
-                quiet = !a.screen_on;
+            vpn_gone = if android_flag("vpnActive") == Some(false) { vpn_gone + 1 } else { 0 };
+            if android_flag("screenOn") == Some(quiet) {
+                quiet = !quiet;
                 engine.set_quiet(quiet);
             }
             // The notification shows the node and the speeds while someone can see it.
             tick += 1;
             if !quiet && st.running && core_down == 0 && vpn_gone == 0 {
                 let node = if tick % 5 == 1 { engine.current_node().await } else { None };
-                let details = Details { node: node.unwrap_or_else(|| LAST_NODE.lock().unwrap().clone()), speeds: format!("↓ {}  ↑ {}", speed(down), speed(up)) };
-                *LAST_NODE.lock().unwrap() = details.node.clone();
-                let _: Result<serde_json::Value, _> = call(&app, "details", details).await;
+
+                if let Some(node) = node {
+                    last_node = node;
+                }
+                notification(&last_node, &format!("↓ {}  ↑ {}", speed(down), speed(up)));
             }
             if core_down < 2 && vpn_gone < 2 {
                 continue;
             }
             let _one = BUSY.lock().await;
-            if SESSION.load(Ordering::SeqCst) != session {
+            if SESSION.load(Ordering::SeqCst) != session || !engine.has_tun_fd() {
                 return;
             }
-            let _ = shutdown(&app, &engine).await;
+            let _ = shutdown(&engine).await;
             let msg = if vpn_gone >= 2 {
                 "The VPN was turned off by Android or another app".to_string()
             } else {
@@ -306,27 +304,19 @@ pub async fn open_vpn_settings(app: &AppHandle) -> Result<(), Error> {
 }
 
 /// Requests from outside Kova's window: the Quick Settings tile, the notification's
-/// Disconnect button, and Android starting the VPN on its own (always-on). The Kotlin
-/// side answers a waiting call when one comes, so this keeps one call waiting.
+/// Disconnect button, and Android starting the VPN on its own (always-on).
 pub fn listen_for_actions(app: AppHandle, engine: Arc<Engine>) {
     tauri::async_runtime::spawn(async move {
         loop {
-            let a: Action = match call(&app, "nextAction", ()).await {
-                Ok(a) => a,
-                Err(e) => {
-                    // No window: requests wait in Kova's Kotlin side until it is back.
-                    if e.to_string() != NO_WINDOW {
-                        tracing::warn!("waiting for VPN actions failed: {e}");
-                    }
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    continue;
-                }
+            let Ok(Some(action)) = tokio::task::spawn_blocking(next_action).await else {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
             };
-            let done = match a.action.as_str() {
+            let done = match action.as_str() {
                 "connect" => connect(&app, &engine).await,
                 "disconnect" => disconnect(&app, &engine).await,
                 "network:mobile" | "network:wifi" => {
-                    engine.network_changed(a.action == "network:mobile").await;
+                    engine.network_changed(action == "network:mobile").await;
                     Ok(())
                 }
                 "network:back" => {

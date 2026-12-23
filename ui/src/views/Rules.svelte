@@ -599,7 +599,7 @@
                 <td><button class="switch" role="switch" aria-label={t('Use rule {n}', { n: i + 1 })} aria-checked={!r.disabled} onclick={() => toggle(i)}></button></td>
                 <td class="dim"><span class="rt">{KIND_LABEL[r.kind] ?? r.kind}</span></td>
                 <td class="dim">
-                  <span class="mono small selectable">{r.value}</span>
+                  <span class="mono small selectable" dir="ltr">{r.value}</span>
                   {#if r.group}<span class="rule-meta rule-group" title={r.group}><Icon name="folder" /><bdi>{r.group}</bdi></span>{/if}
                   {#if r.note}<span class="rule-meta rule-note selectable" title={r.note} dir="auto">{r.note}</span>{/if}
                   {#if earlier !== undefined}

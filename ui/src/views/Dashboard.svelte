@@ -120,41 +120,58 @@
   let exit = $state<ExitInfo | null>(null);
   let exitErr = $state<string | null>(null);
   let exitLoading = $state(false);
+  let exitRun = 0;
+  let retryTimer: ReturnType<typeof setTimeout>;
   async function checkExit(retry = false) {
+    clearTimeout(retryTimer);
+    const run = ++exitRun;
     exitLoading = true;
     try {
-      exit = await api.exitInfo();
+      const result = await api.exitInfo();
+      if (run !== exitRun) return;
+      exit = result;
       exitErr = null;
     } catch (e) {
+      if (run !== exitRun) return;
       exit = null;
       exitErr = errText(e);
       // Right after connecting the route may still be settling: try once more.
-      if (retry) setTimeout(() => void checkExit(), 3000);
+      if (retry) retryTimer = setTimeout(() => void checkExit(), 3000);
     }
     exitLoading = false;
   }
-  let wasDraining = false;
-  $effect(() => {
-    void s.running;
-    // While direct connections finish, each change of their count is a new status: look
-    // up the exit point once, not every time.
-    const counting = wasDraining && s.draining != null;
-    wasDraining = s.draining != null;
-    if (!s.busy && !counting) void checkExit(true);
-  });
 
   // Connection quality: ten probes, on request. A result belongs to the connection it
   // was measured on, so connecting or disconnecting clears it.
   let quality = $state<Quality | null>(null);
   let qualityBusy = $state(false);
+  let qualityRun = 0;
   async function checkQuality() {
+    const run = ++qualityRun;
     qualityBusy = true;
-    quality = (await app.run(() => api.checkQuality())) ?? quality;
-    qualityBusy = false;
+    try {
+      const result = await api.checkQuality();
+      if (run === qualityRun) quality = result;
+    } catch (e) {
+      if (run === qualityRun) app.notify(errText(e));
+    } finally {
+      if (run === qualityRun) qualityBusy = false;
+    }
   }
+  // Skip unrelated status events such as a change in the draining count.
+  let route = $derived(s.busy ? null : JSON.stringify([s.running, s.connection_run_id, s.since, s.running && endNode, settings?.core.mode]));
   $effect(() => {
-    void s.running;
+    exit = null;
+    exitErr = null;
+    exitLoading = false;
     quality = null;
+    qualityBusy = false;
+    if (route !== null) void checkExit(true);
+    return () => {
+      clearTimeout(retryTimer);
+      exitRun++;
+      qualityRun++;
+    };
   });
   const lossText = (q: Quality) => `${Math.round(q.loss)}%`;
 
@@ -222,7 +239,7 @@
     if (!u) return null;
     if (u.expire) {
       const d = daysUntil(u.expire);
-      if (d < 0) return t('{name} has expired. Renew it with your provider.', { name: profile!.name });
+      if (d <= 0) return t('{name} has expired. Renew it with your provider.', { name: profile!.name });
       if (d <= 3) return tn(Math.max(1, d), '{name} ends in {n} day. Renew it with your provider.', '{name} ends in {n} days. Renew it with your provider.', { name: profile!.name });
     }
     if (u.total && u.upload + u.download >= u.total * 0.9) {
@@ -353,7 +370,7 @@
     <div class="card-h"><h2>{t('Exit point')}</h2><span class="aside">{s.running ? t('through the proxy') : t('without the proxy')}</span></div>
     <div>
       <div class="eyebrow">{t('Public IP')}</div>
-      <div class="ip selectable">{exitLoading && !exit ? '…' : exit?.ip ?? '—'}</div>
+      <div class="ip selectable" dir="ltr">{exitLoading && !exit ? '…' : exit?.ip ?? '—'}</div>
     </div>
     <dl class="kv">
       <dt>{t('Location')}</dt><dd>{exit ? [exit.city, exit.country].filter(Boolean).join(', ') : exitErr ? t('Could not check') : '…'}</dd>
@@ -363,7 +380,7 @@
       {#if settings}<dt>DNS</dt><dd>{settings.core.dns.fake_ip ? 'Fake-IP' : 'Redir-host'} · {settings.core.dns.nameservers[0]?.replace(/^https:\/\//, '').replace(/\/dns-query$/, '') ?? '—'}</dd>{/if}
     </dl>
     <div class="foot">
-      <button class="btn" class:busy={exitLoading} onclick={() => checkExit()} disabled={exitLoading}><Icon name="refresh" />{t('Check again')}</button>
+      <button class="btn" class:busy={exitLoading} onclick={() => checkExit()} disabled={exitLoading || s.busy}><Icon name="refresh" />{t('Check again')}</button>
       {#if exit}<button class="btn ghost" onclick={() => app.run(() => navigator.clipboard.writeText(exit!.ip), t('IP copied'))}><Icon name="copy" />{t('Copy IP')}</button>{/if}
     </div>
   </section>
@@ -374,7 +391,7 @@
     {#if quality}
       <div class="qgrid">
         <div><span class="eyebrow">{t('Latency')}</span><span class="v">{quality.median != null ? t('{n} ms', { n: quality.median }) : '—'}</span>
-          <span class="d">{quality.min != null && quality.max != null ? t('{min} to {max} ms', { min: quality.min, max: quality.max }) : t('No answer')}</span></div>
+          <span class="d" dir="ltr">{quality.min != null && quality.max != null ? t('{min} to {max} ms', { min: quality.min, max: quality.max }) : t('No answer')}</span></div>
         <div><span class="eyebrow">{t('Jitter')}</span><span class="v" class:warn={(quality.jitter ?? 0) > 30}>{quality.jitter != null ? t('{n} ms', { n: quality.jitter }) : '—'}</span>
           <span class="d">{t('change between requests')}</span></div>
         <div><span class="eyebrow">{t('Loss')}</span><span class="v" class:warn={quality.loss > 0}>{lossText(quality)}</span>
@@ -581,6 +598,7 @@
   .tog span { font-size: 13px; font-weight: 500; }
   .tog small { display: block; color: var(--faint); font-size: 11px; font-weight: 400; }
   .exit { display: flex; flex-direction: column; gap: 14px; }
+  .qgrid .v, .leg b, .tile .v, .tile .pair span { direction: ltr; unicode-bidi: isolate; }
   .quality { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 12px; }
   .quality .card-h { margin: 0; }
   .qgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }

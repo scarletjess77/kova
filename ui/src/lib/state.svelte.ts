@@ -476,7 +476,7 @@ class AppState {
           this.pendingNodes = null;
         }
         this.invalidateProfileConfig();
-        this.pendingProfiles = api.getState();
+        this.pendingProfiles = this.profileSnapshot();
         void this.refreshProxies();
         break;
       }
@@ -551,7 +551,9 @@ class AppState {
     this.applyTheme();
     const mine = ++this.saveSeq;
     const job = this.saveQueue.then(async () => {
-      const toSend: Settings = JSON.parse(JSON.stringify(this.settings ?? next));
+      // The optimistic snapshot includes earlier queued edits. A profiles event
+      // can replace this.settings before this job gets its turn.
+      const toSend = next;
       const saved = await this.run(() => api.saveSettings(toSend), ok);
       if (combinedChanged) this.invalidateProfileConfig();
       // A poll during the optimistic update may still have read the old settings.
@@ -789,6 +791,17 @@ class AppState {
     }
   }
 
+  private async profileSnapshot() {
+    // A snapshot read during a save can arrive after it and undo optimistic
+    // changes. Repeat if another edit was queued while reading.
+    for (;;) {
+      const saves = this.saveQueue;
+      await saves;
+      const snapshot = await api.getState();
+      if (saves === this.saveQueue) return snapshot;
+    }
+  }
+
   async refreshProxies() {
     const revision = ++this.proxyRevision;
     // Polls and status changes must also wait for the new active profile.
@@ -831,12 +844,12 @@ class AppState {
   async testDelays(names?: string[], silent = false) {
     const run = ++this.delayRun;
     const targets = names ?? Object.keys(this.proxies.proxies);
-    this.testing = new Set([...this.testing, ...targets]);
+    this.testing = new Set(targets);
     let res: Record<string, number | null> | undefined;
     try {
       res = await api.testDelays(names);
     } catch (e) {
-      if (!silent) this.notify(errText(e));
+      if (!silent && run === this.delayRun) this.notify(errText(e));
     }
     // A newer test replaced this one: it owns the "…" marks and says the result.
     if (run !== this.delayRun) return;

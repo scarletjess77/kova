@@ -66,7 +66,12 @@
       <div class="t">{app.activeProfile.name}</div>
       {#if usage && usage.total}
         <div class="bar" class:warn={pct > 85}><i style="width:{pct}%"></i></div>
-        <div class="s"><span class="num">{gb(used)} / {gb(usage.total)} GB</span>{#if usage.expire}<span>{tn(daysUntil(usage.expire), '{n} day left', '{n} days left')}</span>{/if}</div>
+        <div class="s"><span class="num">{gb(used)} / {gb(usage.total)} GB</span>
+          {#if usage.expire}
+            {@const days = daysUntil(usage.expire)}
+            <span>{days <= 0 ? t('Expired') : tn(days, '{n} day left', '{n} days left')}</span>
+          {/if}
+        </div>
       {:else}
         <div class="s"><span>{app.activeProfile.id === COMBINED ? tn(app.combinedMembers.length, '{n} profile', '{n} profiles') : app.activeProfile.source.kind === 'remote' ? t('Subscription') : t('Local')}</span><span>{tn(app.activeProfile.node_count, '{n} node', '{n} nodes')}</span></div>
       {/if}

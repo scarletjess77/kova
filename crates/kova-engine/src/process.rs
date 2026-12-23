@@ -61,6 +61,15 @@ pub fn is_elevated() -> bool {
 /// A line of core output.
 pub type LineSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+// A hostname in a log can contain arbitrary bytes. Keep draining
+// the pipe even then, or the core may die on its next write.
+async fn read_lines(stream: impl tokio::io::AsyncRead + Unpin, mut consume: impl FnMut(&str)) {
+    let mut lines = BufReader::new(stream).split(b'\n');
+    while let Ok(Some(bytes)) = lines.next_segment().await {
+        consume(&String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(&bytes)));
+    }
+}
+
 pub struct CoreProcess {
     pub name: &'static str,
     /// None once `stop` has taken it (or, on Unix, `drop` has handed it on).
@@ -123,19 +132,16 @@ impl CoreProcess {
         for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|s| Box::new(s) as _)].into_iter().flatten() {
             let sink = sink.clone();
             let tail = tail.clone();
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    {
-                        let mut t = tail.lock().unwrap();
-                        t.push(line.clone());
-                        if t.len() > 40 {
-                            t.remove(0);
-                        }
+            tokio::spawn(read_lines(stream, move |line| {
+                {
+                    let mut t = tail.lock().unwrap();
+                    t.push(line.to_string());
+                    if t.len() > 40 {
+                        t.remove(0);
                     }
-                    sink(name, &line);
                 }
-            });
+                sink(name, line);
+            }));
         }
         Ok(Self { name, child: Some(child), tail, pid_file })
     }
@@ -439,6 +445,13 @@ mod job {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn malformed_host_bytes_do_not_close_the_log_pipe() {
+        let mut lines = Vec::new();
+        super::read_lines(&b"first\r\n\xff.example\nlast"[..], |line| lines.push(line.to_string())).await;
+        assert_eq!(lines, ["first", "\u{fffd}.example", "last"]);
+    }
+
     /// A core is asked to quit and is gone once `stop` returns.
     #[cfg(unix)]
     #[tokio::test]

@@ -86,6 +86,17 @@ export function onColor(bg: string): string {
   return (contrast('#000000', bg) ?? 0) >= (contrast('#ffffff', bg) ?? 0) ? '#000000' : '#ffffff';
 }
 
+/** Use the lightest emphasis that still reads against a custom card. */
+export function secondaryColor(fg: string, panel: string, start: number): string {
+  const text = parseHex(fg), bg = parseHex(panel);
+  if (!text || !bg) return fg;
+  for (let percent = start; percent < 100; percent++) {
+    const color = '#' + text.map((v, i) => Math.round(bg[i] + (v - bg[i]) * percent / 100).toString(16).padStart(2, '0')).join('');
+    if ((contrast(color, panel) ?? 0) >= 4.5) return color;
+  }
+  return fg;
+}
+
 const VARS = ['--accent', '--accent-fg', '--accent-soft', '--bg', '--win', '--sunk', '--panel', '--line', '--line-2', '--fg', '--muted', '--faint', '--f-ui', '--r', '--glass-bg'];
 const CLASSES = ['look-glass', 'look-noborders', 'look-compact'];
 
@@ -123,8 +134,8 @@ export function applyLook(look: Look | null | undefined, el: HTMLElement = docum
     if (c.panel) set('--panel', panel);
     if (c.fg || c.panel || adjusted) {
       set('--fg', fg);
-      set('--muted', `color-mix(in oklab, ${fg} 62%, ${panel})`);
-      set('--faint', `color-mix(in oklab, ${fg} 40%, ${panel})`);
+      set('--muted', secondaryColor(fg, panel, 68));
+      set('--faint', secondaryColor(fg, panel, 40));
       set('--line', `color-mix(in oklab, ${fg} 12%, ${panel})`);
       set('--line-2', `color-mix(in oklab, ${fg} 20%, ${panel})`);
     }
