@@ -3,6 +3,10 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
+use std::time::Duration;
+
+use kova_core::options::GeoSource;
+use kova_engine::geodata::{self, Marker};
 
 /// A missing bundle leaves the service's pinned download alone. Return the open
 /// source at offset zero when setup needs to install or replace the service copy.
@@ -132,6 +136,43 @@ pub(super) fn seed_data(bundle: &Path, installed: &Path) {
             let _ = kova_engine::store::write_atomic(&installed.join("geodata.json"), &bytes);
         }
     }
+}
+
+/// Held while routing data is downloaded, by a start or by the refresh behind it: a
+/// start that needs what a refresh is fetching waits for it and then finds it cached.
+/// A refresh lets go of it before it waits for the lock on the active copy, which a
+/// start holds while it waits for this one.
+pub(super) static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Make `source`'s routing data ready for a start. `Ok(true)` after a download.
+///
+/// `limit` is only for the standard lists, which Mihomo can also fetch itself. Rules made
+/// for another source name lists only that one has (`ru-blocked`), and Mihomo doesn't
+/// start without them: a limit would drop the same download again at every start.
+pub(super) async fn ready_data(installed: &Path, source: &GeoSource, limit: Duration) -> Result<bool, String> {
+    let standard = *source == GeoSource::Default;
+    // The caller holds GEO. A refresh can be downloading for minutes, but
+    // cannot replace these files until the run has linked them. Unmarked
+    // installer pairs from before 0.8.3 are usable only for the default source.
+    if geodata::marker(installed).map_or(standard, |m| m.source == source.id())
+        && geodata::FILES.iter().all(|f| installed.join(f).is_file())
+    {
+        return Ok(false);
+    }
+    let ensure = async {
+        let _one = DOWNLOAD.lock().await;
+        geodata::ensure(installed, source, None).await.map(|(_, downloaded)| downloaded).map_err(|e| e.to_string())
+    };
+    if !standard {
+        return ensure.await;
+    }
+    tokio::time::timeout(limit, ensure).await.unwrap_or_else(|_| Err("timed out".into()))
+}
+
+/// Whether the active copy should be fetched again behind a running core: it is old, or
+/// not `source`'s (the start used what was there).
+pub(super) fn refresh_due(active: Option<&Marker>, source: &GeoSource, now: i64) -> bool {
+    active.is_none_or(|m| m.source != source.id() || now - m.updated_at > geodata::max_age(source))
 }
 
 #[cfg(test)]
@@ -336,6 +377,106 @@ mod tests {
         let (marker, downloaded) = kova_engine::geodata::ensure(installed.path(), &source, Some("http://127.0.0.1:1")).await.unwrap();
         assert!(!downloaded && !marker.verified);
         assert_eq!(marker.source, source.id());
+    }
+
+    /// Serves both lists, slowly; counts the downloads that were asked for.
+    async fn slow_lists(chunk: Duration) -> (GeoSource, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let asked = std::sync::Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let _ = s.read(&mut [0; 2048]).await;
+                    // One list named "private", in ten pieces.
+                    let body = b"\x0a\x09\x0a\x07private".repeat(100);
+                    let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await;
+                    for piece in body.chunks(body.len() / 10) {
+                        tokio::time::sleep(chunk).await;
+                        if s.write_all(piece).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (GeoSource::Custom { geoip: format!("http://{at}/geoip.dat"), geosite: format!("http://{at}/geosite.dat") }, asked)
+    }
+
+    #[tokio::test]
+    async fn lists_only_another_source_has_are_waited_for() {
+        let installed = tempfile::tempdir().unwrap();
+        for name in geodata::FILES {
+            fs::write(installed.path().join(name), b"default").unwrap();
+        }
+        let (source, _) = slow_lists(Duration::from_millis(20)).await;
+        assert_eq!(ready_data(installed.path(), &source, Duration::from_millis(50)).await, Ok(true));
+        assert_eq!(geodata::marker(installed.path()).unwrap().source, source.id());
+        assert_eq!(ready_data(installed.path(), &source, Duration::ZERO).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_matching_pair_does_not_wait_for_a_background_download() {
+        let installed = tempfile::tempdir().unwrap();
+        for name in geodata::FILES {
+            fs::write(installed.path().join(name), b"installed").unwrap();
+        }
+        let _refresh = DOWNLOAD.lock().await;
+        for source in [GeoSource::Default, GeoSource::Runetfreedom, GeoSource::Custom {
+            geoip: "https://example.org/ip".into(), geosite: "https://example.org/site".into(),
+        }] {
+            let marker = Marker { source: source.id(), ..Default::default() };
+            fs::write(installed.path().join("geodata.json"), serde_json::to_vec(&marker).unwrap()).unwrap();
+            let ready = ready_data(installed.path(), &source, Duration::ZERO);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), ready).await.unwrap(), Ok(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_uses_what_a_refresh_is_already_fetching() {
+        let installed = tempfile::tempdir().unwrap();
+        let (source, asked) = slow_lists(Duration::from_millis(20)).await;
+        let refresh = async {
+            let _one = DOWNLOAD.lock().await;
+            geodata::download(installed.path(), &source, None).await.unwrap();
+        };
+        let start = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ready_data(installed.path(), &source, Duration::ZERO).await
+        };
+        assert_eq!(tokio::join!(refresh, start).1, Ok(false));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "each list once");
+    }
+
+    #[tokio::test]
+    async fn an_unmarked_installer_pair_serves_now_and_is_refreshed_after() {
+        let (bundle, installed) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for name in geodata::FILES {
+            fs::write(bundle.path().join(name), b"new").unwrap();
+            fs::write(installed.path().join(name), b"old").unwrap();
+        }
+        // Repair keeps the files and can't tell where they are from.
+        seed_data(bundle.path(), installed.path());
+        assert!(geodata::marker(installed.path()).is_none());
+        assert_eq!(ready_data(installed.path(), &GeoSource::Default, Duration::ZERO).await, Ok(false));
+        assert!(refresh_due(None, &GeoSource::Default, 0));
+        // Half of a pair is not enough to start with.
+        fs::remove_file(installed.path().join("geoip.dat")).unwrap();
+        assert!(ready_data(installed.path(), &GeoSource::Default, Duration::ZERO).await.is_err());
+    }
+
+    #[test]
+    fn refreshes_an_old_copy_and_one_from_another_source() {
+        let now = 100 * 24 * 3600;
+        let from = |source: &GeoSource, updated_at| Marker { source: source.id(), verified: true, updated_at };
+        let (standard, russia) = (GeoSource::Default, GeoSource::Runetfreedom);
+        assert!(!refresh_due(Some(&from(&standard, now)), &standard, now));
+        assert!(refresh_due(Some(&from(&standard, now - geodata::max_age(&standard) - 1)), &standard, now));
+        assert!(refresh_due(Some(&from(&russia, now)), &standard, now));
     }
 
     #[test]

@@ -369,8 +369,13 @@ impl Service {
     }
 
     async fn start_one(&self, config: &str, source: &kova_core::options::GeoSource, owner_pid: u32, files: &[(String, String)]) -> Result<(), String> {
-        let seen = self.stop_count();
-        let _one_at_a_time = self.starting.lock().await;
+        let mut stops = self.stops.subscribe();
+        let seen = *stops.borrow_and_update();
+        let _one_at_a_time = tokio::select! {
+            biased;
+            _ = stops.changed() => return Err("stopped while it was starting".into()),
+            lock = self.starting.lock() => lock,
+        };
         self.start(config, source, owner_pid, files, seen).await
     }
 
@@ -475,18 +480,33 @@ impl Service {
             self.log(&format!("Mihomo {tag} installed"));
         }
         // Routing data: our own verified copy of the app's chosen source. Downloaded here
-        // only when missing or when the source changed, so connecting is never held up by a
-        // refresh. Mihomo never updates it itself (its files are links to this copy), so an
-        // old copy is refreshed in the background: see `refresh_geodata_later`.
+        // only when missing or when the source changed (see `ready_data`), so connecting is
+        // never held up by a refresh. Mihomo never updates it itself (its files are links to
+        // this copy), so an old copy is refreshed in the background: see
+        // `refresh_geodata_later`.
         // The lock keeps a refresh from installing another copy until this run has linked
         // its files (see `refresh_geodata_later`).
-        let geo = GEO.lock().await;
-        match tokio::time::timeout(Duration::from_secs(20), geodata::ensure(&cores_dir, source, None)).await {
-            Ok(Ok((_, true))) => self.log("Downloaded routing data for the Kova service"),
-            Ok(Ok((_, false))) => {}
+        // Compare with the original count, including a Stop before we subscribed.
+        // Dropping the wait cancels only this start's transfer. The verified pair
+        // is installed synchronously after both downloads have finished.
+        let mut stops = self.stops.subscribe();
+        let (geo, ready) = tokio::select! {
+            biased;
+            _ = stops.wait_for(|count| *count != seen) => return Err("stopped while it was starting".into()),
+            result = async {
+                let geo = GEO.lock().await;
+                let ready = crate::bundled::ready_data(&cores_dir, source, Duration::from_secs(20)).await;
+                (geo, ready)
+            } => result,
+        };
+        if self.stopped_since(seen) {
+            return Err("stopped while it was starting".into());
+        }
+        match ready {
+            Ok(true) => self.log("Downloaded routing data for the Kova service"),
+            Ok(false) => {}
             // Not fatal: Mihomo can still fetch its own copy from geox-url.
-            Ok(Err(e)) => self.log(&format!("routing data download failed: {e}")),
-            Err(_) => self.log("routing data download timed out"),
+            Err(e) => self.log(&format!("routing data download failed: {e}")),
         }
 
         self.stop_core(None).await;
@@ -523,6 +543,8 @@ impl Service {
         let mut proc = CoreProcess::spawn("mihomo", &bin, &["-d", &h, "-f", &c], &run, &[], sink).map_err(|e| e.to_string())?;
         tokio::time::sleep(Duration::from_millis(300)).await;
         if let Some(msg) = proc.exited() {
+            // Perhaps for want of a list: the next start should find it.
+            refresh_geodata_later(cores_dir, source.clone(), self.logs.clone());
             return Err(msg);
         }
         self.commit_start(seen, proc, tokio::spawn(gate::serve(listener, Arc::new(keys))), owner, session).await?;
@@ -556,29 +578,33 @@ static GEO: Mutex<()> = Mutex::const_new(());
 /// A background refresh of the routing data is under way.
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 
-/// When the routing data is older than its source allows, download it again in the
-/// background: no lock is held and nothing waits for it, so neither a Start nor a Stop is
-/// held up. The new files replace the old ones atomically (a new file, so the run folder's
-/// links keep the old data) and Mihomo reads them from the next Start, whose
-/// `seed_mihomo_home` links the current files into its folder. One refresh at a time, and
-/// after a failed one the next try is an hour later.
+/// When the routing data is older than its source allows, or not from it, download it in
+/// the background: the active copy isn't locked meanwhile, so neither a Start that can use
+/// it nor a Stop is held up. The new files replace the old ones atomically (a new file, so
+/// the run folder's links keep the old data) and Mihomo reads them from the next Start,
+/// whose `seed_mihomo_home` links the current files into its folder. One refresh at a time,
+/// and after a failed one the next try is an hour later.
 fn refresh_geodata_later(cores_dir: PathBuf, source: kova_core::options::GeoSource, logs: Arc<StdMutex<Logs>>) {
     use std::sync::atomic::AtomicI64;
     static LAST_TRY: AtomicI64 = AtomicI64::new(0);
     let now = kova_engine::store::now();
-    let due = geodata::marker(&cores_dir).is_some_and(|m| m.source == source.id() && now - m.updated_at > geodata::max_age(&source));
+    let active = geodata::marker(&cores_dir);
+    let due = crate::bundled::refresh_due(active.as_ref(), &source, now);
     if !due || now - LAST_TRY.load(Ordering::SeqCst) < 3600 || REFRESHING.swap(true, Ordering::SeqCst) {
         return;
     }
     LAST_TRY.store(now, Ordering::SeqCst);
     tokio::spawn(async move {
-        // Downloaded outside the lock; installed under it, and only if this is still the
-        // source in use (a Start may have switched it meanwhile). Given up after 30 minutes
-        // so REFRESHING can't stay set.
+        // Downloaded outside the lock; installed under it, and only over the copy it was
+        // meant to replace (a Start may have switched the source meanwhile). Given up after
+        // 30 minutes so REFRESHING can't stay set.
+        let replaces = active.map(|m| m.source);
         let refresh = async {
+            let one = crate::bundled::DOWNLOAD.lock().await;
             geodata::download(&cores_dir, &source, None).await?;
+            drop(one);
             let _geo = GEO.lock().await;
-            if geodata::marker(&cores_dir).is_some_and(|m| m.source == source.id()) {
+            if geodata::marker(&cores_dir).map(|m| m.source) == replaces {
                 geodata::install_downloaded(&cores_dir, &source).map(|_| true)
             } else {
                 Ok(false)
@@ -1460,6 +1486,63 @@ mod tests {
 
     fn app_config(extra: &str) -> String {
         format!("external-controller: 127.0.0.1:19097\nsecret: {KOVAS_SECRET}\n{extra}rules:\n  - MATCH,DIRECT\n")
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_a_foreground_transfer_and_unblocks_reload() {
+        let home = tempfile::tempdir().unwrap();
+        let mut svc = service(home.path());
+        svc.core_trust = crate::bundled::CoreTrust::new("", false);
+        let dir = svc.cores_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(cores::binary_path(&dir, CoreKind::Mihomo), b"unused").unwrap();
+        for name in geodata::FILES {
+            std::fs::write(dir.join(name), b"original").unwrap();
+        }
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = server.local_addr().unwrap();
+        let source = kova_core::options::GeoSource::Custom {
+            geoip: format!("http://{at}/geoip.dat"),
+            geosite: format!("http://{at}/geosite.dat"),
+        };
+        let me = std::process::id();
+        let request = Request::Start { config: app_config(""), geodata: source, owner_pid: me, files: vec![] };
+        let mut start = std::pin::pin!(svc.handle(request));
+        async fn read_headers(stream: &mut tokio::net::TcpStream) {
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0, "incomplete HTTP headers");
+                if line == "\r\n" {
+                    break;
+                }
+            }
+        }
+        let second_request = async {
+            let (mut first, _) = server.accept().await.unwrap();
+            read_headers(&mut first).await;
+            first.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n\x0a\x09\x0a\x07private").await.unwrap();
+            let (mut second, _) = server.accept().await.unwrap();
+            read_headers(&mut second).await;
+            second
+        };
+        // Hold the second response indefinitely so only Stop can end the wait.
+        let _pending = tokio::select! {
+            result = &mut start => panic!("Start ended early: {:?}", result.error),
+            socket = tokio::time::timeout(Duration::from_secs(10), second_request) => socket.unwrap(),
+        };
+        assert!(svc.starting.try_lock().is_err());
+        assert!(svc.handle(Request::Stop).await.ok);
+        let result = tokio::time::timeout(Duration::from_secs(2), start).await.unwrap();
+        assert_eq!(result.error.as_deref(), Some("stopped while it was starting"));
+        let reload = Request::Reload { config: app_config(""), owner_pid: me, files: vec![] };
+        let next = tokio::time::timeout(Duration::from_secs(2), svc.handle(reload)).await.unwrap();
+        assert_eq!(next.error.as_deref(), Some("Mihomo is not running"));
+        for name in geodata::FILES {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"original");
+        }
+        assert!(geodata::marker(&dir).is_none());
     }
 
     /// A Reload changes the config of the core a Start made, for its owner only, and the

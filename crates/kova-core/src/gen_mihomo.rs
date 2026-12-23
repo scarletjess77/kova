@@ -880,6 +880,7 @@ pub fn merge_clash(raw: &str, opts: &RuntimeOptions) -> Result<String, GenError>
     }
 
     let main = main_group(&doc);
+    skip_addressless_wireguard(&mut doc)?;
     hide_servers(&mut doc, opts, &main);
     let own = opts.rules();
     let specific = if opts.apply_rules_to_clash_profiles && has_server_rule(&own) {
@@ -1035,20 +1036,85 @@ fn rule_policy(rule: &str) -> Option<&str> {
     match kind.trim().to_ascii_uppercase().as_str() {
         "SUB-RULE" => None,
         "MATCH" | "FINAL" => Some(rest),
-        "AND" | "OR" | "NOT" => {
-            let mut depth = 0usize;
-            for (i, c) in rest.char_indices() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth = depth.checked_sub(1)?,
-                    ',' if depth == 0 => return Some(&rest[i + 1..]),
-                    _ => {}
-                }
-            }
-            None
-        }
+        // Their value may hold commas of its own (`a{1,3}`) and they take no options:
+        // like Mihomo, read the policy after the last comma.
+        "AND" | "OR" | "NOT" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => Some(rest.rsplit_once(',')?.1),
         _ => Some(rest.split_once(',')?.1),
     }
+}
+
+fn replace_rule_targets(doc: &mut Mapping, removed: &HashSet<&str>, replacement: &str) {
+    visit_rule_lists(doc, |rules| {
+        for rule in rules {
+            let Yaml::String(s) = rule else { continue };
+            let Some(rest) = rule_policy(s) else { continue };
+            let target = rest.split(',').next().unwrap_or_default();
+            if removed.contains(target.trim()) {
+                let start = s.len() - rest.len();
+                s.replace_range(start..start + target.len(), replacement);
+            }
+        }
+    });
+}
+
+/// The import preview skips addressless WireGuard entries. The running profile is
+/// merged from the original YAML, so remove them here too, before hiding servers.
+fn skip_addressless_wireguard(doc: &mut Mapping) -> Result<(), GenError> {
+    let providers = doc.get("proxy-providers").and_then(Yaml::as_mapping).is_some_and(|p| !p.is_empty());
+    let Some(Yaml::Sequence(proxies)) = doc.get_mut("proxies") else { return Ok(()) };
+    let mut skipped = Vec::new();
+    proxies.retain(|p| {
+        if p.get("type").and_then(Yaml::as_str).is_some_and(|t| t.eq_ignore_ascii_case("wireguard"))
+            && !["ip", "ipv6"].iter().any(|key| p.get(*key).and_then(Yaml::as_str).is_some_and(|ip| !ip.trim().is_empty()))
+        {
+            skipped.push(p.get("name").and_then(Yaml::as_str).unwrap_or_default().to_owned());
+            return false;
+        }
+        true
+    });
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    let removed: HashSet<_> = skipped.iter().map(String::as_str).collect();
+    let servers: HashSet<_> = proxies.iter().filter(|p| inline_server(p)).filter_map(|p| p.get("name")?.as_str().map(String::from)).collect();
+    if servers.is_empty() && !providers {
+        return Err(GenError::Yaml("no usable server remains after skipping WireGuard without a local address".into()));
+    }
+    // A missing hop must never turn a chain into a direct connection.
+    let reject_dialer = |p: &mut Yaml| {
+        if let Some(Yaml::String(dialer)) = p.get_mut("dialer-proxy")
+            && removed.contains(dialer.as_str())
+        {
+            *dialer = "REJECT".into();
+        }
+    };
+    proxies.iter_mut().for_each(reject_dialer);
+    if let Some(Yaml::Mapping(providers)) = doc.get_mut("proxy-providers") {
+        for (_, provider) in providers.iter_mut() {
+            reject_dialer(provider);
+            if let Some(over) = provider.get_mut("override") {
+                reject_dialer(over);
+            }
+        }
+    }
+    if let Some(Yaml::Sequence(groups)) = doc.get_mut("proxy-groups") {
+        for g in groups {
+            let relay = g.get("type").and_then(Yaml::as_str).is_some_and(|t| t.eq_ignore_ascii_case("relay"));
+            let Some(Yaml::Sequence(members)) = g.get_mut("proxies") else { continue };
+            let missing = |m: &Yaml| m.as_str().is_some_and(|n| removed.contains(n));
+            // Only prune when a real server can take over. In particular, do not
+            // promote DIRECT or remove a required hop from a relay.
+            if !relay && members.iter().find(|m| !missing(m)).and_then(Yaml::as_str).is_some_and(|n| servers.contains(n)) {
+                members.retain(|m| !missing(m));
+            } else {
+                for member in members.iter_mut().filter(|m| missing(m)) {
+                    *member = Yaml::String("REJECT".into());
+                }
+            }
+        }
+    }
+    replace_rule_targets(doc, &removed, "REJECT");
+    Ok(())
 }
 
 /// Leave the servers the user hid (by country or by protocol) out of an imported profile:
@@ -1083,17 +1149,7 @@ fn hide_servers(doc: &mut Mapping, opts: &RuntimeOptions, main: &str) {
         }
         // Rules that sent traffic straight to a hidden server use the main group instead;
         // Mihomo refuses a config whose rule names a server it doesn't have.
-        visit_rule_lists(doc, |rules| {
-            for rule in rules {
-                let Yaml::String(s) = rule else { continue };
-                let Some(rest) = rule_policy(s) else { continue };
-                let target = rest.split(',').next().unwrap_or_default();
-                if hidden.contains(target.trim()) {
-                    let start = s.len() - rest.len();
-                    s.replace_range(start..start + target.len(), main);
-                }
-            }
-        });
+        replace_rule_targets(doc, &hidden, main);
         if let Some(Yaml::Sequence(groups)) = doc.get_mut("proxy-groups") {
             for g in groups {
                 let uses_more = matches!(g.get("use"), Some(Yaml::Sequence(u)) if !u.is_empty()) || g.get("include-all").and_then(Yaml::as_bool) == Some(true);
@@ -1678,6 +1734,7 @@ pub fn clash_server_targets(raw: &str, opts: &RuntimeOptions) -> Result<ServerTa
         remove_added_trust(&mut doc);
     }
     let main = main_group(&doc);
+    skip_addressless_wireguard(&mut doc)?;
     hide_servers(&mut doc, opts, &main);
     Ok(inline_server_targets(&doc, &opts.rule_profile))
 }
@@ -2154,6 +2211,45 @@ rules:
     }
 
     #[test]
+    fn addressless_wireguard_is_skipped_in_the_running_clash_profile() {
+        let raw = r#"proxies:
+  - {name: W, type: wireguard, server: w.example, port: 443, private-key: p, public-key: q}
+  - {name: Good, type: trojan, server: b.example, port: 443, password: pw}
+  - {name: Chained, type: socks5, server: c.example, port: 1080, dialer-proxy: W}
+  - {name: V6, type: wireguard, server: v.example, port: 443, ipv6: 'fd00::2', private-key: p, public-key: q}
+proxy-groups:
+  - {name: Main, type: select, proxies: [W, Good]}
+  - {name: Alone, type: select, proxies: [W]}
+  - {name: Mixed, type: select, proxies: [W, DIRECT]}
+rules:
+  - DOMAIN,W,Good
+  - DOMAIN,blocked.example,W
+  - SUB-RULE,(NETWORK,TCP),W
+  - MATCH,Main
+sub-rules:
+  W: ['IP-CIDR,192.0.2.0/24,W,no-resolve']
+"#;
+        let doc: Value = serde_yaml_ng::from_str(&merge_clash(raw, &opts()).unwrap()).unwrap();
+        assert_eq!(doc["proxies"].as_array().unwrap().len(), 3);
+        assert_eq!(doc["proxies"][0]["name"], "Good");
+        assert_eq!(doc["proxies"][1]["dialer-proxy"], "REJECT");
+        assert_eq!(doc["proxies"][2]["ipv6"], "fd00::2");
+        assert_eq!(doc["proxy-groups"][0]["proxies"], json!(["Good"]));
+        assert_eq!(doc["proxy-groups"][1]["proxies"], json!(["REJECT"]));
+        assert_eq!(doc["proxy-groups"][2]["proxies"], json!(["REJECT", "DIRECT"]));
+        let rules = doc["rules"].as_array().unwrap();
+        for expected in ["DOMAIN,W,Good", "DOMAIN,blocked.example,REJECT", "SUB-RULE,(NETWORK,TCP),W", "MATCH,Main"] {
+            assert!(rules.contains(&json!(expected)));
+        }
+        assert_eq!(doc["sub-rules"]["W"][0], "IP-CIDR,192.0.2.0/24,REJECT,no-resolve");
+        assert!(!clash_server_targets(raw, &opts()).unwrap().values().any(|n| n == "W"));
+        for extra in ["", ", {name: D, type: direct}"] {
+            let only = format!("proxies: [{{name: W, type: wireguard, server: w.example, port: 443}}{extra}]");
+            assert!(merge_clash(&only, &opts()).is_err());
+        }
+    }
+
+    #[test]
     fn hiding_a_server_rewrites_policies_but_keeps_rule_values() {
         let raw = r#"proxies:
   - {name: RU, type: trojan, server: r.example, port: 443, password: x}
@@ -2164,6 +2260,9 @@ rules:
   - GEOIP,RU,RU,no-resolve
   - AND,((GEOIP,RU),(NETWORK,UDP)),RU
   - SUB-RULE,(NETWORK,TCP),RU
+  - 'DOMAIN-REGEX,^a{1,3}\.example$,RU'
+  - 'PROCESS-NAME-REGEX,^(RU,x|b)$,DIRECT'
+  - 'AND,((DOMAIN-REGEX,^\(a),(NETWORK,UDP)),RU'
   - MATCH,RU
 sub-rules:
   RU: ['DOMAIN,x.example,RU']
@@ -2171,7 +2270,8 @@ sub-rules:
         let opts = RuntimeOptions { hidden_countries: vec!["RU".into()], ..Default::default() };
         let doc: Value = serde_yaml_ng::from_str(&merge_clash(raw, &opts).unwrap()).unwrap();
         let rules = doc["rules"].as_array().unwrap();
-        for expected in ["GEOIP,RU,DIRECT", "GEOIP,RU,Main,no-resolve", "AND,((GEOIP,RU),(NETWORK,UDP)),Main", "SUB-RULE,(NETWORK,TCP),RU", "MATCH,Main"] {
+        for expected in ["GEOIP,RU,DIRECT", "GEOIP,RU,Main,no-resolve", "AND,((GEOIP,RU),(NETWORK,UDP)),Main", "SUB-RULE,(NETWORK,TCP),RU",
+            r"DOMAIN-REGEX,^a{1,3}\.example$,Main", "PROCESS-NAME-REGEX,^(RU,x|b)$,DIRECT", r"AND,((DOMAIN-REGEX,^\(a),(NETWORK,UDP)),Main", "MATCH,Main"] {
             assert!(rules.contains(&json!(expected)), "{rules:?}");
         }
         assert_eq!(doc["sub-rules"]["RU"][0], "DOMAIN,x.example,Main");

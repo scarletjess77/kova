@@ -5,7 +5,7 @@
 //! The page lives at a random address on this device's network address only, accepts
 //! one profile, and stops after that or after ten minutes.
 
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,13 +18,13 @@ use tokio::net::TcpListener;
 
 use crate::import::{Pending, Preview};
 
-/// A full-tunnel route to the Internet can point at Kova itself. Try the
-/// local broadcast and link-local multicast routes too. UDP connect only
-/// asks the OS for a route, without transmitting a packet.
+/// A full-tunnel route to the Internet points at Kova itself, and takes the broadcast and
+/// multicast addresses along. The network's own router stays reached directly, so ask for
+/// the way to it. UDP connect only asks the OS for a route, without transmitting a packet.
 pub fn lan_ip() -> Option<IpAddr> {
-    lan_route(|destination| {
+    lan_route(routers, |destination| {
         let s = UdpSocket::bind("0.0.0.0:0").ok()?;
-        if destination == "255.255.255.255" {
+        if destination.is_broadcast() {
             s.set_broadcast(true).ok()?;
         }
         s.connect((destination, 80)).ok()?;
@@ -32,8 +32,50 @@ pub fn lan_ip() -> Option<IpAddr> {
     })
 }
 
-fn lan_route(mut route: impl FnMut(&str) -> Option<IpAddr>) -> Option<IpAddr> {
-    ["8.8.8.8", "255.255.255.255", "224.0.0.251"].into_iter().filter_map(&mut route).find(|ip| {
+/// The routers of the networks this device is on, the preferred one first.
+#[cfg(target_os = "linux")]
+fn routers() -> Vec<Ipv4Addr> {
+    std::fs::read_to_string("/proc/net/route").map(|table| default_gateways(&table)).unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn routers() -> Vec<Ipv4Addr> {
+    crate::networks::routers()
+}
+
+/// Android keeps Kova outside its own VPN, so the way to the Internet is already the
+/// network's. Not read on macOS.
+#[cfg(not(any(target_os = "linux", windows)))]
+fn routers() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
+/// The gateways of the default routes in Linux's main routing table. Mihomo puts the TUN
+/// device's own into another table, which isn't listed there.
+#[cfg(target_os = "linux")]
+fn default_gateways(table: &str) -> Vec<Ipv4Addr> {
+    let mut found: Vec<(u32, Ipv4Addr)> = table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            // Interface, destination, gateway, flags, two counters, metric, mask.
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (destination, gateway, metric, mask) = (*f.get(1)?, *f.get(2)?, *f.get(6)?, *f.get(7)?);
+            // Hexadecimal, with the address's bytes as they lie in memory.
+            let gateway = Ipv4Addr::from(u32::from_str_radix(gateway, 16).ok()?.to_ne_bytes());
+            (destination == "00000000" && mask == "00000000" && !gateway.is_unspecified()).then_some((metric.parse().ok()?, gateway))
+        })
+        .collect();
+    found.sort_by_key(|(metric, _)| *metric);
+    found.into_iter().map(|(_, gateway)| gateway).collect()
+}
+
+fn lan_route(routers: impl FnOnce() -> Vec<Ipv4Addr>, mut route: impl FnMut(Ipv4Addr) -> Option<IpAddr>) -> Option<IpAddr> {
+    let internet = std::iter::once(Ipv4Addr::new(8, 8, 8, 8));
+    // Read only when the way to the Internet doesn't tell.
+    let routers = std::iter::once_with(routers).flatten();
+    let local = [Ipv4Addr::BROADCAST, Ipv4Addr::new(224, 0, 0, 251)];
+    internet.chain(routers).chain(local).filter_map(&mut route).find(|ip| {
         let IpAddr::V4(v4) = ip else { return false };
         // Mihomo's fake-IP/TUN range and the Android VPN interface.
         !v4.is_loopback() && !v4.is_unspecified() && !matches!(v4.octets(), [198, 18 | 19, ..] | [172, 19, 0, 1])
@@ -356,9 +398,25 @@ mod tests {
     fn a_tun_route_never_becomes_the_other_device_address() {
         let tun = "198.18.0.1".parse().unwrap();
         let lan = "192.168.1.5".parse().unwrap();
-        assert_eq!(lan_route(|to| Some(if to == "8.8.8.8" { tun } else { lan })), Some(lan));
-        assert_eq!(lan_route(|_| Some(tun)), None);
-        assert_eq!(lan_route(|_| None), None);
+        let router = Ipv4Addr::new(192, 168, 1, 1);
+        // As Mihomo's TUN mode leaves it: everything but the network's own addresses is taken.
+        assert_eq!(lan_route(|| vec![router], |to| Some(if to == router { lan } else { tun })), Some(lan));
+        assert_eq!(lan_route(|| panic!("not needed"), |_| Some(lan)), Some(lan));
+        assert_eq!(lan_route(Vec::new, |to| Some(if to.is_broadcast() { lan } else { tun })), Some(lan));
+        assert_eq!(lan_route(|| vec![router], |_| Some(tun)), None);
+        assert_eq!(lan_route(Vec::new, |_| None), None);
+    }
+
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    #[test]
+    fn default_gateways_come_from_the_main_table_by_metric() {
+        let table = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            wlan0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+            eth0\t00000000\t0101A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+            ppp0\t00000000\t00000000\t0001\t0\t0\t50\t00000000\t0\t0\t0\n\
+            eth0\t0001A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n";
+        assert_eq!(default_gateways(table), [Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(192, 168, 0, 1)]);
+        assert!(default_gateways("").is_empty());
     }
 
     /// A phone opens the page, then posts a share link; a wrong address gets nothing.

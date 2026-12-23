@@ -612,9 +612,18 @@ mod tests {
         let n = clash::to_clash(&parse(conf).unwrap().nodes[0]);
         assert_eq!(n["ip"], "10.0.0.2");
         assert_eq!(n["ipv6"], "fd00::2");
-        let p = parse("wireguard://p@a.example:443?publickey=q\ntrojan://pw@b.example:443").unwrap();
-        assert_eq!(p.nodes.len(), 1);
-        assert!(p.warnings[0].contains("missing local address"));
+        for skipped in ["wireguard://p@a.example:443?publickey=q\ntrojan://pw@b.example:443",
+            "proxies:\n  - {name: W, type: wireguard, server: a.example, port: 443, private-key: p, public-key: q}\n  - {name: B, type: trojan, server: b.example, port: 443, password: pw}"] {
+            let p = parse(skipped).unwrap();
+            assert_eq!(p.nodes.len(), 1);
+            assert!(p.warnings[0].contains("missing local address"));
+        }
+        // Xray itself fills in a missing `address`, but not an empty one.
+        let xray = |address: &str| parse(&format!(r#"{{"outbounds":[{{"protocol":"wireguard","settings":{{"secretKey":"p",{address}"peers":[{{"publicKey":"q","endpoint":"a.example:443"}}]}}}}]}}"#));
+        let n = clash::to_clash(&xray("").unwrap().nodes[0]);
+        assert_eq!((n["ip"].as_str(), n["ipv6"].as_str()), (Some("10.0.0.1"), Some("fd59:7153:2388:b5fd::1")));
+        assert_eq!(clash::to_clash(&xray(r#""address":["10.9.0.2/32"],"#).unwrap().nodes[0])["ip"], "10.9.0.2");
+        assert!(xray(r#""address":[],"#).is_err());
     }
 
     #[test]

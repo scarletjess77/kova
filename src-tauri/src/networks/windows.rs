@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::ptr::{NonNull, null_mut};
 
 use uuid::Uuid;
@@ -23,6 +24,16 @@ pub(super) fn detect() -> Option<Network> {
     resolve(&adapters, &connected_profiles(&adapters)?)
 }
 
+/// The IPv4 gateways of the physical networks, the preferred one first.
+pub fn routers() -> Vec<Ipv4Addr> {
+    gateways(physical_routes().unwrap_or_default())
+}
+
+fn gateways(mut routes: Vec<Route>) -> Vec<Ipv4Addr> {
+    routes.sort_by_key(Route::priority);
+    routes.iter().filter_map(|route| route.gateway).collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Family {
     V4,
@@ -35,6 +46,8 @@ struct Route {
     family: Family,
     route_metric: u32,
     interface_metric: u32,
+    /// The router's IPv4 address, unless the network has none (a direct link).
+    gateway: Option<Ipv4Addr>,
 }
 
 impl Route {
@@ -71,6 +84,17 @@ fn default_route(row: &MIB_IPFORWARD_ROW2) -> Option<Family> {
             _ => None,
         }
     }
+}
+
+fn gateway(row: &MIB_IPFORWARD_ROW2) -> Option<Ipv4Addr> {
+    // SAFETY: as in `default_route`. The address is in network byte order.
+    let address = unsafe {
+        if row.NextHop.si_family != AF_INET {
+            return None;
+        }
+        Ipv4Addr::from(row.NextHop.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes())
+    };
+    (!address.is_unspecified()).then_some(address)
 }
 
 fn physical_kind(row: &MIB_IF_ROW2) -> Option<Kind> {
@@ -171,6 +195,7 @@ fn physical_routes() -> Option<Vec<Route>> {
             family,
             route_metric: row.Metric,
             interface_metric: ip_interface.Metric,
+            gateway: gateway(row),
         });
     }
     Some(routes)
@@ -335,6 +360,7 @@ mod tests {
             family,
             route_metric,
             interface_metric,
+            gateway: None,
         }
     }
 
@@ -379,6 +405,24 @@ mod tests {
             resolve(&adapters, &[profile(3, 30)]).unwrap().id,
             Uuid::from_u128(30)
         );
+    }
+
+    #[test]
+    fn gateways_are_listed_by_priority_without_direct_links() {
+        let via = |route: Route, last| Route { gateway: Some(Ipv4Addr::new(192, 168, 1, last)), ..route };
+        let routes = vec![
+            via(route(1, Kind::Wifi, Family::V4, 0, 50), 2),
+            route(3, Kind::Ethernet, Family::V4, 0, 5),
+            via(route(2, Kind::Ethernet, Family::V4, 0, 25), 1),
+        ];
+        assert_eq!(gateways(routes), [Ipv4Addr::new(192, 168, 1, 1), Ipv4Addr::new(192, 168, 1, 2)]);
+
+        let mut row = MIB_IPFORWARD_ROW2::default();
+        assert_eq!(gateway(&row), None);
+        row.NextHop.Ipv4.sin_family = AF_INET;
+        assert_eq!(gateway(&row), None);
+        row.NextHop.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 168, 1, 1]);
+        assert_eq!(gateway(&row), Some(Ipv4Addr::new(192, 168, 1, 1)));
     }
 
     #[test]
