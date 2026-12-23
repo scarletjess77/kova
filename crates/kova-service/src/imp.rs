@@ -475,18 +475,18 @@ impl Service {
             self.log(&format!("Mihomo {tag} installed"));
         }
         // Routing data: our own verified copy of the app's chosen source. Downloaded here
-        // only when missing or when the source changed, so connecting is never held up by a
-        // refresh. Mihomo never updates it itself (its files are links to this copy), so an
-        // old copy is refreshed in the background: see `refresh_geodata_later`.
+        // only when missing or when the source changed (see `ready_data`), so connecting is
+        // never held up by a refresh. Mihomo never updates it itself (its files are links to
+        // this copy), so an old copy is refreshed in the background: see
+        // `refresh_geodata_later`.
         // The lock keeps a refresh from installing another copy until this run has linked
         // its files (see `refresh_geodata_later`).
         let geo = GEO.lock().await;
-        match tokio::time::timeout(Duration::from_secs(20), geodata::ensure(&cores_dir, source, None)).await {
-            Ok(Ok((_, true))) => self.log("Downloaded routing data for the Kova service"),
-            Ok(Ok((_, false))) => {}
+        match crate::bundled::ready_data(&cores_dir, source, Duration::from_secs(20)).await {
+            Ok(true) => self.log("Downloaded routing data for the Kova service"),
+            Ok(false) => {}
             // Not fatal: Mihomo can still fetch its own copy from geox-url.
-            Ok(Err(e)) => self.log(&format!("routing data download failed: {e}")),
-            Err(_) => self.log("routing data download timed out"),
+            Err(e) => self.log(&format!("routing data download failed: {e}")),
         }
 
         self.stop_core(None).await;
@@ -523,6 +523,8 @@ impl Service {
         let mut proc = CoreProcess::spawn("mihomo", &bin, &["-d", &h, "-f", &c], &run, &[], sink).map_err(|e| e.to_string())?;
         tokio::time::sleep(Duration::from_millis(300)).await;
         if let Some(msg) = proc.exited() {
+            // Perhaps for want of a list: the next start should find it.
+            refresh_geodata_later(cores_dir, source.clone(), self.logs.clone());
             return Err(msg);
         }
         self.commit_start(seen, proc, tokio::spawn(gate::serve(listener, Arc::new(keys))), owner, session).await?;
@@ -556,29 +558,33 @@ static GEO: Mutex<()> = Mutex::const_new(());
 /// A background refresh of the routing data is under way.
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 
-/// When the routing data is older than its source allows, download it again in the
-/// background: no lock is held and nothing waits for it, so neither a Start nor a Stop is
-/// held up. The new files replace the old ones atomically (a new file, so the run folder's
-/// links keep the old data) and Mihomo reads them from the next Start, whose
-/// `seed_mihomo_home` links the current files into its folder. One refresh at a time, and
-/// after a failed one the next try is an hour later.
+/// When the routing data is older than its source allows, or not from it, download it in
+/// the background: the active copy isn't locked meanwhile, so neither a Start that can use
+/// it nor a Stop is held up. The new files replace the old ones atomically (a new file, so
+/// the run folder's links keep the old data) and Mihomo reads them from the next Start,
+/// whose `seed_mihomo_home` links the current files into its folder. One refresh at a time,
+/// and after a failed one the next try is an hour later.
 fn refresh_geodata_later(cores_dir: PathBuf, source: kova_core::options::GeoSource, logs: Arc<StdMutex<Logs>>) {
     use std::sync::atomic::AtomicI64;
     static LAST_TRY: AtomicI64 = AtomicI64::new(0);
     let now = kova_engine::store::now();
-    let due = geodata::marker(&cores_dir).is_some_and(|m| m.source == source.id() && now - m.updated_at > geodata::max_age(&source));
+    let active = geodata::marker(&cores_dir);
+    let due = crate::bundled::refresh_due(active.as_ref(), &source, now);
     if !due || now - LAST_TRY.load(Ordering::SeqCst) < 3600 || REFRESHING.swap(true, Ordering::SeqCst) {
         return;
     }
     LAST_TRY.store(now, Ordering::SeqCst);
     tokio::spawn(async move {
-        // Downloaded outside the lock; installed under it, and only if this is still the
-        // source in use (a Start may have switched it meanwhile). Given up after 30 minutes
-        // so REFRESHING can't stay set.
+        // Downloaded outside the lock; installed under it, and only over the copy it was
+        // meant to replace (a Start may have switched the source meanwhile). Given up after
+        // 30 minutes so REFRESHING can't stay set.
+        let replaces = active.map(|m| m.source);
         let refresh = async {
+            let one = crate::bundled::DOWNLOAD.lock().await;
             geodata::download(&cores_dir, &source, None).await?;
+            drop(one);
             let _geo = GEO.lock().await;
-            if geodata::marker(&cores_dir).is_some_and(|m| m.source == source.id()) {
+            if geodata::marker(&cores_dir).map(|m| m.source) == replaces {
                 geodata::install_downloaded(&cores_dir, &source).map(|_| true)
             } else {
                 Ok(false)
