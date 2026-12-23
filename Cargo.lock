@@ -2554,7 +2554,7 @@ dependencies = [
 
 [[package]]
 name = "kova"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "jni 0.21.1",
  "kova-core",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "kova-core"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "base64 0.23.1",
  "idna",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "kova-engine"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "kova-service"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "kova-core",
  "kova-engine",
