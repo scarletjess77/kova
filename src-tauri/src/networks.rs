@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
+pub use windows::routers;
+
 const SAMPLE_PERIOD: Duration = Duration::from_secs(2);
 const CONFIRM_ATTEMPTS: usize = 3;
 const MAX_RULES: usize = 256;
