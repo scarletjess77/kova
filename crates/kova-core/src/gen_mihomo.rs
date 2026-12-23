@@ -1035,18 +1035,9 @@ fn rule_policy(rule: &str) -> Option<&str> {
     match kind.trim().to_ascii_uppercase().as_str() {
         "SUB-RULE" => None,
         "MATCH" | "FINAL" => Some(rest),
-        "AND" | "OR" | "NOT" => {
-            let mut depth = 0usize;
-            for (i, c) in rest.char_indices() {
-                match c {
-                    '(' => depth += 1,
-                    ')' => depth = depth.checked_sub(1)?,
-                    ',' if depth == 0 => return Some(&rest[i + 1..]),
-                    _ => {}
-                }
-            }
-            None
-        }
+        // Their value may hold commas of its own (`a{1,3}`) and they take no options:
+        // like Mihomo, read the policy after the last comma.
+        "AND" | "OR" | "NOT" | "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => Some(rest.rsplit_once(',')?.1),
         _ => Some(rest.split_once(',')?.1),
     }
 }
@@ -2164,6 +2155,9 @@ rules:
   - GEOIP,RU,RU,no-resolve
   - AND,((GEOIP,RU),(NETWORK,UDP)),RU
   - SUB-RULE,(NETWORK,TCP),RU
+  - 'DOMAIN-REGEX,^a{1,3}\.example$,RU'
+  - 'PROCESS-NAME-REGEX,^(RU,x|b)$,DIRECT'
+  - 'AND,((DOMAIN-REGEX,^\(a),(NETWORK,UDP)),RU'
   - MATCH,RU
 sub-rules:
   RU: ['DOMAIN,x.example,RU']
@@ -2171,7 +2165,8 @@ sub-rules:
         let opts = RuntimeOptions { hidden_countries: vec!["RU".into()], ..Default::default() };
         let doc: Value = serde_yaml_ng::from_str(&merge_clash(raw, &opts).unwrap()).unwrap();
         let rules = doc["rules"].as_array().unwrap();
-        for expected in ["GEOIP,RU,DIRECT", "GEOIP,RU,Main,no-resolve", "AND,((GEOIP,RU),(NETWORK,UDP)),Main", "SUB-RULE,(NETWORK,TCP),RU", "MATCH,Main"] {
+        for expected in ["GEOIP,RU,DIRECT", "GEOIP,RU,Main,no-resolve", "AND,((GEOIP,RU),(NETWORK,UDP)),Main", "SUB-RULE,(NETWORK,TCP),RU",
+            r"DOMAIN-REGEX,^a{1,3}\.example$,Main", "PROCESS-NAME-REGEX,^(RU,x|b)$,DIRECT", r"AND,((DOMAIN-REGEX,^\(a),(NETWORK,UDP)),Main", "MATCH,Main"] {
             assert!(rules.contains(&json!(expected)), "{rules:?}");
         }
         assert_eq!(doc["sub-rules"]["RU"][0], "DOMAIN,x.example,Main");
