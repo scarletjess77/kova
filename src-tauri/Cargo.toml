@@ -57,7 +57,7 @@ windows-sys = { version = "0.101.0", features = [
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Asking Android whether Kova has a window, without going through one.
-jni = "0.21"
+jni = "0.22"
 ndk-context = "0.1"
 tauri-plugin-barcode-scanner = "2.5.3"
 
