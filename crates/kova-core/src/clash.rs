@@ -185,6 +185,9 @@ pub fn from_clash(p: &Value) -> Result<Node, String> {
             if let Some(ip) = s(p, "ipv6") {
                 addresses.push(if ip.contains('/') { ip } else { format!("{ip}/128") });
             }
+            if addresses.is_empty() {
+                return Err(format!("{name}: missing local address"));
+            }
             let reserved = match p.get("reserved") {
                 Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_u64().map(|v| v as u8)).collect(),
                 Some(Value::String(r)) => crate::links::b64_decode(r).unwrap_or_default(),

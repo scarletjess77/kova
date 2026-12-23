@@ -283,7 +283,14 @@ fn convert(o: &Value, name: String) -> Result<Node, String> {
         let peer = settings.get("peers").and_then(Value::as_array).and_then(|p| p.first()).ok_or_else(|| fail("WireGuard without a peer"))?;
         let endpoint = s(peer, "endpoint").ok_or_else(|| fail("WireGuard without an endpoint"))?;
         let (host, p) = endpoint.rsplit_once(':').ok_or_else(|| fail("bad WireGuard endpoint"))?;
-        let addresses = settings.get("address").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+        // Xray gives a server without `address` these two. Mihomo refuses the whole config.
+        let addresses: Vec<String> = match settings.get("address") {
+            None | Some(Value::Null) => vec!["10.0.0.1/32".into(), "fd59:7153:2388:b5fd::1/128".into()],
+            Some(a) => a.as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(),
+        };
+        if addresses.is_empty() {
+            return Err(fail("WireGuard without a local address"));
+        }
         let reserved = settings.get("reserved").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_u64().map(|x| x as u8)).collect()).unwrap_or_default();
         return Ok(Node {
             name,
