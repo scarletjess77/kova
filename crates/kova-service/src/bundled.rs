@@ -151,9 +151,12 @@ pub(super) static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 /// start without them: a limit would drop the same download again at every start.
 pub(super) async fn ready_data(installed: &Path, source: &GeoSource, limit: Duration) -> Result<bool, String> {
     let standard = *source == GeoSource::Default;
-    // Copied by an installer that left no marker (before 0.8.3): good for this start,
-    // and replaced by the refresh after it (see `refresh_due`).
-    if standard && geodata::marker(installed).is_none() && geodata::FILES.iter().all(|f| installed.join(f).is_file()) {
+    // The caller holds GEO. A refresh can be downloading for minutes, but
+    // cannot replace these files until the run has linked them. Unmarked
+    // installer pairs from before 0.8.3 are usable only for the default source.
+    if geodata::marker(installed).map_or(standard, |m| m.source == source.id())
+        && geodata::FILES.iter().all(|f| installed.join(f).is_file())
+    {
         return Ok(false);
     }
     let ensure = async {
@@ -414,6 +417,23 @@ mod tests {
         assert_eq!(ready_data(installed.path(), &source, Duration::from_millis(50)).await, Ok(true));
         assert_eq!(geodata::marker(installed.path()).unwrap().source, source.id());
         assert_eq!(ready_data(installed.path(), &source, Duration::ZERO).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_matching_pair_does_not_wait_for_a_background_download() {
+        let installed = tempfile::tempdir().unwrap();
+        for name in geodata::FILES {
+            fs::write(installed.path().join(name), b"installed").unwrap();
+        }
+        let _refresh = DOWNLOAD.lock().await;
+        for source in [GeoSource::Default, GeoSource::Runetfreedom, GeoSource::Custom {
+            geoip: "https://example.org/ip".into(), geosite: "https://example.org/site".into(),
+        }] {
+            let marker = Marker { source: source.id(), ..Default::default() };
+            fs::write(installed.path().join("geodata.json"), serde_json::to_vec(&marker).unwrap()).unwrap();
+            let ready = ready_data(installed.path(), &source, Duration::ZERO);
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), ready).await.unwrap(), Ok(false));
+        }
     }
 
     #[tokio::test]
